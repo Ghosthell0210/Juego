@@ -6,6 +6,8 @@ export type WeatherMode = 'dry' | 'wet';
 export type RoomPhase = 'LOBBY' | 'RACING' | 'FINISHED';
 export type SimSpeed = 1 | 2 | 4 | 25 | 50 | 100;
 export type SoldierRole = 'assault' | 'sniper' | 'medic' | 'cqb';
+export type GraphicsQualityTier = 'low' | 'medium' | 'high';
+export type GraphicsQualitySetting = 'auto' | GraphicsQualityTier;
 
 export interface Vec2 {
   x: number;
@@ -22,6 +24,30 @@ export interface ArenaObstacle {
   hp: number;
   maxHp: number;
   destroyed: boolean;
+  material?: 'concrete' | 'stone' | 'metal' | 'cyber' | 'sandbag';
+  elevation?: number;
+}
+
+export interface ElevationZone {
+  id: number;
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  elevation: number; // world units height (e.g. 24..44)
+  rampSides: ('n' | 's' | 'e' | 'w')[];
+  kind: 'platform' | 'bunker_roof' | 'catwalk' | 'ruin_ledge' | 'core_dais';
+  label?: string;
+}
+
+export interface MapProp {
+  id: number;
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  z?: number;
+  kind: 'antenna' | 'vent' | 'rubble' | 'foliage' | 'conduit' | 'banner' | 'lamp';
 }
 
 export interface ArenaMapData {
@@ -31,6 +57,8 @@ export interface ArenaMapData {
   width: number;
   height: number;
   obstacles: ArenaObstacle[];
+  elevationZones?: ElevationZone[];
+  props?: MapProp[];
   teamSpawns: Vec2[][];
 }
 
@@ -102,6 +130,8 @@ export interface SoldierSnapshot {
   x: number;
   y: number;
   z: number;
+  vx: number;
+  vy: number;
   angle: number;
   hp: number;
   maxHp: number;
@@ -114,6 +144,7 @@ export interface SoldierSnapshot {
   crouching: boolean;
   jumping: boolean;
   reloading: boolean;
+  throwing: boolean;
   stunned: boolean;
   ammo: number;
   maxAmmo: number;
@@ -134,8 +165,10 @@ export interface ProjectileSnapshot {
   grenadeType?: GrenadeKind;
   x: number;
   y: number;
+  z: number;
   vx: number;
   vy: number;
+  vz: number;
   fuse?: number;
 }
 
@@ -191,10 +224,11 @@ export interface RoomParticipant {
 
 export interface RoomBetSummary {
   clientId: string;
+  participantKey?: string;
   uid: string | null;
   displayName: string;
   isGuest: boolean;
-  carIndex: number; // 0..9 in race, 0..2 in arena
+  carIndex: number; // 0..2 in arena
   amount: number;
 }
 
@@ -216,6 +250,7 @@ export interface RaceFinishPayload {
   isNewRecord: boolean;
   settlements: {
     clientId: string;
+    participantKey?: string;
     uid: string | null;
     displayName: string;
     isGuest: boolean;
@@ -291,6 +326,7 @@ export interface RoomSnapshot {
   rolloverPot: number;
   autoResetAt: number;
   hostClientId: string | null;
+  hostUid?: string | null;
   participants: RoomParticipant[];
   bets: RoomBetSummary[];
   carPools: number[];

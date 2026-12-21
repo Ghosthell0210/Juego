@@ -272,12 +272,12 @@ export const ModeSelectScreen: React.FC<ModeSelectScreenProps> = ({
                   Entrenamiento Turbo
                 </h2>
                 <p className="text-xs sm:text-sm text-slate-300 leading-relaxed">
-                  Ejecuta lotes automáticos de rondas (ej. 109 combates) a velocidad x100 para evolucionar la IA táctica con gráfica de fitness e informe por rol.
+                  Abre una sala privada a velocidad x100 e inicia lotes automáticos de 109 rondas para evolucionar la IA táctica con gráfica de fitness e informe por rol.
                 </p>
               </div>
               <div className="mt-6 pt-4 border-t border-[#243044] flex items-center justify-between text-xs sm:text-sm font-bold text-amber-400">
-                <span>Laboratorio de Evolución</span>
-                <span>Abrir Entrenamiento &rarr;</span>
+                <span>Laboratorio Privado Automático</span>
+                <span>Iniciar Entrenamiento &rarr;</span>
               </div>
             </button>
           </div>

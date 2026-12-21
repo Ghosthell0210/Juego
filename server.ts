@@ -4,7 +4,8 @@ import http from 'node:http';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createServer as createViteServer } from 'vite';
-import { WebSocketServer } from 'ws';
+import { WebSocket, WebSocketServer } from 'ws';
+import { ArenaMapKey, ArenaSubMode, SimSpeed, WeatherMode } from './shared/types.ts';
 import { verifyFirebaseToken } from './server/firebase-admin.ts';
 import { RoomManager } from './server/rooms.ts';
 
@@ -14,9 +15,50 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const PORT = Number(process.env.PORT || 3000);
 
+const VALID_MAPS = new Set<ArenaMapKey>(['bunker', 'ruins', 'compound', 'nexus', 'arena_proc']);
+const VALID_SUBMODES = new Set<ArenaSubMode>(['rookie', 'training']);
+const VALID_WEATHERS = new Set<WeatherMode>(['dry', 'wet']);
+const VALID_SPEEDS = new Set<SimSpeed>([1, 2, 4, 25, 50, 100]);
+
+export class WsRateLimiter {
+  private timestamps: number[] = [];
+  private readonly windowMs: number;
+  private readonly maxMessages: number;
+  private lastWarnAt = 0;
+
+  constructor(maxMessages = 45, windowMs = 2000) {
+    this.maxMessages = maxMessages;
+    this.windowMs = windowMs;
+  }
+
+  public allow(nowMs = Date.now()): { allowed: boolean; shouldWarn: boolean } {
+    const cutoff = nowMs - this.windowMs;
+    while (this.timestamps.length > 0 && this.timestamps[0] <= cutoff) {
+      this.timestamps.shift();
+    }
+    if (this.timestamps.length >= this.maxMessages) {
+      const shouldWarn = nowMs - this.lastWarnAt > 2000;
+      if (shouldWarn) this.lastWarnAt = nowMs;
+      return { allowed: false, shouldWarn };
+    }
+    this.timestamps.push(nowMs);
+    return { allowed: true, shouldWarn: false };
+  }
+}
+
+function safeWsSend(ws: WebSocket, payload: unknown): void {
+  if (ws.readyState === WebSocket.OPEN) {
+    try {
+      ws.send(JSON.stringify(payload));
+    } catch {
+      // Ignore send on closed socket
+    }
+  }
+}
+
 async function startServer() {
   const app = express();
-  app.use(express.json());
+  app.use(express.json({ limit: '64kb' }));
 
   const roomManager = new RoomManager();
 
@@ -28,36 +70,83 @@ async function startServer() {
     res.json(roomManager.getPublicSummary());
   });
 
+  app.get('/api/economy/me', async (req, res) => {
+    const authHeader = req.headers.authorization || '';
+    const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+    if (!token) {
+      res.status(401).json({ error: 'Token requerido' });
+      return;
+    }
+    const decoded = await verifyFirebaseToken(token);
+    if (!decoded) {
+      res.status(401).json({ error: 'Token inválido o expirado' });
+      return;
+    }
+    const account = roomManager
+      .getEconomyStore()
+      .getOrCreateGoogleUser(
+        decoded.uid,
+        decoded.name || decoded.email?.split('@')[0] || 'Piloto',
+        decoded.picture
+      );
+    const data = roomManager.getAuthenticatedEconomyData(decoded.uid);
+    res.json({ ...data, profile: account });
+  });
+
   const server = http.createServer(app);
-  const wss = new WebSocketServer({ server, path: '/ws' });
+  const wss = new WebSocketServer({
+    server,
+    path: '/ws',
+    maxPayload: 32 * 1024,
+  });
 
   wss.on('connection', (ws) => {
     const client = roomManager.registerConnection(ws);
-    ws.send(JSON.stringify({ type: 'ws:connected', clientId: client.clientId }));
+    const rateLimiter = new WsRateLimiter(45, 2000);
+    safeWsSend(ws, { type: 'ws:connected', clientId: client.clientId });
 
     ws.on('message', async (raw) => {
+      const rate = rateLimiter.allow();
+      if (!rate.allowed) {
+        if (rate.shouldWarn) {
+          safeWsSend(ws, {
+            type: 'error',
+            message: 'Límite de frecuencia alcanzado. Espera un momento antes de enviar más acciones.',
+          });
+        }
+        return;
+      }
+
       try {
-        const msg = JSON.parse(raw.toString());
-        if (!msg || typeof msg.type !== 'string') return;
+        const text = raw.toString();
+        if (text.length > 24 * 1024) return;
+        const msg = JSON.parse(text) as Record<string, unknown>;
+        if (!msg || typeof msg !== 'object' || typeof msg.type !== 'string') return;
 
         switch (msg.type) {
           case 'auth:google': {
+            if (typeof msg.idToken !== 'string' || msg.idToken.length < 20) {
+              safeWsSend(ws, { type: 'error', message: 'Token de Google ausente.' });
+              return;
+            }
             const decoded = await verifyFirebaseToken(msg.idToken);
             if (!decoded) {
-              ws.send(JSON.stringify({ type: 'error', message: 'Token de Google inválido o expirado.' }));
+              safeWsSend(ws, { type: 'error', message: 'Token de Google inválido o expirado.' });
               return;
             }
             roomManager.authenticateGoogle(
               client,
               decoded.uid,
               decoded.name || decoded.email?.split('@')[0] || 'Piloto',
-              decoded.picture,
-              typeof msg.credits === 'number' ? msg.credits : undefined
+              decoded.picture
             );
             break;
           }
           case 'auth:guest': {
-            roomManager.authenticateGuest(client, String(msg.nickname || ''));
+            const nickname = typeof msg.nickname === 'string' ? msg.nickname : '';
+            const sessionId =
+              typeof msg.guestSessionId === 'string' ? msg.guestSessionId : undefined;
+            roomManager.authenticateGuest(client, nickname, sessionId);
             break;
           }
           case 'auth:logout': {
@@ -65,24 +154,59 @@ async function startServer() {
             break;
           }
           case 'room:join': {
-            roomManager.joinRoom(client, String(msg.roomCode || 'GLOBAL'));
+            if (typeof msg.roomCode !== 'string' || msg.roomCode.length > 16) return;
+            roomManager.joinRoom(client, msg.roomCode);
             break;
           }
           case 'room:create': {
-            roomManager.createPrivateRoom(client);
+            const mapKey =
+              typeof msg.arenaMapKey === 'string' && VALID_MAPS.has(msg.arenaMapKey as ArenaMapKey)
+                ? (msg.arenaMapKey as ArenaMapKey)
+                : undefined;
+            const subMode =
+              typeof msg.arenaSubMode === 'string' && VALID_SUBMODES.has(msg.arenaSubMode as ArenaSubMode)
+                ? (msg.arenaSubMode as ArenaSubMode)
+                : undefined;
+            const weather =
+              typeof msg.weather === 'string' && VALID_WEATHERS.has(msg.weather as WeatherMode)
+                ? (msg.weather as WeatherMode)
+                : undefined;
+            roomManager.createPrivateRoom(client, {
+              arenaMapKey: mapKey,
+              arenaSubMode: subMode,
+              weather,
+              autoStartTraining: msg.autoStartTraining === true,
+              targetRounds:
+                typeof msg.targetRounds === 'number' && Number.isFinite(msg.targetRounds)
+                  ? msg.targetRounds
+                  : undefined,
+            });
             break;
           }
           case 'room:config': {
+            const subMode =
+              typeof msg.arenaSubMode === 'string' && VALID_SUBMODES.has(msg.arenaSubMode as ArenaSubMode)
+                ? (msg.arenaSubMode as ArenaSubMode)
+                : undefined;
+            const mapKey =
+              typeof msg.arenaMapKey === 'string' && VALID_MAPS.has(msg.arenaMapKey as ArenaMapKey)
+                ? (msg.arenaMapKey as ArenaMapKey)
+                : undefined;
+            const weather =
+              typeof msg.weather === 'string' && VALID_WEATHERS.has(msg.weather as WeatherMode)
+                ? (msg.weather as WeatherMode)
+                : undefined;
             roomManager.configureRoom(client, {
-              arenaSubMode: msg.arenaSubMode,
-              arenaMapKey: msg.arenaMapKey,
-              weather: msg.weather,
-              newSeed: Boolean(msg.newSeed),
+              arenaSubMode: subMode,
+              arenaMapKey: mapKey,
+              weather,
+              newSeed: msg.newSeed === true,
             });
             break;
           }
           case 'bet:place': {
-            roomManager.placeBet(client, Number(msg.carIndex), Number(msg.amount));
+            if (typeof msg.carIndex !== 'number' || typeof msg.amount !== 'number') return;
+            roomManager.placeBet(client, msg.carIndex, msg.amount);
             break;
           }
           case 'bet:cancel': {
@@ -98,10 +222,13 @@ async function startServer() {
             break;
           }
           case 'race:controls': {
-            roomManager.setSimControls(client, {
-              simSpeed: msg.simSpeed,
-              showSensorsRoom: msg.showSensorsRoom,
-            });
+            const simSpeed =
+              typeof msg.simSpeed === 'number' && VALID_SPEEDS.has(msg.simSpeed as SimSpeed)
+                ? (msg.simSpeed as SimSpeed)
+                : undefined;
+            const showSensorsRoom =
+              typeof msg.showSensorsRoom === 'boolean' ? msg.showSensorsRoom : undefined;
+            roomManager.setSimControls(client, { simSpeed, showSensorsRoom });
             break;
           }
           case 'race:next_round': {
@@ -109,7 +236,11 @@ async function startServer() {
             break;
           }
           case 'arena:start_training': {
-            roomManager.startTrainingBatch(client, Number(msg.targetRounds));
+            const rounds =
+              typeof msg.targetRounds === 'number' && Number.isFinite(msg.targetRounds)
+                ? msg.targetRounds
+                : 109;
+            roomManager.startTrainingBatch(client, rounds);
             break;
           }
           case 'arena:stop_training': {
@@ -122,7 +253,7 @@ async function startServer() {
           }
         }
       } catch (err) {
-        console.error('WS message error:', err);
+        console.warn('WS message rejected:', err instanceof Error ? err.message : err);
       }
     });
 
@@ -149,9 +280,13 @@ async function startServer() {
     });
   }
 
-  server.listen(PORT, '0.0.0.0', () => {
-    console.log(`EvoRace Bet server running on http://0.0.0.0:${PORT}`);
-  });
+  if (process.env.NODE_ENV !== 'test') {
+    server.listen(PORT, '0.0.0.0', () => {
+      console.log(`EvoRace Bet server running on http://0.0.0.0:${PORT}`);
+    });
+  }
 }
 
-startServer();
+if (process.env.NODE_ENV !== 'test') {
+  startServer();
+}

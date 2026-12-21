@@ -23,6 +23,8 @@ import {
   DroneKind,
   DroneSnapshot,
   FitnessHistoryPoint,
+  GraphicsQualitySetting,
+  GraphicsQualityTier,
   GrenadeKind,
   ProjectileSnapshot,
   RaceFinishPayload,
@@ -52,8 +54,6 @@ import { RoomsModal } from './components/RoomsModal.tsx';
 import { TrainingReportModal } from './components/TrainingReportModal.tsx';
 import { auth, googleAuthProvider } from './lib/firebase.ts';
 import {
-  persistDailyBonus,
-  persistRaceSettlement,
   PersistentUserProfile,
   syncOrCreateUserProfile,
 } from './lib/firestoreStore.ts';
@@ -126,6 +126,10 @@ function EvoRaceApp() {
   const profileRef = useRef<PersistentUserProfile | null>(null);
   const firebaseUserRef = useRef<User | null>(null);
   const guestNicknameRef = useRef<string | null>(null);
+  const guestSessionIdRef = useRef<string | null>(
+    typeof window !== 'undefined' ? window.sessionStorage.getItem('evorace_guest_session_id') : null
+  );
+  const myParticipantKeyRef = useRef<string | null>(null);
   const myClientIdRef = useRef<string>('');
   const focusedSoldierIdRef = useRef<number>(0);
   const roomPhaseRef = useRef<RoomPhase>('LOBBY');
@@ -133,6 +137,7 @@ function EvoRaceApp() {
 
   const [wsReady, setWsReady] = useState(false);
   const [myClientId, setMyClientId] = useState<string>('');
+  const [myParticipantKey, setMyParticipantKey] = useState<string | null>(null);
   const [room, setRoom] = useState<RoomSnapshot | null>(null);
   const [leaderboardSoldiers, setLeaderboardSoldiers] = useState<SoldierSnapshot[]>([]);
   const [zoneRadius, setZoneRadius] = useState<number>(960);
@@ -175,17 +180,60 @@ function EvoRaceApp() {
     new URLSearchParams(window.location.search).get('autostart') === '1';
 
   const [viewMode, setViewMode] = useState<'2d' | '3d'>('3d');
+  const [qualitySetting, setQualitySetting] = useState<GraphicsQualitySetting>(() => {
+    if (typeof window === 'undefined') return 'auto';
+    const saved = window.localStorage.getItem('evorace_gfx_quality');
+    return saved === 'low' || saved === 'medium' || saved === 'high' || saved === 'auto'
+      ? saved
+      : 'auto';
+  });
+  const [resolvedQuality, setResolvedQuality] = useState<GraphicsQualityTier>('medium');
   const [screen, setScreen] = useState<'menu' | 'game'>(isAutostart ? 'game' : 'menu');
+
+  const handleChangeQuality = (next: GraphicsQualitySetting) => {
+    soundManager.playUiClick();
+    setQualitySetting(next);
+    if (typeof window !== 'undefined') {
+      window.localStorage.setItem('evorace_gfx_quality', next);
+    }
+  };
+
+  const handleLaunchTurboTraining = (rounds = 109) => {
+    soundManager.unlock();
+    const isPrivateHostNow = Boolean(
+      room &&
+        !room.isGlobal &&
+        (room.hostClientId === myClientId || (firebaseUser?.uid && room.hostUid === firebaseUser.uid))
+    );
+    if (isPrivateHostNow && room) {
+      if (room.trainingBatch?.active) {
+        setPanelOpen(true);
+        setScreen('game');
+        return;
+      }
+      sendWs({ type: 'arena:start_training', targetRounds: rounds });
+    } else {
+      sendWs({
+        type: 'room:create',
+        arenaSubMode: 'training',
+        arenaMapKey: room?.arenaMap.key,
+        weather: room?.weather,
+        autoStartTraining: true,
+        targetRounds: rounds,
+      });
+    }
+    setPanelOpen(true);
+    setScreen('game');
+  };
 
   const handleSelectMode = (arenaSubMode: ArenaSubMode) => {
     soundManager.playUiClick();
-    sendWs({ type: 'room:config', arenaSubMode });
     if (arenaSubMode === 'training') {
-      sendWs({ type: 'race:controls', simSpeed: 100 });
-      setPanelOpen(true);
-    } else {
-      setPanelOpen(false);
+      handleLaunchTurboTraining(109);
+      return;
     }
+    sendWs({ type: 'room:config', arenaSubMode: 'rookie' });
+    setPanelOpen(false);
     setScreen('game');
   };
 
@@ -282,17 +330,22 @@ function EvoRaceApp() {
       ws.onopen = async () => {
         setWsReady(true);
         const u = firebaseUserRef.current;
-        if (u && profileRef.current) {
+        if (u) {
           const idToken = await u.getIdToken();
           ws.send(
             JSON.stringify({
               type: 'auth:google',
               idToken,
-              credits: profileRef.current.credits,
             })
           );
         } else if (guestNicknameRef.current) {
-          ws.send(JSON.stringify({ type: 'auth:guest', nickname: guestNicknameRef.current }));
+          ws.send(
+            JSON.stringify({
+              type: 'auth:guest',
+              nickname: guestNicknameRef.current,
+              guestSessionId: guestSessionIdRef.current ?? undefined,
+            })
+          );
         }
       };
 
@@ -308,7 +361,28 @@ function EvoRaceApp() {
                 guestNicknameRef.current = autoNick;
                 setGuestNickname(autoNick);
                 setMyCredits(1000);
-                ws.send(JSON.stringify({ type: 'auth:guest', nickname: autoNick }));
+                ws.send(
+                  JSON.stringify({
+                    type: 'auth:guest',
+                    nickname: autoNick,
+                    guestSessionId: guestSessionIdRef.current ?? undefined,
+                  })
+                );
+              }
+              break;
+            case 'user:session':
+              if (typeof msg.guestSessionId === 'string' && msg.guestSessionId.length >= 8) {
+                guestSessionIdRef.current = msg.guestSessionId;
+                if (typeof window !== 'undefined') {
+                  window.sessionStorage.setItem('evorace_guest_session_id', msg.guestSessionId);
+                }
+              }
+              if (typeof msg.participantKey === 'string') {
+                myParticipantKeyRef.current = msg.participantKey;
+                setMyParticipantKey(msg.participantKey);
+              }
+              if (typeof msg.credits === 'number') {
+                setMyCredits(msg.credits);
               }
               break;
             case 'room:state': {
@@ -377,6 +451,8 @@ function EvoRaceApp() {
                   x: arr[3],
                   y: arr[4],
                   z: arr[18] ?? 0,
+                  vx: arr[23] ?? 0,
+                  vy: arr[24] ?? 0,
                   angle: arr[5],
                   hp: arr[6],
                   maxHp: arr[7],
@@ -390,6 +466,7 @@ function EvoRaceApp() {
                   jumping: Boolean(arr[8] & 128),
                   reloading: Boolean(arr[8] & 256),
                   stunned: Boolean(arr[8] & 512),
+                  throwing: Boolean(arr[8] & 1024),
                   ammo: arr[15] ?? 0,
                   maxAmmo: arr[16] ?? 20,
                   grenadesLeft: arr[17] ?? 0,
@@ -414,8 +491,10 @@ function EvoRaceApp() {
                   grenadeType: kind === 'grenade' ? IDX_TO_GRENADE[arr[8] ?? 0] ?? 'frag' : undefined,
                   x: arr[3],
                   y: arr[4],
+                  z: arr[9] ?? 0,
                   vx: arr[5],
                   vy: arr[6],
+                  vz: arr[10] ?? 0,
                   fuse: arr[7] > 0 ? arr[7] : undefined,
                 };
               });
@@ -581,11 +660,6 @@ function EvoRaceApp() {
                 };
                 profileRef.current = updated;
                 setUserProfile(updated);
-                await persistDailyBonus(
-                  firebaseUserRef.current.uid,
-                  msg.credits,
-                  msg.claimedAtIso
-                );
               }
               break;
             }
@@ -596,24 +670,19 @@ function EvoRaceApp() {
               const mySettle = finishPayload.settlements.find(
                 (s) =>
                   (firebaseUserRef.current && !s.isGuest && s.uid === firebaseUserRef.current.uid) ||
+                  (myParticipantKeyRef.current && s.participantKey === myParticipantKeyRef.current) ||
                   s.clientId === myClientIdRef.current
               );
               soundManager.playVictoryFanfare(mySettle?.status === 'won');
               if (mySettle) {
                 setMyCredits(mySettle.newCredits);
-              }
-              if (firebaseUserRef.current && profileRef.current) {
-                try {
-                  const nextProf = await persistRaceSettlement(
-                    firebaseUserRef.current,
-                    profileRef.current,
-                    finishPayload
-                  );
-                  profileRef.current = nextProf;
-                  setUserProfile(nextProf);
-                  setMyCredits(nextProf.credits);
-                } catch (err) {
-                  console.error('Error guardando liquidación en Firestore:', err);
+                if (profileRef.current) {
+                  const updated = {
+                    ...profileRef.current,
+                    credits: mySettle.newCredits,
+                  };
+                  profileRef.current = updated;
+                  setUserProfile(updated);
                 }
               }
               break;
@@ -667,18 +736,21 @@ function EvoRaceApp() {
           guestNicknameRef.current = null;
           setGuestNickname(null);
 
+          const pKey = `u:${user.uid}`;
+          myParticipantKeyRef.current = pKey;
+          setMyParticipantKey(pKey);
+
           if (wsRef.current?.readyState === WebSocket.OPEN) {
             const idToken = await user.getIdToken();
             wsRef.current.send(
               JSON.stringify({
                 type: 'auth:google',
                 idToken,
-                credits: prof.credits,
               })
             );
           }
         } catch (err) {
-          setAuthError('No se pudo cargar tu perfil desde Firestore.');
+          setAuthError('No se pudo cargar tu perfil verificado.');
           console.error(err);
         } finally {
           setAuthLoading(false);
@@ -729,7 +801,11 @@ function EvoRaceApp() {
     guestNicknameRef.current = clean;
     setGuestNickname(clean);
     setMyCredits(1000);
-    sendWs({ type: 'auth:guest', nickname: clean });
+    sendWs({
+      type: 'auth:guest',
+      nickname: clean,
+      guestSessionId: guestSessionIdRef.current ?? undefined,
+    });
   };
 
   const handleLogout = async () => {
@@ -738,7 +814,13 @@ function EvoRaceApp() {
       await signOut(auth);
     }
     guestNicknameRef.current = null;
+    guestSessionIdRef.current = null;
+    myParticipantKeyRef.current = null;
+    if (typeof window !== 'undefined') {
+      window.sessionStorage.removeItem('evorace_guest_session_id');
+    }
     setGuestNickname(null);
+    setMyParticipantKey(null);
     setRoom(null);
     soldiersRef.current = [];
     projectilesRef.current = [];
@@ -768,8 +850,15 @@ function EvoRaceApp() {
 
   const isAuthenticated = Boolean(firebaseUser || guestNickname);
   const activeDisplayName = userProfile?.displayName || guestNickname || 'Operador';
-  const myBet = room?.bets.find((b) => b.clientId === myClientId);
-  const isHostOrGlobal = Boolean(room && (room.isGlobal || room.hostClientId === myClientId));
+  const myBet = room?.bets.find(
+    (b) => (myParticipantKey && b.participantKey === myParticipantKey) || b.clientId === myClientId
+  );
+  const isPrivateHost = Boolean(
+    room &&
+      !room.isGlobal &&
+      (room.hostClientId === myClientId || (firebaseUser?.uid && room.hostUid === firebaseUser.uid))
+  );
+  const isHostOrGlobal = Boolean(room && (room.isGlobal || isPrivateHost));
 
   // Datos de telemetría para barra superior dedicada fuera del mapa
   const squadAliveCounts = [0, 1, 2].map(
@@ -866,7 +955,7 @@ function EvoRaceApp() {
         <HistoryModal
           open={historyOpen}
           onClose={() => setHistoryOpen(false)}
-          googleUid={firebaseUser?.uid || null}
+          firebaseUser={firebaseUser}
         />
 
         <TrainingReportModal
@@ -874,10 +963,7 @@ function EvoRaceApp() {
           onClose={() => setTrainingReportModal(null)}
           onRunAnother={(rounds) => {
             setTrainingReportModal(null);
-            soundManager.unlock();
-            sendWs({ type: 'arena:start_training', targetRounds: rounds });
-            setPanelOpen(true);
-            setScreen('game');
+            handleLaunchTurboTraining(rounds);
           }}
         />
       </>
@@ -1037,6 +1123,25 @@ function EvoRaceApp() {
               3D
             </button>
           </div>
+
+          {viewMode === '3d' && (
+            <label className="flex items-center gap-1 bg-[#090D16] border border-[#243044] rounded-lg px-2 min-h-[38px] text-[11px] text-slate-300">
+              <span className="hidden xl:inline text-slate-400">Calidad:</span>
+              <select
+                aria-label="Nivel gráfico 3D"
+                value={qualitySetting}
+                onChange={(e) => handleChangeQuality(e.target.value as GraphicsQualitySetting)}
+                className={`bg-transparent text-cyan-300 font-mono font-semibold outline-none cursor-pointer ${focusRing}`}
+              >
+                <option value="auto" className="bg-[#0B0F19]">
+                  Auto ({resolvedQuality === 'low' ? 'Bajo' : resolvedQuality === 'medium' ? 'Medio' : 'Alto'})
+                </option>
+                <option value="low" className="bg-[#0B0F19]">Bajo</option>
+                <option value="medium" className="bg-[#0B0F19]">Medio</option>
+                <option value="high" className="bg-[#0B0F19]">Alto</option>
+              </select>
+            </label>
+          )}
 
           <button
             type="button"
@@ -1212,6 +1317,8 @@ function EvoRaceApp() {
                 showSensors={showSensorsLocal}
                 showAiDebug={showAiDebug}
                 phase={room.phase}
+                qualitySetting={qualitySetting}
+                onResolvedQuality={setResolvedQuality}
               />
             ) : (
               <ArenaCanvas
@@ -1281,7 +1388,7 @@ function EvoRaceApp() {
               <FitnessTrendChart
                 history={room.arenaFitnessHistory}
                 generation={generation}
-                canReset={isHostOrGlobal && room.phase !== 'RACING'}
+                canReset={!room.isGlobal && isPrivateHost && room.phase !== 'RACING'}
                 onResetEvolution={() => {
                   soundManager.playUiClick();
                   sendWs({ type: 'evo:reset' });
@@ -1294,6 +1401,7 @@ function EvoRaceApp() {
               <BettingPanel
                 room={room}
                 myClientId={myClientId}
+                myParticipantKey={myParticipantKey}
                 myCredits={myCredits}
                 selectedSquadId={selectedSquadId}
                 onSelectSquad={handleSelectSquad}
@@ -1345,6 +1453,7 @@ function EvoRaceApp() {
                     setTrainingReportModal(room.lastTrainingReport);
                   }
                 }}
+                onLaunchTurboTraining={handleLaunchTurboTraining}
               />
             </div>
 
@@ -1403,12 +1512,14 @@ function EvoRaceApp() {
       <HistoryModal
         open={historyOpen}
         onClose={() => setHistoryOpen(false)}
-        googleUid={firebaseUser?.uid || null}
+        firebaseUser={firebaseUser}
       />
 
       <RaceResultModal
         result={finishResult}
         myClientId={myClientId}
+        myUid={firebaseUser?.uid ?? null}
+        myParticipantKey={myParticipantKey}
         isHostOrGlobal={isHostOrGlobal}
         onNextRound={() => {
           setFinishResult(null);
@@ -1422,8 +1533,7 @@ function EvoRaceApp() {
         onClose={() => setTrainingReportModal(null)}
         onRunAnother={(rounds) => {
           setTrainingReportModal(null);
-          soundManager.unlock();
-          sendWs({ type: 'arena:start_training', targetRounds: rounds });
+          handleLaunchTurboTraining(rounds);
         }}
       />
     </div>

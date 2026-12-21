@@ -1,7 +1,15 @@
-import { ArenaMapData, ArenaMapKey, ArenaObstacle, Vec2 } from '../shared/types.ts';
+import {
+  ArenaMapData,
+  ArenaMapKey,
+  ArenaObstacle,
+  ElevationZone,
+  MapProp,
+  Vec2,
+} from '../shared/types.ts';
 
 const ARENA_W = 1600;
 const ARENA_H = 1000;
+export const RAMP_RUN_PX = 34;
 
 function mulberry32(seed: number): () => number {
   let a = seed | 0;
@@ -16,17 +24,17 @@ function mulberry32(seed: number): () => number {
 function buildBalancedSpawns(): Vec2[][] {
   // 3 escuadrones equidistantes del centro (800, 500) con 5 soldados por escuadrón
   const anchors: { cx: number; cy: number; angle: number }[] = [
-    { cx: 245, cy: 215, angle: 0.52 },
-    { cx: 1355, cy: 215, angle: Math.PI - 0.52 },
-    { cx: 800, cy: 845, angle: -Math.PI / 2 },
+    { cx: 235, cy: 205, angle: 0.52 },
+    { cx: 1365, cy: 205, angle: Math.PI - 0.52 },
+    { cx: 800, cy: 860, angle: -Math.PI / 2 },
   ];
 
   const offsets = [
-    { fwd: 18, side: -32 },
-    { fwd: 18, side: 32 },
-    { fwd: -28, side: 0 }, // francotirador retrasado
-    { fwd: -12, side: -46 }, // médico
-    { fwd: 34, side: 0 }, // vanguardia CQB al frente
+    { fwd: 18, side: -34 },
+    { fwd: 18, side: 34 },
+    { fwd: -26, side: 0 }, // francotirador retrasado
+    { fwd: -12, side: -48 }, // médico
+    { fwd: 36, side: 0 }, // vanguardia CQB al frente
   ];
 
   return anchors.map((a) => {
@@ -41,9 +49,26 @@ function buildBalancedSpawns(): Vec2[][] {
   });
 }
 
-function processObstacles(raw: Omit<ArenaObstacle, 'id' | 'hp' | 'maxHp' | 'destroyed'>[]): ArenaObstacle[] {
+type RawObstacle = Omit<ArenaObstacle, 'id' | 'hp' | 'maxHp' | 'destroyed'>;
+
+function processObstacles(
+  raw: RawObstacle[],
+  elevationZones: ElevationZone[]
+): ArenaObstacle[] {
   return raw.map((o, idx) => {
-    const maxHp = o.kind === 'pillar' ? 800 : o.kind === 'wall' ? 250 : o.kind === 'crate' ? 90 : o.kind === 'barrel' ? 45 : 130;
+    const maxHp =
+      o.kind === 'pillar'
+        ? 800
+        : o.kind === 'wall'
+          ? 260
+          : o.kind === 'crate'
+            ? 95
+            : o.kind === 'barrel'
+              ? 45
+              : 135;
+    const cx = o.x + o.w * 0.5;
+    const cy = o.y + o.h * 0.5;
+    const elev = o.elevation ?? getElevationAtZones(elevationZones, cx, cy);
     return {
       id: idx + 1,
       x: o.x,
@@ -51,6 +76,8 @@ function processObstacles(raw: Omit<ArenaObstacle, 'id' | 'hp' | 'maxHp' | 'dest
       w: o.w,
       h: o.h,
       kind: o.kind,
+      material: o.material,
+      elevation: elev,
       hp: maxHp,
       maxHp,
       destroyed: false,
@@ -58,7 +85,11 @@ function processObstacles(raw: Omit<ArenaObstacle, 'id' | 'hp' | 'maxHp' | 'dest
   });
 }
 
-function overlapsAnySpawn(ob: { x: number; y: number; w: number; h: number }, spawns: Vec2[][], margin = 68): boolean {
+function overlapsAnySpawn(
+  ob: { x: number; y: number; w: number; h: number },
+  spawns: Vec2[][],
+  margin = 68
+): boolean {
   for (const team of spawns) {
     for (const s of team) {
       const closestX = Math.max(ob.x, Math.min(s.x, ob.x + ob.w));
@@ -93,171 +124,466 @@ function hasClearanceFromAll(
   return true;
 }
 
+export function getElevationAtZones(
+  zones: ElevationZone[] | undefined,
+  x: number,
+  y: number
+): number {
+  if (!zones || zones.length === 0) return 0;
+  let maxZ = 0;
+  for (let i = 0; i < zones.length; i++) {
+    const z = zones[i];
+    if (x < z.x || x > z.x + z.w || y < z.y || y > z.y + z.h) continue;
+
+    let factor = 1;
+    if (z.rampSides.includes('w')) {
+      factor = Math.min(factor, Math.max(0, Math.min(1, (x - z.x) / RAMP_RUN_PX)));
+    }
+    if (z.rampSides.includes('e')) {
+      factor = Math.min(factor, Math.max(0, Math.min(1, (z.x + z.w - x) / RAMP_RUN_PX)));
+    }
+    if (z.rampSides.includes('n')) {
+      factor = Math.min(factor, Math.max(0, Math.min(1, (y - z.y) / RAMP_RUN_PX)));
+    }
+    if (z.rampSides.includes('s')) {
+      factor = Math.min(factor, Math.max(0, Math.min(1, (z.y + z.h - y) / RAMP_RUN_PX)));
+    }
+
+    const h = z.elevation * factor;
+    if (h > maxZ) maxZ = h;
+  }
+  return maxZ;
+}
+
+export function getMapElevationAt(map: ArenaMapData, x: number, y: number): number {
+  return getElevationAtZones(map.elevationZones, x, y);
+}
+
 export function generateArenaMap(key: ArenaMapKey, seed = 4201): ArenaMapData {
   const teamSpawns = buildBalancedSpawns();
 
-  let rawObstacles: Omit<ArenaObstacle, 'id' | 'hp' | 'maxHp' | 'destroyed'>[] = [];
+  let rawObstacles: RawObstacle[] = [];
+  let elevationZones: ElevationZone[] = [];
+  let props: MapProp[] = [];
 
   if (key === 'bunker') {
+    // BÚNKER CENTRAL: complejo fortificado con cámara interior (4 entradas), plataformas de tiro elevadas E/O y trincheras perimetrales
+    elevationZones = [
+      {
+        id: 1,
+        x: 685,
+        y: 410,
+        w: 230,
+        h: 180,
+        elevation: 18,
+        rampSides: ['n', 's', 'e', 'w'],
+        kind: 'platform',
+        label: 'Sala de Mando',
+      },
+      {
+        id: 2,
+        x: 150,
+        y: 375,
+        w: 165,
+        h: 250,
+        elevation: 28,
+        rampSides: ['w', 's'],
+        kind: 'bunker_roof',
+        label: 'Batería Oeste',
+      },
+      {
+        id: 3,
+        x: 1285,
+        y: 375,
+        w: 165,
+        h: 250,
+        elevation: 28,
+        rampSides: ['e', 's'],
+        kind: 'bunker_roof',
+        label: 'Batería Este',
+      },
+    ];
+
     rawObstacles = [
-      { x: 700, y: 390, w: 72, h: 28, kind: 'wall' },
-      { x: 828, y: 390, w: 72, h: 28, kind: 'wall' },
-      { x: 700, y: 582, w: 72, h: 28, kind: 'wall' },
-      { x: 828, y: 582, w: 72, h: 28, kind: 'wall' },
-      { x: 764, y: 468, w: 72, h: 64, kind: 'pillar' },
-      { x: 430, y: 260, w: 96, h: 28, kind: 'cover' },
-      { x: 380, y: 380, w: 28, h: 100, kind: 'cover' },
-      { x: 1074, y: 260, w: 96, h: 28, kind: 'cover' },
-      { x: 1192, y: 380, w: 28, h: 100, kind: 'cover' },
-      { x: 640, y: 700, w: 110, h: 28, kind: 'cover' },
-      { x: 850, y: 700, w: 110, h: 28, kind: 'cover' },
-      { x: 765, y: 175, w: 70, h: 70, kind: 'pillar' },
-      { x: 520, y: 530, w: 68, h: 68, kind: 'pillar' },
-      { x: 1012, y: 530, w: 68, h: 68, kind: 'pillar' },
-      { x: 245, y: 560, w: 105, h: 30, kind: 'cover' },
-      { x: 1250, y: 560, w: 105, h: 30, kind: 'cover' },
-      // Flancos exteriores y posiciones elevadas de cobertura intermedia
-      { x: 180, y: 390, w: 28, h: 96, kind: 'cover' },
-      { x: 1392, y: 390, w: 28, h: 96, kind: 'cover' },
-      { x: 470, y: 760, w: 96, h: 28, kind: 'cover' },
-      { x: 1034, y: 760, w: 96, h: 28, kind: 'cover' },
-      // Barriles explosivos y cajas de suministros estratégicas
-      { x: 650, y: 350, w: 26, h: 26, kind: 'barrel' },
-      { x: 924, y: 350, w: 26, h: 26, kind: 'barrel' },
-      { x: 650, y: 630, w: 26, h: 26, kind: 'barrel' },
-      { x: 924, y: 630, w: 26, h: 26, kind: 'barrel' },
-      { x: 530, y: 220, w: 32, h: 32, kind: 'crate' },
-      { x: 1038, y: 220, w: 32, h: 32, kind: 'crate' },
-      { x: 784, y: 315, w: 32, h: 32, kind: 'crate' },
+      // Muros del búnker interior con 4 accesos amplios (N, S, E, O)
+      { x: 645, y: 375, w: 105, h: 28, kind: 'wall', material: 'concrete' },
+      { x: 850, y: 375, w: 105, h: 28, kind: 'wall', material: 'concrete' },
+      { x: 645, y: 597, w: 105, h: 28, kind: 'wall', material: 'concrete' },
+      { x: 850, y: 597, w: 105, h: 28, kind: 'wall', material: 'concrete' },
+      { x: 645, y: 403, w: 28, h: 58, kind: 'wall', material: 'concrete' },
+      { x: 645, y: 539, w: 28, h: 58, kind: 'wall', material: 'concrete' },
+      { x: 927, y: 403, w: 28, h: 58, kind: 'wall', material: 'concrete' },
+      { x: 927, y: 539, w: 28, h: 58, kind: 'wall', material: 'concrete' },
+      // Núcleo blindado central
+      { x: 766, y: 468, w: 68, h: 64, kind: 'pillar', material: 'metal' },
+      // Parapetos elevados dentro de baterías laterales (cubren tiro hacia el centro)
+      { x: 282, y: 410, w: 26, h: 175, kind: 'cover', material: 'sandbag' },
+      { x: 1292, y: 410, w: 26, h: 175, kind: 'cover', material: 'sandbag' },
+      // Trincheras norte, sur y flancos
+      { x: 430, y: 245, w: 112, h: 28, kind: 'cover', material: 'sandbag' },
+      { x: 1058, y: 245, w: 112, h: 28, kind: 'cover', material: 'sandbag' },
+      { x: 405, y: 380, w: 28, h: 105, kind: 'cover', material: 'concrete' },
+      { x: 1167, y: 380, w: 28, h: 105, kind: 'cover', material: 'concrete' },
+      { x: 765, y: 165, w: 70, h: 68, kind: 'pillar', material: 'concrete' },
+      { x: 515, y: 545, w: 66, h: 66, kind: 'pillar', material: 'concrete' },
+      { x: 1019, y: 545, w: 66, h: 66, kind: 'pillar', material: 'concrete' },
+      { x: 615, y: 710, w: 120, h: 28, kind: 'cover', material: 'sandbag' },
+      { x: 865, y: 710, w: 120, h: 28, kind: 'cover', material: 'sandbag' },
+      { x: 415, y: 745, w: 105, h: 28, kind: 'cover', material: 'concrete' },
+      { x: 1080, y: 745, w: 105, h: 28, kind: 'cover', material: 'concrete' },
+      // Cajas y barriles en cuellos de botella
+      { x: 565, y: 320, w: 26, h: 26, kind: 'barrel' },
+      { x: 1009, y: 320, w: 26, h: 26, kind: 'barrel' },
+      { x: 565, y: 655, w: 26, h: 26, kind: 'barrel' },
+      { x: 1009, y: 655, w: 26, h: 26, kind: 'barrel' },
+      { x: 530, y: 195, w: 32, h: 32, kind: 'crate' },
+      { x: 1038, y: 195, w: 32, h: 32, kind: 'crate' },
+      { x: 784, y: 300, w: 32, h: 32, kind: 'crate' },
+      { x: 784, y: 666, w: 32, h: 32, kind: 'crate' },
+    ];
+
+    props = [
+      { id: 1, x: 175, y: 395, w: 24, h: 24, z: 28, kind: 'antenna' },
+      { id: 2, x: 1400, y: 395, w: 24, h: 24, z: 28, kind: 'antenna' },
+      { id: 3, x: 700, y: 420, w: 32, h: 32, z: 18, kind: 'vent' },
+      { id: 4, x: 870, y: 550, w: 32, h: 32, z: 18, kind: 'vent' },
+      { id: 5, x: 350, y: 140, w: 20, h: 20, z: 0, kind: 'lamp' },
+      { id: 6, x: 1230, y: 140, w: 20, h: 20, z: 0, kind: 'lamp' },
+      { id: 7, x: 350, y: 840, w: 20, h: 20, z: 0, kind: 'lamp' },
+      { id: 8, x: 1230, y: 840, w: 20, h: 20, z: 0, kind: 'lamp' },
     ];
   } else if (key === 'ruins') {
+    // RUINAS CRUZADAS: ciudadela antigua fracturada, arcos rotos, cornisas altas y vegetación táctica
+    elevationZones = [
+      {
+        id: 1,
+        x: 340,
+        y: 165,
+        w: 220,
+        h: 135,
+        elevation: 30,
+        rampSides: ['s', 'e'],
+        kind: 'ruin_ledge',
+        label: 'Atalaya Norte-Oeste',
+      },
+      {
+        id: 2,
+        x: 1040,
+        y: 165,
+        w: 220,
+        h: 135,
+        elevation: 30,
+        rampSides: ['s', 'w'],
+        kind: 'ruin_ledge',
+        label: 'Atalaya Norte-Este',
+      },
+      {
+        id: 3,
+        x: 680,
+        y: 660,
+        w: 240,
+        h: 130,
+        elevation: 24,
+        rampSides: ['n', 'e', 'w'],
+        kind: 'ruin_ledge',
+        label: 'Terraza del Altar',
+      },
+    ];
+
     rawObstacles = [
-      { x: 470, y: 195, w: 120, h: 26, kind: 'cover' },
-      { x: 1010, y: 195, w: 120, h: 26, kind: 'cover' },
-      { x: 745, y: 265, w: 110, h: 28, kind: 'cover' },
-      { x: 560, y: 390, w: 30, h: 125, kind: 'wall' },
-      { x: 1010, y: 390, w: 30, h: 125, kind: 'wall' },
-      { x: 735, y: 470, w: 130, h: 32, kind: 'cover' },
-      { x: 310, y: 450, w: 75, h: 75, kind: 'pillar' },
-      { x: 1215, y: 450, w: 75, h: 75, kind: 'pillar' },
-      { x: 465, y: 650, w: 130, h: 28, kind: 'cover' },
-      { x: 1005, y: 650, w: 130, h: 28, kind: 'cover' },
-      { x: 260, y: 745, w: 110, h: 30, kind: 'wall' },
-      { x: 1230, y: 745, w: 110, h: 30, kind: 'wall' },
-      // Arcos de ruina laterales y bloques tácticos
-      { x: 185, y: 540, w: 28, h: 105, kind: 'cover' },
-      { x: 1387, y: 540, w: 28, h: 105, kind: 'cover' },
-      { x: 760, y: 140, w: 80, h: 48, kind: 'pillar' },
-      { x: 530, y: 340, w: 26, h: 26, kind: 'barrel' },
-      { x: 1044, y: 340, w: 26, h: 26, kind: 'barrel' },
-      { x: 787, y: 545, w: 26, h: 26, kind: 'barrel' },
-      { x: 770, y: 380, w: 32, h: 32, kind: 'crate' },
-      { x: 770, y: 600, w: 32, h: 32, kind: 'crate' },
-      { x: 410, y: 420, w: 32, h: 32, kind: 'crate' },
-      { x: 1158, y: 420, w: 32, h: 32, kind: 'crate' },
+      // Parapetos en las cornisas elevadas
+      { x: 390, y: 266, w: 125, h: 26, kind: 'cover', material: 'stone' },
+      { x: 1085, y: 266, w: 125, h: 26, kind: 'cover', material: 'stone' },
+      { x: 725, y: 664, w: 150, h: 26, kind: 'cover', material: 'stone' },
+      // Columnata central y muros de templo rotos
+      { x: 745, y: 220, w: 110, h: 28, kind: 'cover', material: 'stone' },
+      { x: 545, y: 375, w: 30, h: 130, kind: 'wall', material: 'stone' },
+      { x: 1025, y: 375, w: 30, h: 130, kind: 'wall', material: 'stone' },
+      { x: 735, y: 455, w: 130, h: 34, kind: 'cover', material: 'stone' },
+      { x: 260, y: 430, w: 72, h: 72, kind: 'pillar', material: 'stone' },
+      { x: 1268, y: 430, w: 72, h: 72, kind: 'pillar', material: 'stone' },
+      { x: 425, y: 590, w: 110, h: 28, kind: 'cover', material: 'stone' },
+      { x: 1065, y: 590, w: 110, h: 28, kind: 'cover', material: 'stone' },
+      { x: 220, y: 690, w: 115, h: 30, kind: 'wall', material: 'stone' },
+      { x: 1265, y: 690, w: 115, h: 30, kind: 'wall', material: 'stone' },
+      { x: 165, y: 510, w: 28, h: 105, kind: 'cover', material: 'stone' },
+      { x: 1407, y: 510, w: 28, h: 105, kind: 'cover', material: 'stone' },
+      { x: 760, y: 125, w: 80, h: 52, kind: 'pillar', material: 'stone' },
+      // Barriles y cajas olvidadas entre escombros
+      { x: 510, y: 335, w: 26, h: 26, kind: 'barrel' },
+      { x: 1064, y: 335, w: 26, h: 26, kind: 'barrel' },
+      { x: 787, y: 530, w: 26, h: 26, kind: 'barrel' },
+      { x: 770, y: 355, w: 32, h: 32, kind: 'crate' },
+      { x: 400, y: 405, w: 32, h: 32, kind: 'crate' },
+      { x: 1168, y: 405, w: 32, h: 32, kind: 'crate' },
+    ];
+
+    props = [
+      { id: 1, x: 145, y: 350, w: 48, h: 48, z: 0, kind: 'foliage' },
+      { id: 2, x: 1410, y: 350, w: 48, h: 48, z: 0, kind: 'foliage' },
+      { id: 3, x: 600, y: 150, w: 44, h: 44, z: 0, kind: 'foliage' },
+      { id: 4, x: 960, y: 150, w: 44, h: 44, z: 0, kind: 'foliage' },
+      { id: 5, x: 460, y: 740, w: 46, h: 46, z: 0, kind: 'rubble' },
+      { id: 6, x: 1100, y: 740, w: 46, h: 46, z: 0, kind: 'rubble' },
+      { id: 7, x: 645, y: 445, w: 36, h: 36, z: 0, kind: 'rubble' },
+      { id: 8, x: 920, y: 445, w: 36, h: 36, z: 0, kind: 'rubble' },
     ];
   } else if (key === 'compound') {
+    // COMPLEJO URBANO: almacenes interiores con puertas reales, callejones CQB y pasarelas metálicas elevadas
+    elevationZones = [
+      {
+        id: 1,
+        x: 150,
+        y: 340,
+        w: 115,
+        h: 300,
+        elevation: 34,
+        rampSides: ['n', 's'],
+        kind: 'catwalk',
+        label: 'Pasarela Logística O',
+      },
+      {
+        id: 2,
+        x: 1335,
+        y: 340,
+        w: 115,
+        h: 300,
+        elevation: 34,
+        rampSides: ['n', 's'],
+        kind: 'catwalk',
+        label: 'Pasarela Logística E',
+      },
+      {
+        id: 3,
+        x: 680,
+        y: 120,
+        w: 240,
+        h: 110,
+        elevation: 22,
+        rampSides: ['e', 'w'],
+        kind: 'platform',
+        label: 'Muelle Norte',
+      },
+    ];
+
     rawObstacles = [
-      { x: 460, y: 160, w: 32, h: 170, kind: 'wall' },
-      { x: 1108, y: 160, w: 32, h: 170, kind: 'wall' },
-      { x: 640, y: 220, w: 320, h: 30, kind: 'wall' },
-      { x: 310, y: 380, w: 165, h: 30, kind: 'wall' },
-      { x: 1125, y: 380, w: 165, h: 30, kind: 'wall' },
-      { x: 620, y: 420, w: 32, h: 160, kind: 'wall' },
-      { x: 948, y: 420, w: 32, h: 160, kind: 'wall' },
-      { x: 740, y: 472, w: 120, h: 56, kind: 'cover' },
-      { x: 450, y: 610, w: 140, h: 30, kind: 'cover' },
-      { x: 1010, y: 610, w: 140, h: 30, kind: 'cover' },
-      { x: 300, y: 710, w: 72, h: 72, kind: 'pillar' },
-      { x: 1228, y: 710, w: 72, h: 72, kind: 'pillar' },
-      { x: 660, y: 680, w: 30, h: 90, kind: 'cover' },
-      { x: 910, y: 680, w: 30, h: 90, kind: 'cover' },
-      // Parapetos de patio exterior para rutas de flanqueo
-      { x: 185, y: 475, w: 85, h: 28, kind: 'cover' },
-      { x: 1330, y: 475, w: 85, h: 28, kind: 'cover' },
-      { x: 600, y: 350, w: 26, h: 26, kind: 'barrel' },
-      { x: 974, y: 350, w: 26, h: 26, kind: 'barrel' },
-      { x: 495, y: 515, w: 26, h: 26, kind: 'barrel' },
-      { x: 1079, y: 515, w: 26, h: 26, kind: 'barrel' },
-      { x: 780, y: 360, w: 32, h: 32, kind: 'crate' },
-      { x: 784, y: 612, w: 32, h: 32, kind: 'crate' },
+      // Almacén Central (interior CQB con puertas amplias N, S, E, O)
+      { x: 615, y: 365, w: 135, h: 28, kind: 'wall', material: 'concrete' },
+      { x: 850, y: 365, w: 135, h: 28, kind: 'wall', material: 'concrete' },
+      { x: 615, y: 607, w: 135, h: 28, kind: 'wall', material: 'concrete' },
+      { x: 850, y: 607, w: 135, h: 28, kind: 'wall', material: 'concrete' },
+      { x: 615, y: 393, w: 28, h: 72, kind: 'wall', material: 'concrete' },
+      { x: 615, y: 535, w: 28, h: 72, kind: 'wall', material: 'concrete' },
+      { x: 957, y: 393, w: 28, h: 72, kind: 'wall', material: 'concrete' },
+      { x: 957, y: 535, w: 28, h: 72, kind: 'wall', material: 'concrete' },
+      // Mesa/cobertura táctica dentro del almacén
+      { x: 745, y: 472, w: 110, h: 56, kind: 'cover', material: 'metal' },
+      // Almacenes laterales (pabellón Oeste y Este con accesos)
+      { x: 350, y: 270, w: 155, h: 28, kind: 'wall', material: 'concrete' },
+      { x: 350, y: 465, w: 155, h: 28, kind: 'wall', material: 'concrete' },
+      { x: 1095, y: 270, w: 155, h: 28, kind: 'wall', material: 'concrete' },
+      { x: 1095, y: 465, w: 155, h: 28, kind: 'wall', material: 'concrete' },
+      // Barandillas de cobertura en pasarelas
+      { x: 235, y: 425, w: 24, h: 130, kind: 'cover', material: 'metal' },
+      { x: 1341, y: 425, w: 24, h: 130, kind: 'cover', material: 'metal' },
+      // Coberturas de patio sur y muelles
+      { x: 430, y: 655, w: 130, h: 28, kind: 'cover', material: 'sandbag' },
+      { x: 1040, y: 655, w: 130, h: 28, kind: 'cover', material: 'sandbag' },
+      { x: 310, y: 720, w: 72, h: 72, kind: 'pillar', material: 'concrete' },
+      { x: 1218, y: 720, w: 72, h: 72, kind: 'pillar', material: 'concrete' },
+      { x: 750, y: 222, w: 100, h: 26, kind: 'cover', material: 'metal' },
+      // Barriles de combustible y cajas de carga
+      { x: 560, y: 315, w: 26, h: 26, kind: 'barrel' },
+      { x: 1014, y: 315, w: 26, h: 26, kind: 'barrel' },
+      { x: 485, y: 545, w: 26, h: 26, kind: 'barrel' },
+      { x: 1089, y: 545, w: 26, h: 26, kind: 'barrel' },
+      { x: 784, y: 315, w: 32, h: 32, kind: 'crate' },
+      { x: 784, y: 675, w: 32, h: 32, kind: 'crate' },
+      { x: 425, y: 365, w: 32, h: 32, kind: 'crate' },
+      { x: 1143, y: 365, w: 32, h: 32, kind: 'crate' },
+    ];
+
+    props = [
+      { id: 1, x: 710, y: 145, w: 32, h: 32, z: 22, kind: 'vent' },
+      { id: 2, x: 860, y: 145, w: 32, h: 32, z: 22, kind: 'vent' },
+      { id: 3, x: 185, y: 375, w: 22, h: 22, z: 34, kind: 'lamp' },
+      { id: 4, x: 1395, y: 375, w: 22, h: 22, z: 34, kind: 'lamp' },
+      { id: 5, x: 540, y: 740, w: 38, h: 26, z: 0, kind: 'rubble' },
+      { id: 6, x: 1020, y: 740, w: 38, h: 26, z: 0, kind: 'rubble' },
     ];
   } else if (key === 'nexus') {
+    // NEXO TÁCTICO: complejo cibernético de reactor simétrico con núcleo elevado, corredores laterales y racks blindados
+    elevationZones = [
+      {
+        id: 1,
+        x: 670,
+        y: 390,
+        w: 260,
+        h: 220,
+        elevation: 28,
+        rampSides: ['n', 's', 'e', 'w'],
+        kind: 'core_dais',
+        label: 'Núcleo del Reactor',
+      },
+      {
+        id: 2,
+        x: 280,
+        y: 430,
+        w: 140,
+        h: 140,
+        elevation: 24,
+        rampSides: ['n', 's'],
+        kind: 'catwalk',
+        label: 'Nodo Oeste',
+      },
+      {
+        id: 3,
+        x: 1180,
+        y: 430,
+        w: 140,
+        h: 140,
+        elevation: 24,
+        rampSides: ['n', 's'],
+        kind: 'catwalk',
+        label: 'Nodo Este',
+      },
+    ];
+
     rawObstacles = [
-      { x: 720, y: 310, w: 160, h: 32, kind: 'wall' },
-      { x: 720, y: 658, w: 160, h: 32, kind: 'wall' },
-      { x: 580, y: 380, w: 32, h: 240, kind: 'wall' },
-      { x: 988, y: 380, w: 32, h: 240, kind: 'wall' },
-      { x: 765, y: 445, w: 70, h: 110, kind: 'pillar' },
-      { x: 380, y: 220, w: 110, h: 30, kind: 'cover' },
-      { x: 1110, y: 220, w: 110, h: 30, kind: 'cover' },
-      { x: 320, y: 480, w: 30, h: 140, kind: 'cover' },
-      { x: 1250, y: 480, w: 30, h: 140, kind: 'cover' },
-      { x: 500, y: 740, w: 120, h: 30, kind: 'cover' },
-      { x: 980, y: 740, w: 120, h: 30, kind: 'cover' },
-      { x: 225, y: 345, w: 65, h: 65, kind: 'pillar' },
-      { x: 1310, y: 345, w: 65, h: 65, kind: 'pillar' },
-      { x: 750, y: 160, w: 100, h: 30, kind: 'cover' },
-      { x: 750, y: 745, w: 100, h: 30, kind: 'cover' },
-      // Contrafuertes de pasillos diagonales
-      { x: 430, y: 360, w: 28, h: 80, kind: 'cover' },
-      { x: 1142, y: 360, w: 28, h: 80, kind: 'cover' },
-      { x: 620, y: 340, w: 26, h: 26, kind: 'barrel' },
-      { x: 954, y: 340, w: 26, h: 26, kind: 'barrel' },
-      { x: 620, y: 634, w: 26, h: 26, kind: 'barrel' },
-      { x: 954, y: 634, w: 26, h: 26, kind: 'barrel' },
-      { x: 480, y: 480, w: 32, h: 32, kind: 'crate' },
-      { x: 1088, y: 480, w: 32, h: 32, kind: 'crate' },
+      // Anillo de contención alrededor del núcleo (con 4 puertas amplias)
+      { x: 695, y: 310, w: 210, h: 28, kind: 'wall', material: 'cyber' },
+      { x: 695, y: 662, w: 210, h: 28, kind: 'wall', material: 'cyber' },
+      { x: 560, y: 385, w: 30, h: 230, kind: 'wall', material: 'cyber' },
+      { x: 1010, y: 385, w: 30, h: 230, kind: 'wall', material: 'cyber' },
+      // Núcleo del reactor
+      { x: 765, y: 455, w: 70, h: 90, kind: 'pillar', material: 'cyber' },
+      // Racks y deflectores perimetrales
+      { x: 375, y: 215, w: 115, h: 28, kind: 'cover', material: 'cyber' },
+      { x: 1110, y: 215, w: 115, h: 28, kind: 'cover', material: 'cyber' },
+      { x: 392, y: 465, w: 24, h: 70, kind: 'cover', material: 'cyber' },
+      { x: 1184, y: 465, w: 24, h: 70, kind: 'cover', material: 'cyber' },
+      { x: 485, y: 745, w: 125, h: 28, kind: 'cover', material: 'cyber' },
+      { x: 990, y: 745, w: 125, h: 28, kind: 'cover', material: 'cyber' },
+      { x: 200, y: 340, w: 66, h: 66, kind: 'pillar', material: 'metal' },
+      { x: 1334, y: 340, w: 66, h: 66, kind: 'pillar', material: 'metal' },
+      { x: 745, y: 150, w: 110, h: 28, kind: 'cover', material: 'cyber' },
+      { x: 745, y: 755, w: 110, h: 28, kind: 'cover', material: 'cyber' },
+      // Celdas de energía (barriles) y nodos (cajas)
+      { x: 618, y: 336, w: 26, h: 26, kind: 'barrel' },
+      { x: 956, y: 336, w: 26, h: 26, kind: 'barrel' },
+      { x: 618, y: 638, w: 26, h: 26, kind: 'barrel' },
+      { x: 956, y: 638, w: 26, h: 26, kind: 'barrel' },
+      { x: 468, y: 484, w: 32, h: 32, kind: 'crate' },
+      { x: 1100, y: 484, w: 32, h: 32, kind: 'crate' },
+    ];
+
+    props = [
+      { id: 1, x: 790, y: 405, w: 20, h: 42, z: 28, kind: 'conduit' },
+      { id: 2, x: 790, y: 553, w: 20, h: 42, z: 28, kind: 'conduit' },
+      { id: 3, x: 315, y: 488, w: 22, h: 22, z: 24, kind: 'antenna' },
+      { id: 4, x: 1263, y: 488, w: 22, h: 22, z: 24, kind: 'antenna' },
+      { id: 5, x: 640, y: 200, w: 24, h: 24, z: 0, kind: 'banner' },
+      { id: 6, x: 940, y: 200, w: 24, h: 24, z: 0, kind: 'banner' },
     ];
   } else {
-    // Arena Procedural con validación estricta de pasillos (>= 56 px entre obstáculos sólidos)
+    // ARENA PROCEDURAL: elevaciones simétricas + obstáculos con pasillos validados (>= 58px)
     const rng = mulberry32(seed || 7711);
+    const platY = Math.round(350 + rng() * 140);
+    elevationZones = [
+      {
+        id: 1,
+        x: 690,
+        y: 410,
+        w: 220,
+        h: 180,
+        elevation: 22,
+        rampSides: ['n', 's'],
+        kind: 'platform',
+        label: 'Meseta Central',
+      },
+      {
+        id: 2,
+        x: 250,
+        y: platY,
+        w: 145,
+        h: 180,
+        elevation: 26,
+        rampSides: ['e', 'w'],
+        kind: 'platform',
+      },
+      {
+        id: 3,
+        x: ARENA_W - 250 - 145,
+        y: platY,
+        w: 145,
+        h: 180,
+        elevation: 26,
+        rampSides: ['e', 'w'],
+        kind: 'platform',
+      },
+    ];
+
     rawObstacles = [
-      { x: 755, y: 455, w: 90, h: 90, kind: rng() > 0.4 ? 'pillar' : 'cover' },
+      {
+        x: 755,
+        y: 455,
+        w: 90,
+        h: 90,
+        kind: rng() > 0.4 ? 'pillar' : 'cover',
+        material: 'concrete',
+      },
     ];
 
     let attempts = 0;
     let pairsPlaced = 0;
-    while (pairsPlaced < 10 && attempts < 60) {
+    while (pairsPlaced < 10 && attempts < 70) {
       attempts++;
       const roll = rng();
       const kind: ArenaObstacle['kind'] =
-        roll > 0.78 ? 'barrel' : roll > 0.62 ? 'crate' : roll > 0.28 ? 'cover' : rng() > 0.45 ? 'wall' : 'pillar';
+        roll > 0.78
+          ? 'barrel'
+          : roll > 0.62
+            ? 'crate'
+            : roll > 0.28
+              ? 'cover'
+              : rng() > 0.45
+                ? 'wall'
+                : 'pillar';
       const horiz = rng() > 0.5;
       const w =
         kind === 'barrel'
           ? 26
           : kind === 'crate'
-          ? 32
-          : kind === 'cover'
-          ? horiz
-            ? 106
-            : 28
-          : kind === 'wall'
-          ? horiz
-            ? 112
-            : 30
-          : 64 + Math.floor(rng() * 20);
+            ? 32
+            : kind === 'cover'
+              ? horiz
+                ? 106
+                : 28
+              : kind === 'wall'
+                ? horiz
+                  ? 112
+                  : 30
+                : 64 + Math.floor(rng() * 20);
       const h =
         kind === 'barrel'
           ? 26
           : kind === 'crate'
-          ? 32
-          : kind === 'cover'
-          ? horiz
-            ? 28
-            : 106
-          : kind === 'wall'
-          ? horiz
-            ? 30
-            : 112
-          : w;
+            ? 32
+            : kind === 'cover'
+              ? horiz
+                ? 28
+                : 106
+              : kind === 'wall'
+                ? horiz
+                  ? 30
+                  : 112
+                : w;
 
       const x = Math.round(190 + rng() * 545);
       const y = Math.round(145 + rng() * 665);
 
-      const leftOb = { x, y, w, h, kind };
-      const rightOb = { x: ARENA_W - x - w, y, w, h, kind };
+      const leftOb: RawObstacle = { x, y, w, h, kind, material: 'concrete' };
+      const rightOb: RawObstacle = { x: ARENA_W - x - w, y, w, h, kind, material: 'concrete' };
 
       if (overlapsAnySpawn(leftOb, teamSpawns) || overlapsAnySpawn(rightOb, teamSpawns)) {
         continue;
@@ -277,9 +603,16 @@ export function generateArenaMap(key: ArenaMapKey, seed = 4201): ArenaMapData {
       }
       pairsPlaced++;
     }
+
+    props = [
+      { id: 1, x: 705, y: 425, w: 24, h: 24, z: 22, kind: 'vent' },
+      { id: 2, x: 870, y: 550, w: 24, h: 24, z: 22, kind: 'vent' },
+      { id: 3, x: 310, y: platY + 75, w: 20, h: 20, z: 26, kind: 'antenna' },
+      { id: 4, x: ARENA_W - 330, y: platY + 75, w: 20, h: 20, z: 26, kind: 'antenna' },
+    ];
   }
 
-  const obstacles = processObstacles(rawObstacles);
+  const obstacles = processObstacles(rawObstacles, elevationZones);
 
   return {
     key,
@@ -287,16 +620,18 @@ export function generateArenaMap(key: ArenaMapKey, seed = 4201): ArenaMapData {
       key === 'arena_proc'
         ? `Arena Procedural #${seed % 10000}`
         : key === 'bunker'
-        ? 'Búnker Central'
-        : key === 'ruins'
-        ? 'Ruinas Cruzadas'
-        : key === 'compound'
-        ? 'Complejo Urbano'
-        : 'Nexo Táctico',
+          ? 'Búnker Central'
+          : key === 'ruins'
+            ? 'Ruinas Cruzadas'
+            : key === 'compound'
+              ? 'Complejo Urbano'
+              : 'Nexo Táctico',
     seed,
     width: ARENA_W,
     height: ARENA_H,
     obstacles,
+    elevationZones,
+    props,
     teamSpawns,
   };
 }

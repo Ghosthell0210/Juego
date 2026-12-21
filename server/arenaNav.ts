@@ -1,7 +1,8 @@
-import { ArenaMapData, ArenaObstacle, Vec2 } from '../shared/types.ts';
+import { ArenaMapData, ArenaObstacle, ElevationZone, Vec2 } from '../shared/types.ts';
+import { getMapElevationAt, RAMP_RUN_PX } from './arenaMaps.ts';
 
 /**
- * EvoArena — Navegación A* dinámica con coste de peligros y búsqueda de cobertura.
+ * EvoArena — Navegación A* dinámica con elevaciones/rampas, coste de peligros y búsqueda de cobertura.
  * Malla de 40x25 celdas (40px por celda sobre 1600x1000) optimizada con typed arrays
  * para funcionar a 60 Hz incluso con aceleración 25x–100x sin presión de GC.
  */
@@ -64,6 +65,20 @@ function segmentHitsRect(
   return t0 <= t1;
 }
 
+function isPointOnRampEdge(zones: ElevationZone[] | undefined, x: number, y: number): boolean {
+  if (!zones) return false;
+  for (let i = 0; i < zones.length; i++) {
+    const z = zones[i];
+    const pad = RAMP_RUN_PX + 14;
+    if (x < z.x - pad || x > z.x + z.w + pad || y < z.y - pad || y > z.y + z.h + pad) continue;
+    if (z.rampSides.includes('w') && Math.abs(x - z.x) <= pad && y >= z.y - 10 && y <= z.y + z.h + 10) return true;
+    if (z.rampSides.includes('e') && Math.abs(x - (z.x + z.w)) <= pad && y >= z.y - 10 && y <= z.y + z.h + 10) return true;
+    if (z.rampSides.includes('n') && Math.abs(y - z.y) <= pad && x >= z.x - 10 && x <= z.x + z.w + 10) return true;
+    if (z.rampSides.includes('s') && Math.abs(y - (z.y + z.h)) <= pad && x >= z.x - 10 && x <= z.x + z.w + 10) return true;
+  }
+  return false;
+}
+
 export class ArenaNavGrid {
   public readonly cols: number;
   public readonly rows: number;
@@ -72,6 +87,8 @@ export class ArenaNavGrid {
   public readonly cellSize: number;
 
   private readonly blocked: Uint8Array;
+  private readonly cellElevation: Float32Array;
+  private readonly cellRamp: Uint8Array;
   private readonly wallPenalty: Float32Array;
   private readonly dangerCost: Float32Array;
   private readonly gScore: Float32Array;
@@ -95,6 +112,8 @@ export class ArenaNavGrid {
     const total = this.cols * this.rows;
 
     this.blocked = new Uint8Array(total);
+    this.cellElevation = new Float32Array(total);
+    this.cellRamp = new Uint8Array(total);
     this.wallPenalty = new Float32Array(total);
     this.dangerCost = new Float32Array(total);
     this.gScore = new Float32Array(total);
@@ -112,6 +131,8 @@ export class ArenaNavGrid {
     this.map = map;
     this.blocked.fill(0);
     this.wallPenalty.fill(0);
+    this.cellElevation.fill(0);
+    this.cellRamp.fill(0);
 
     const clearance = 14;
     for (let r = 0; r < this.rows; r++) {
@@ -119,6 +140,9 @@ export class ArenaNavGrid {
       for (let c = 0; c < this.cols; c++) {
         const cx = (c + 0.5) * this.cellSize;
         const idx = r * this.cols + c;
+
+        this.cellElevation[idx] = getMapElevationAt(map, cx, cy);
+        this.cellRamp[idx] = isPointOnRampEdge(map.elevationZones, cx, cy) ? 1 : 0;
 
         // Mantener margen de seguridad respecto al borde
         if (cx < 20 || cx > this.width - 20 || cy < 20 || cy > this.height - 20) {
@@ -145,7 +169,7 @@ export class ArenaNavGrid {
         if (isBlocked) {
           this.blocked[idx] = 1;
         } else if (minEdgeDist < 34) {
-          this.wallPenalty[idx] = 0.55;
+          this.wallPenalty[idx] = 0.5;
         }
       }
     }
@@ -193,6 +217,12 @@ export class ArenaNavGrid {
     return this.blocked[r * this.cols + c] === 1;
   }
 
+  private canStepBetweenCells(fromIdx: number, toIdx: number): boolean {
+    const dz = Math.abs(this.cellElevation[fromIdx] - this.cellElevation[toIdx]);
+    if (dz <= 9) return true;
+    return this.cellRamp[fromIdx] === 1 || this.cellRamp[toIdx] === 1;
+  }
+
   public findNearestWalkable(c: number, r: number): { c: number; r: number } | null {
     if (!this.isBlocked(c, r)) return { c, r };
     for (let rad = 1; rad <= 5; rad++) {
@@ -225,19 +255,36 @@ export class ArenaNavGrid {
         return false;
       }
     }
+    // Verificar que el atajo no cruce un borde abrupto de plataforma sin rampa
+    const zones = this.map.elevationZones;
+    if (zones && zones.length > 0) {
+      const dist = Math.hypot(x2 - x1, y2 - y1);
+      const samples = Math.min(12, Math.max(2, Math.ceil(dist / 36)));
+      let prevZ = getMapElevationAt(this.map, x1, y1);
+      for (let s = 1; s <= samples; s++) {
+        const t = s / samples;
+        const sx = x1 + (x2 - x1) * t;
+        const sy = y1 + (y2 - y1) * t;
+        const curZ = getMapElevationAt(this.map, sx, sy);
+        if (Math.abs(curZ - prevZ) > 12 && !isPointOnRampEdge(zones, sx, sy)) {
+          return false;
+        }
+        prevZ = curZ;
+      }
+    }
     return true;
   }
 
   /**
    * Encuentra una ruta A* suavizada desde (sx, sy) hasta (gx, gy).
-   * Evita cortar esquinas en diagonal y respeta zonas de peligro activas.
+   * Evita cortar esquinas en diagonal, respeta rampas de elevación y zonas de peligro activas.
    */
   public findPath(
     sx: number,
     sy: number,
     gx: number,
     gy: number,
-    maxWaypoints = 5,
+    maxWaypoints = 6,
     avoidHazards = true
   ): Vec2[] {
     const startRaw = this.worldToCell(sx, sy);
@@ -250,7 +297,6 @@ export class ArenaNavGrid {
     const goalIdx = goal.r * this.cols + goal.c;
     if (startIdx === goalIdx) return [{ x: gx, y: gy }];
 
-    // Atajo directo si hay línea despejada y no hay peligro elevado entre ambos puntos
     if (!avoidHazards && this.hasDirectClearance(sx, sy, gx, gy, 14)) {
       return [{ x: gx, y: gy }];
     }
@@ -314,7 +360,7 @@ export class ArenaNavGrid {
     let closestH = this.fScore[startIdx];
     let iterations = 0;
 
-    while (heapSize > 0 && iterations < 480) {
+    while (heapSize > 0 && iterations < 540) {
       iterations++;
       const cur = heapPop();
       if (this.closed[cur] === 1 && this.stamp[cur] === rid) continue;
@@ -338,12 +384,12 @@ export class ArenaNavGrid {
         const nr = cr + dr;
         if (this.isBlocked(nc, nr)) continue;
 
-        // Evitar cortar esquinas en diagonal
         if (dc !== 0 && dr !== 0) {
           if (this.isBlocked(cc + dc, cr) || this.isBlocked(cc, cr + dr)) continue;
         }
 
         const nIdx = nr * this.cols + nc;
+        if (!this.canStepBetweenCells(cur, nIdx)) continue;
         if (this.stamp[nIdx] === rid && this.closed[nIdx] === 1) continue;
 
         const hazard = avoidHazards ? this.dangerCost[nIdx] : 0;
@@ -384,7 +430,7 @@ export class ArenaNavGrid {
       return [{ x: gx, y: gy }];
     }
 
-    // String-pulling suave (salta nodos intermedios si hay paso limpio y poco peligro)
+    // String-pulling suave respetando rampas y peligros
     const smoothed: Vec2[] = [];
     let anchorX = sx;
     let anchorY = sy;
@@ -393,7 +439,6 @@ export class ArenaNavGrid {
       let farthest = i;
       for (let j = Math.min(rawPts.length - 1, i + 12); j > i; j--) {
         if (this.hasDirectClearance(anchorX, anchorY, rawPts[j].x, rawPts[j].y, 12)) {
-          // Verificar que el atajo no cruce una celda de alto peligro
           const mx = (anchorX + rawPts[j].x) * 0.5;
           const my = (anchorY + rawPts[j].y) * 0.5;
           const mc = this.worldToCell(mx, my);
@@ -416,15 +461,32 @@ export class ArenaNavGrid {
     return smoothed;
   }
 
+  private nearUnexplodedBarrel(px: number, py: number): number {
+    let penalty = 0;
+    for (let i = 0; i < this.map.obstacles.length; i++) {
+      const ob = this.map.obstacles[i];
+      if (ob.destroyed || ob.kind !== 'barrel') continue;
+      const bx = ob.x + ob.w * 0.5;
+      const by = ob.y + ob.h * 0.5;
+      const d = Math.hypot(px - bx, py - by);
+      if (d < 110) {
+        penalty += (110 - d) * 1.4;
+      }
+    }
+    return penalty;
+  }
+
   /**
-   * Busca el mejor punto de cobertura cercano que bloquee la línea de tiro respecto al enemigo.
+   * Busca el mejor punto de cobertura cercano (cara opuesta + esquinas de asomo)
+   * evitando barriles explosivos y premiando altura táctica cuando conviene.
    */
   public findCoverPoint(
     sx: number,
     sy: number,
     threatX: number,
     threatY: number,
-    maxSearchDist = 260
+    maxSearchDist = 280,
+    preferElevation = false
   ): Vec2 | null {
     let best: Vec2 | null = null;
     let bestScore = -INF;
@@ -442,30 +504,45 @@ export class ArenaNavGrid {
       const awayLen = Math.hypot(awayX, awayY) || 1;
       const nx = awayX / awayLen;
       const ny = awayY / awayLen;
+      const perpX = -ny;
+      const perpY = nx;
 
-      // Posicionarse en la cara opuesta a la amenaza
-      const pad = 26;
-      const px = Math.max(30, Math.min(this.width - 30, cx + nx * (Math.max(ob.w, ob.h) * 0.5 + pad)));
-      const py = Math.max(30, Math.min(this.height - 30, cy + ny * (Math.max(ob.w, ob.h) * 0.5 + pad)));
+      const pad = 25;
+      const reachX = ob.w * 0.5 + pad;
+      const reachY = ob.h * 0.5 + pad;
+      const candidates: Vec2[] = [
+        { x: cx + nx * reachX, y: cy + ny * reachY },
+        { x: cx + nx * reachX + perpX * 26, y: cy + ny * reachY + perpY * 26 },
+        { x: cx + nx * reachX - perpX * 26, y: cy + ny * reachY - perpY * 26 },
+      ];
 
-      const cell = this.worldToCell(px, py);
-      if (this.isBlocked(cell.c, cell.r)) continue;
+      for (let k = 0; k < candidates.length; k++) {
+        const px = Math.max(30, Math.min(this.width - 30, candidates[k].x));
+        const py = Math.max(30, Math.min(this.height - 30, candidates[k].y));
 
-      const blocksLoS = segmentHitsRect(px, py, threatX, threatY, ob.x, ob.y, ob.w, ob.h);
-      const distMove = Math.hypot(px - sx, py - sy);
-      const distThreat = Math.hypot(px - threatX, py - threatY);
-      const hazard = this.dangerCost[cell.r * this.cols + cell.c];
+        const cell = this.worldToCell(px, py);
+        if (this.isBlocked(cell.c, cell.r)) continue;
 
-      const score =
-        (blocksLoS ? 120 : -20) +
-        (ob.kind === 'cover' || ob.kind === 'wall' ? 28 : 12) +
-        Math.min(90, distThreat * 0.22) -
-        distMove * 0.65 -
-        hazard * 80;
+        const blocksLoS = segmentHitsRect(px, py, threatX, threatY, ob.x, ob.y, ob.w, ob.h);
+        const distMove = Math.hypot(px - sx, py - sy);
+        const distThreat = Math.hypot(px - threatX, py - threatY);
+        const hazard = this.dangerCost[cell.r * this.cols + cell.c];
+        const barrelPenalty = this.nearUnexplodedBarrel(px, py);
+        const elevBonus = (preferElevation ? 1.8 : 0.7) * this.cellElevation[cell.r * this.cols + cell.c];
 
-      if (score > bestScore) {
-        bestScore = score;
-        best = { x: Math.round(px), y: Math.round(py) };
+        const score =
+          (blocksLoS ? 128 : -25) +
+          (ob.kind === 'cover' || ob.kind === 'wall' ? 30 : 14) +
+          elevBonus +
+          Math.min(90, distThreat * 0.22) -
+          distMove * 0.62 -
+          hazard * 85 -
+          barrelPenalty;
+
+        if (score > bestScore) {
+          bestScore = score;
+          best = { x: Math.round(px), y: Math.round(py) };
+        }
       }
     }
 
@@ -473,14 +550,14 @@ export class ArenaNavGrid {
   }
 
   /**
-   * Calcula un punto de flanqueo lateral para evitar que el escuadrón avance en fila ("efecto ovejas").
+   * Calcula un punto de flanqueo lateral buscando rutas alternativas libres de peligros.
    */
   public findFlankPoint(
     sx: number,
     sy: number,
     targetX: number,
     targetY: number,
-    flankSide: number, // -1 izq, +1 der
+    flankSide: number,
     desiredDist = 200
   ): Vec2 {
     const dx = targetX - sx;
@@ -491,17 +568,35 @@ export class ArenaNavGrid {
     const px = -uy * flankSide;
     const py = ux * flankSide;
 
-    const rawX = targetX - ux * (desiredDist * 0.55) + px * Math.min(250, Math.max(120, dist * 0.45));
-    const rawY = targetY - uy * (desiredDist * 0.55) + py * Math.min(250, Math.max(120, dist * 0.45));
+    const lateralScales = [1.0, 1.35, 0.7];
+    let bestPt: Vec2 | null = null;
+    let bestScore = -INF;
 
-    const clampedX = Math.max(46, Math.min(this.width - 46, rawX));
-    const clampedY = Math.max(46, Math.min(this.height - 46, rawY));
-    const cell = this.worldToCell(clampedX, clampedY);
-    const valid = this.findNearestWalkable(cell.c, cell.r);
-    return valid ? this.cellToWorld(valid.c, valid.r) : { x: clampedX, y: clampedY };
+    for (let i = 0; i < lateralScales.length; i++) {
+      const lat = Math.min(270, Math.max(115, dist * 0.45)) * lateralScales[i];
+      const rawX = targetX - ux * (desiredDist * 0.55) + px * lat;
+      const rawY = targetY - uy * (desiredDist * 0.55) + py * lat;
+      const clampedX = Math.max(46, Math.min(this.width - 46, rawX));
+      const clampedY = Math.max(46, Math.min(this.height - 46, rawY));
+      const cell = this.worldToCell(clampedX, clampedY);
+      const valid = this.findNearestWalkable(cell.c, cell.r);
+      if (!valid) continue;
+      const pt = this.cellToWorld(valid.c, valid.r);
+      const nIdx = valid.r * this.cols + valid.c;
+      const score = 100 - this.dangerCost[nIdx] * 60 + this.cellElevation[nIdx] * 0.5;
+      if (score > bestScore) {
+        bestScore = score;
+        bestPt = pt;
+      }
+    }
+
+    return bestPt ?? { x: Math.max(46, Math.min(this.width - 46, targetX)), y: Math.max(46, Math.min(this.height - 46, targetY)) };
   }
 }
 
 export function isObstacleCover(ob: ArenaObstacle): boolean {
-  return !ob.destroyed && (ob.kind === 'cover' || ob.kind === 'wall' || ob.kind === 'pillar' || ob.kind === 'crate');
+  return (
+    !ob.destroyed &&
+    (ob.kind === 'cover' || ob.kind === 'wall' || ob.kind === 'pillar' || ob.kind === 'crate')
+  );
 }

@@ -8,6 +8,8 @@ import {
   ArenaEventSnapshot,
   ArenaMapData,
   DroneSnapshot,
+  GraphicsQualitySetting,
+  GraphicsQualityTier,
   ProjectileSnapshot,
   RoomPhase,
   SmokeCloudSnapshot,
@@ -18,7 +20,9 @@ import {
 } from '../../shared/types.ts';
 import {
   afterSoftwareDraw,
+  CLIENT_RAMP_RUN_PX,
   createDrone3D,
+  createGrenadeMeshes3D,
   createRadialShadowTexture,
   createSoldier3D,
   createSoldierSharedAssets,
@@ -27,6 +31,8 @@ import {
   detectSoftwareWebGL,
   disposeThreeHierarchy,
   DroneRig3D,
+  getClientMapElevationAt,
+  resolveGraphicsQuality,
   SoldierRig3D,
   to3DX,
   to3DZ,
@@ -35,6 +41,7 @@ import {
 import {
   createArmorSteelPBR,
   createConcreteWallPBR,
+  createCyberMetalPBR,
   createGravelGroundTexture,
   createHazardBarrierTexture,
   createIndustrialFloorPBR,
@@ -43,6 +50,7 @@ import {
   createSkyDomeTexture,
   createSoldierIntentSpriteTexture,
   createSoldierPBRBundle,
+  createStoneWallPBR,
 } from '../lib/pbrTextures.ts';
 import {
   applyBlastToRagdoll,
@@ -72,6 +80,8 @@ interface Arena3DCanvasProps {
   showSensors: boolean;
   showAiDebug?: boolean;
   phase: RoomPhase;
+  qualitySetting?: GraphicsQualitySetting;
+  onResolvedQuality?: (tier: GraphicsQualityTier) => void;
 }
 
 type ArenaCameraView3D = 'orbit' | 'follow' | 'action' | 'tactical';
@@ -191,6 +201,8 @@ export const Arena3DCanvas: React.FC<Arena3DCanvasProps> = ({
   showSensors,
   showAiDebug = false,
   phase,
+  qualitySetting = 'auto',
+  onResolvedQuality,
 }) => {
   const mountRef = useRef<HTMLDivElement | null>(null);
   const [camMode, setCamMode] = useState<ArenaCameraView3D>('orbit');
@@ -204,6 +216,7 @@ export const Arena3DCanvas: React.FC<Arena3DCanvasProps> = ({
   const showAiDebugRef = useRef<boolean>(showAiDebug);
   const phaseRef = useRef<RoomPhase>(phase);
   const onSelectSoldierRef = useRef(onSelectSoldier);
+  const onResolvedQualityRef = useRef(onResolvedQuality);
   const resetCamTriggerRef = useRef(0);
 
   useEffect(() => {
@@ -234,6 +247,10 @@ export const Arena3DCanvas: React.FC<Arena3DCanvasProps> = ({
     onSelectSoldierRef.current = onSelectSoldier;
   }, [onSelectSoldier]);
 
+  useEffect(() => {
+    onResolvedQualityRef.current = onResolvedQuality;
+  }, [onResolvedQuality]);
+
   // Keyboard shortcuts: C = cycle camera mode, Q = swap shoulder in follow mode
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -259,9 +276,12 @@ export const Arena3DCanvas: React.FC<Arena3DCanvasProps> = ({
 
   const sceneVersionKey = useMemo(() => {
     const obsKey = arenaMap.obstacles.map((o) => `${o.id},${o.x},${o.y},${o.w},${o.h}`).join(';');
+    const elevKey = (arenaMap.elevationZones ?? [])
+      .map((z) => `${z.id},${z.x},${z.y},${z.w},${z.h},${z.elevation}`)
+      .join(';');
     const sqKey = squadsMeta.map((s) => `${s.index}:${s.color}`).join(',');
-    return `${arenaMap.key}|${arenaMap.seed}|${arenaMap.width}x${arenaMap.height}|${weather}|${obsKey}|${sqKey}`;
-  }, [arenaMap, weather, squadsMeta]);
+    return `${arenaMap.key}|${arenaMap.seed}|${arenaMap.width}x${arenaMap.height}|${weather}|${qualitySetting}|${obsKey}|${elevKey}|${sqKey}`;
+  }, [arenaMap, weather, squadsMeta, qualitySetting]);
 
   useEffect(() => {
     const container = mountRef.current;
@@ -270,14 +290,73 @@ export const Arena3DCanvas: React.FC<Arena3DCanvasProps> = ({
     const squadsMeta = squadsMetaRef.current;
 
     const isSoftwareGl = detectSoftwareWebGL();
-    const { renderer, envRT, envTex } = createStudioRenderer(container, isSoftwareGl);
-    const maxAniso = renderer.capabilities.getMaxAnisotropy();
+    const quality = resolveGraphicsQuality(qualitySetting, isSoftwareGl);
+    onResolvedQualityRef.current?.(quality.tier);
+
+    const { renderer, envRT, envTex } = createStudioRenderer(container, isSoftwareGl, quality);
+    const maxAniso = Math.min(quality.tier === 'low' ? 2 : 8, renderer.capabilities.getMaxAnisotropy());
     const isWet = weather === 'wet';
 
+    // Map-specific atmospheric mood & surface palettes
+    const mapAtmosphere =
+      arenaMap.key === 'ruins'
+        ? {
+            sky: isWet ? 0x161b22 : 0x5c4c3b,
+            fog: isWet ? 0x191f28 : 0x6b5a47,
+            hemiTop: isWet ? 0x8ea4b8 : 0xe8d4b4,
+            hemiBot: isWet ? 0x25211c : 0x47392a,
+            keyColor: isWet ? 0xc2d2e0 : 0xffd296,
+            floorTint: isWet ? 0xa3b1be : 0xcbbba4,
+            outerTint: 0x6e604e,
+            centerColor: 0xd6b87c,
+          }
+        : arenaMap.key === 'nexus'
+          ? {
+              sky: isWet ? 0x09131d : 0x182534,
+              fog: isWet ? 0x0b1622 : 0x1a2838,
+              hemiTop: 0x7dd3fc,
+              hemiBot: 0x0f172a,
+              keyColor: isWet ? 0xbae6fd : 0xdbeafe,
+              floorTint: isWet ? 0x8ca2ba : 0xa3b8cc,
+              outerTint: 0x1d2939,
+              centerColor: 0x22d3ee,
+            }
+          : arenaMap.key === 'compound'
+            ? {
+                sky: isWet ? 0x101822 : 0x3f474e,
+                fog: isWet ? 0x141d29 : 0x4b5358,
+                hemiTop: isWet ? 0x94b2cc : 0xd2d7db,
+                hemiBot: 0x2d3236,
+                keyColor: isWet ? 0xcad8e6 : 0xffe4bd,
+                floorTint: isWet ? 0xaab7c4 : 0xd8dce0,
+                outerTint: 0x3e4449,
+                centerColor: 0xeab308,
+              }
+            : arenaMap.key === 'bunker'
+              ? {
+                  sky: isWet ? 0x0e141c : 0x2b323a,
+                  fog: isWet ? 0x101822 : 0x323942,
+                  hemiTop: isWet ? 0x88a4bd : 0xb5c0ca,
+                  hemiBot: 0x24282b,
+                  keyColor: isWet ? 0xc2d4e4 : 0xffdeb0,
+                  floorTint: isWet ? 0x98a8b8 : 0xc0c6cc,
+                  outerTint: 0x353b40,
+                  centerColor: 0xf59e0b,
+                }
+              : {
+                  sky: isWet ? 0x101822 : 0x3b444e,
+                  fog: isWet ? 0x141d29 : 0x4b5156,
+                  hemiTop: isWet ? 0x94b2cc : 0xc7ccd0,
+                  hemiBot: isWet ? 0x1b2024 : 0x38362e,
+                  keyColor: isWet ? 0xcad8e6 : 0xffdfb0,
+                  floorTint: 0xffffff,
+                  outerTint: 0xffffff,
+                  centerColor: 0xd6b87c,
+                };
+
     const scene = new THREE.Scene();
-    const skyColor = isWet ? 0x101822 : 0x3b444e;
-    scene.background = new THREE.Color(skyColor);
-    scene.fog = new THREE.FogExp2(isWet ? 0x141d29 : 0x4b5156, isWet ? 0.0085 : 0.0046);
+    scene.background = new THREE.Color(mapAtmosphere.sky);
+    scene.fog = new THREE.FogExp2(mapAtmosphere.fog, isWet ? 0.0085 : 0.0044);
     if (envTex) scene.environment = envTex;
 
     const skyTex = createSkyDomeTexture(isWet);
@@ -303,15 +382,15 @@ export const Arena3DCanvas: React.FC<Arena3DCanvasProps> = ({
     controls.maxDistance = 105;
     controls.target.set(0, 0.9, 0);
 
-    // Military-industrial dusk / overcast lighting
-    const hemi = new THREE.HemisphereLight(isWet ? 0x94b2cc : 0xc7ccd0, isWet ? 0x1b2024 : 0x38362e, isWet ? 0.8 : 1.05);
+    // Military-industrial / themed lighting tuned per map + adaptive quality
+    const hemi = new THREE.HemisphereLight(mapAtmosphere.hemiTop, mapAtmosphere.hemiBot, isWet ? 0.82 : 1.08);
     scene.add(hemi);
 
-    const keyLight = new THREE.DirectionalLight(isWet ? 0xcad8e6 : 0xffdfb0, isWet ? 1.5 : 2.1);
+    const keyLight = new THREE.DirectionalLight(mapAtmosphere.keyColor, isWet ? 1.55 : 2.15);
     keyLight.position.set(34, 52, 24);
-    if (!isSoftwareGl) {
+    if (quality.enableShadows && !isSoftwareGl) {
       keyLight.castShadow = true;
-      keyLight.shadow.mapSize.set(2048, 2048);
+      keyLight.shadow.mapSize.set(quality.shadowMapSize, quality.shadowMapSize);
       keyLight.shadow.camera.left = -48;
       keyLight.shadow.camera.right = 48;
       keyLight.shadow.camera.top = 34;
@@ -330,17 +409,20 @@ export const Arena3DCanvas: React.FC<Arena3DCanvasProps> = ({
     // Procedural PBR Texture Sets
     const floorPBR = createIndustrialFloorPBR(isWet, maxAniso);
     const concretePBR = createConcreteWallPBR(maxAniso, arenaMap.seed + 11);
+    const stonePBR = createStoneWallPBR(maxAniso, arenaMap.seed + 17);
     const sandbagPBR = createSandbagPBR(maxAniso, arenaMap.seed + 23);
     const armorPBR = createArmorSteelPBR(maxAniso, arenaMap.seed + 37);
+    const cyberPBR = createCyberMetalPBR(maxAniso, arenaMap.seed + 41);
     const cratePBR = createMilitaryCratePBR(maxAniso, arenaMap.seed + 53);
     const gravelTex = createGravelGroundTexture(isWet, maxAniso);
     const hazardTex = createHazardBarrierTexture(maxAniso);
     hazardTex.repeat.set(8, 1);
 
-    // Extended outer military compound terrain
+    // Extended outer terrain
     const outerTerrain = new THREE.Mesh(
       new THREE.PlaneGeometry(300, 300).rotateX(-Math.PI / 2),
       new THREE.MeshStandardMaterial({
+        color: mapAtmosphere.outerTint,
         map: gravelTex,
         roughness: 0.94,
         metalness: 0.02,
@@ -355,6 +437,7 @@ export const Arena3DCanvas: React.FC<Arena3DCanvasProps> = ({
     const arenaFloor = new THREE.Mesh(
       new THREE.PlaneGeometry(arenaW, arenaH).rotateX(-Math.PI / 2),
       new THREE.MeshStandardMaterial({
+        color: mapAtmosphere.floorTint,
         map: floorPBR.map,
         bumpMap: floorPBR.bumpMap,
         bumpScale: 0.04,
@@ -370,9 +453,9 @@ export const Arena3DCanvas: React.FC<Arena3DCanvasProps> = ({
     const centerRing = new THREE.Mesh(
       new THREE.RingGeometry(5.9, 6.25, 48).rotateX(-Math.PI / 2),
       new THREE.MeshBasicMaterial({
-        color: 0xd6b87c,
+        color: mapAtmosphere.centerColor,
         transparent: true,
-        opacity: 0.28,
+        opacity: 0.3,
         side: THREE.DoubleSide,
       })
     );
@@ -422,7 +505,8 @@ export const Arena3DCanvas: React.FC<Arena3DCanvasProps> = ({
       [-arenaW * 0.5 - 3.6, arenaH * 0.5 + 3.6],
       [arenaW * 0.5 + 3.6, arenaH * 0.5 + 3.6],
     ];
-    for (const [tx, tz] of cornerOffsets) {
+    for (let ci = 0; ci < cornerOffsets.length; ci++) {
+      const [tx, tz] = cornerOffsets[ci];
       const mast = new THREE.Mesh(new THREE.BoxGeometry(0.45, 11.5, 0.45), towerMat);
       mast.position.set(tx, 5.75, tz);
       mast.castShadow = true;
@@ -432,9 +516,17 @@ export const Arena3DCanvas: React.FC<Arena3DCanvasProps> = ({
       const bulb = new THREE.Mesh(new THREE.PlaneGeometry(1.75, 0.42), lampMat);
       bulb.position.set(0, 0, 0.47);
       head.add(bulb);
-      const pl = new THREE.PointLight(isWet ? 0xffe4bd : 0xffd79e, isWet ? 18 : 12, 34, 1.8);
-      pl.position.set(tx * 0.88, 10.6, tz * 0.88);
-      scene.add(mast, head, pl);
+      scene.add(mast, head);
+      if (ci < quality.cornerLightCount) {
+        const pl = new THREE.PointLight(
+          arenaMap.key === 'nexus' ? 0x7dd3fc : isWet ? 0xffe4bd : 0xffd79e,
+          isWet ? 18 : 12,
+          34,
+          1.8
+        );
+        pl.position.set(tx * 0.88, 10.6, tz * 0.88);
+        scene.add(pl);
+      }
     }
 
     const siloMat = new THREE.MeshStandardMaterial({
@@ -467,13 +559,29 @@ export const Arena3DCanvas: React.FC<Arena3DCanvasProps> = ({
       scene.add(m);
     }
 
-    // 3D Obstacles with PBR textures
+    // 3D Obstacles with PBR materials (concrete, stone, metal, cyber, sandbag)
     const concreteMat = new THREE.MeshStandardMaterial({
       map: concretePBR.map,
       bumpMap: concretePBR.bumpMap,
       bumpScale: 0.06,
       roughness: 0.88,
       metalness: 0.06,
+    });
+    const stoneMat = new THREE.MeshStandardMaterial({
+      map: stonePBR.map,
+      bumpMap: stonePBR.bumpMap,
+      bumpScale: 0.09,
+      roughness: 0.92,
+      metalness: 0.04,
+    });
+    const cyberMat = new THREE.MeshStandardMaterial({
+      map: cyberPBR.map,
+      bumpMap: cyberPBR.bumpMap,
+      bumpScale: 0.05,
+      emissive: 0x064e63,
+      emissiveIntensity: 0.42,
+      roughness: 0.34,
+      metalness: 0.78,
     });
     const concreteCapMat = new THREE.MeshStandardMaterial({ color: 0x484e54, roughness: 0.82, metalness: 0.14 });
     const sandbagMat = new THREE.MeshStandardMaterial({
@@ -483,7 +591,13 @@ export const Arena3DCanvas: React.FC<Arena3DCanvasProps> = ({
       roughness: 0.96,
       metalness: 0.02,
     });
-    const coverStripMat = new THREE.MeshStandardMaterial({ color: 0xc28b24, roughness: 0.65, metalness: 0.18 });
+    const coverStripMat = new THREE.MeshStandardMaterial({
+      color: arenaMap.key === 'nexus' ? 0x22d3ee : 0xc28b24,
+      emissive: arenaMap.key === 'nexus' ? 0x0891b2 : 0x000000,
+      emissiveIntensity: arenaMap.key === 'nexus' ? 0.55 : 0,
+      roughness: 0.65,
+      metalness: 0.18,
+    });
     const pillarMat = new THREE.MeshStandardMaterial({
       map: armorPBR.map,
       bumpMap: armorPBR.bumpMap,
@@ -502,6 +616,175 @@ export const Arena3DCanvas: React.FC<Arena3DCanvasProps> = ({
     });
     const crateTrimMat = new THREE.MeshStandardMaterial({ color: 0x3b4032, roughness: 0.72, metalness: 0.28 });
 
+    // Raised Elevation Zones (bunker roofs, catwalks, ruin ledges, dais) + Sloped Ramp Wedges
+    const platformMat =
+      arenaMap.key === 'ruins'
+        ? stoneMat
+        : arenaMap.key === 'nexus'
+          ? cyberMat
+          : arenaMap.key === 'compound'
+            ? pillarMat
+            : concreteMat;
+    const rampDeckMat = new THREE.MeshStandardMaterial({
+      color: arenaMap.key === 'nexus' ? 0x164e63 : 0x3b424c,
+      roughness: 0.72,
+      metalness: 0.35,
+    });
+    const buildRampWedge = (
+      cx: number,
+      cz: number,
+      widthX: number,
+      depthZ: number,
+      heightY: number,
+      side: 'n' | 's' | 'e' | 'w'
+    ) => {
+      const len = side === 'n' || side === 's' ? depthZ : widthX;
+      const span = side === 'n' || side === 's' ? widthX : depthZ;
+      const shape = new THREE.Shape();
+      shape.moveTo(-len * 0.5, 0);
+      shape.lineTo(len * 0.5, 0);
+      shape.lineTo(len * 0.5, heightY);
+      shape.closePath();
+      const geo = new THREE.ExtrudeGeometry(shape, { depth: span, bevelEnabled: false });
+      geo.translate(0, 0, -span * 0.5);
+      const mesh = new THREE.Mesh(geo, rampDeckMat);
+      mesh.receiveShadow = true;
+      mesh.castShadow = true;
+      if (side === 'w') {
+        // rises from -X (ground) to +X (platform)
+      } else if (side === 'e') {
+        mesh.rotation.y = Math.PI;
+      } else if (side === 'n') {
+        mesh.rotation.y = -Math.PI * 0.5;
+      } else {
+        mesh.rotation.y = Math.PI * 0.5;
+      }
+      mesh.position.set(cx, 0, cz);
+      scene.add(mesh);
+    };
+
+    for (const ez of arenaMap.elevationZones ?? []) {
+      const rampRun = CLIENT_RAMP_RUN_PX;
+      const hasW = ez.rampSides.includes('w');
+      const hasE = ez.rampSides.includes('e');
+      const hasN = ez.rampSides.includes('n');
+      const hasS = ez.rampSides.includes('s');
+      const flatX = ez.x + (hasW ? rampRun : 0);
+      const flatY = ez.y + (hasN ? rampRun : 0);
+      const flatW = Math.max(24, ez.w - (hasW ? rampRun : 0) - (hasE ? rampRun : 0));
+      const flatH = Math.max(24, ez.h - (hasN ? rampRun : 0) - (hasS ? rampRun : 0));
+      const hY = ez.elevation * WORLD_SCALE;
+
+      const deckW = flatW * WORLD_SCALE;
+      const deckD = flatH * WORLD_SCALE;
+      const deckX = to3DX(flatX + flatW * 0.5, arenaMap.width);
+      const deckZ = to3DZ(flatY + flatH * 0.5, arenaMap.height);
+      const deck = new THREE.Mesh(new THREE.BoxGeometry(deckW, hY, deckD), platformMat);
+      deck.position.set(deckX, hY * 0.5, deckZ);
+      deck.receiveShadow = true;
+      deck.castShadow = true;
+      const trim = new THREE.Mesh(new THREE.BoxGeometry(deckW + 0.08, 0.08, deckD + 0.08), coverStripMat);
+      trim.position.set(deckX, hY - 0.03, deckZ);
+      scene.add(deck, trim);
+
+      const rW = rampRun * WORLD_SCALE;
+      if (hasW) {
+        buildRampWedge(
+          to3DX(ez.x + rampRun * 0.5, arenaMap.width),
+          deckZ,
+          rW,
+          deckD,
+          hY,
+          'w'
+        );
+      }
+      if (hasE) {
+        buildRampWedge(
+          to3DX(ez.x + ez.w - rampRun * 0.5, arenaMap.width),
+          deckZ,
+          rW,
+          deckD,
+          hY,
+          'e'
+        );
+      }
+      if (hasN) {
+        buildRampWedge(
+          deckX,
+          to3DZ(ez.y + rampRun * 0.5, arenaMap.height),
+          deckW,
+          rW,
+          hY,
+          'n'
+        );
+      }
+      if (hasS) {
+        buildRampWedge(
+          deckX,
+          to3DZ(ez.y + ez.h - rampRun * 0.5, arenaMap.height),
+          deckW,
+          rW,
+          hY,
+          's'
+        );
+      }
+    }
+
+    // Tactical decorative props (skipped on low quality tier for mobile performance)
+    if (quality.renderProps && arenaMap.props) {
+      const foliageMat = new THREE.MeshStandardMaterial({ color: 0x2f4f2f, roughness: 0.92, metalness: 0.02 });
+      const glowCyanMat = new THREE.MeshStandardMaterial({
+        color: 0x22d3ee,
+        emissive: 0x22d3ee,
+        emissiveIntensity: 1.25,
+        roughness: 0.25,
+      });
+      for (const pr of arenaMap.props) {
+        const px = to3DX(pr.x + pr.w * 0.5, arenaMap.width);
+        const pz = to3DZ(pr.y + pr.h * 0.5, arenaMap.height);
+        const py = (pr.z ?? getClientMapElevationAt(arenaMap, pr.x + pr.w * 0.5, pr.y + pr.h * 0.5)) * WORLD_SCALE;
+        const pw = pr.w * WORLD_SCALE;
+        const pd = pr.h * WORLD_SCALE;
+        if (pr.kind === 'antenna') {
+          const base = new THREE.Mesh(new THREE.BoxGeometry(pw * 0.7, 0.3, pd * 0.7), steelCapMat);
+          base.position.set(px, py + 0.15, pz);
+          const mast = new THREE.Mesh(new THREE.CylinderGeometry(0.05, 0.08, 2.8, 8), concreteCapMat);
+          mast.position.set(px, py + 1.55, pz);
+          const tip = new THREE.Mesh(new THREE.SphereGeometry(0.11, 8, 8), glowCyanMat);
+          tip.position.set(px, py + 2.95, pz);
+          scene.add(base, mast, tip);
+        } else if (pr.kind === 'vent') {
+          const vent = new THREE.Mesh(new THREE.BoxGeometry(pw, 0.55, pd), steelCapMat);
+          vent.position.set(px, py + 0.275, pz);
+          vent.castShadow = true;
+          scene.add(vent);
+        } else if (pr.kind === 'rubble') {
+          const rock = new THREE.Mesh(new THREE.DodecahedronGeometry(Math.max(pw, pd) * 0.38, 0), stoneMat);
+          rock.position.set(px, py + 0.22, pz);
+          rock.scale.set(1.2, 0.55, 1.0);
+          rock.rotation.y = pr.id * 1.1;
+          scene.add(rock);
+        } else if (pr.kind === 'foliage') {
+          const bush = new THREE.Mesh(new THREE.DodecahedronGeometry(Math.max(pw, pd) * 0.42, 1), foliageMat);
+          bush.position.set(px, py + 0.32, pz);
+          bush.scale.set(1.1, 0.72, 1.1);
+          scene.add(bush);
+        } else if (pr.kind === 'conduit') {
+          const pylon = new THREE.Mesh(new THREE.BoxGeometry(pw, 1.85, pd), cyberMat);
+          pylon.position.set(px, py + 0.92, pz);
+          const core = new THREE.Mesh(new THREE.BoxGeometry(pw * 0.6, 1.4, pd * 0.6), glowCyanMat);
+          core.position.set(px, py + 0.95, pz);
+          scene.add(pylon, core);
+        } else {
+          const post = new THREE.Mesh(new THREE.CylinderGeometry(0.08, 0.1, 2.2, 8), steelCapMat);
+          post.position.set(px, py + 1.1, pz);
+          const head = new THREE.Mesh(new THREE.BoxGeometry(0.35, 0.18, 0.28), lampMat);
+          head.position.set(px, py + 2.2, pz);
+          scene.add(post, head);
+        }
+      }
+    }
+
     const obstacleMeshes = new Map<number, THREE.Object3D[]>();
     const obstacleBoxes3D: ObstacleBox3D[] = [];
     const arenaHalfW = arenaW * 0.5;
@@ -512,66 +795,84 @@ export const Arena3DCanvas: React.FC<Arena3DCanvasProps> = ({
       const od = ob.h * WORLD_SCALE;
       const ox = to3DX(ob.x + ob.w * 0.5, arenaMap.width);
       const oz = to3DZ(ob.y + ob.h * 0.5, arenaMap.height);
+      const baseY = (ob.elevation ?? 0) * WORLD_SCALE;
       const parts: THREE.Object3D[] = [];
       let obHeight = 1.5;
 
+      const wallMat =
+        ob.material === 'stone'
+          ? stoneMat
+          : ob.material === 'cyber'
+            ? cyberMat
+            : ob.material === 'metal'
+              ? pillarMat
+              : concreteMat;
+      const coverMat =
+        ob.material === 'stone'
+          ? stoneMat
+          : ob.material === 'cyber'
+            ? cyberMat
+            : ob.material === 'concrete'
+              ? concreteMat
+              : sandbagMat;
+
       if (ob.kind === 'wall') {
         const h = 2.4;
-        obHeight = h + 0.18;
-        const base = new THREE.Mesh(new THREE.BoxGeometry(ow, h, od), concreteMat);
-        base.position.set(ox, h * 0.5, oz);
+        obHeight = baseY + h + 0.18;
+        const base = new THREE.Mesh(new THREE.BoxGeometry(ow, h, od), wallMat);
+        base.position.set(ox, baseY + h * 0.5, oz);
         base.castShadow = true;
         base.receiveShadow = true;
         const cap = new THREE.Mesh(new THREE.BoxGeometry(ow + 0.14, 0.18, od + 0.14), concreteCapMat);
-        cap.position.set(ox, h + 0.09, oz);
+        cap.position.set(ox, baseY + h + 0.09, oz);
         cap.castShadow = true;
         scene.add(base, cap);
         parts.push(base, cap);
       } else if (ob.kind === 'cover') {
         const h = 0.98;
-        obHeight = h + 0.1;
-        const base = new THREE.Mesh(new THREE.BoxGeometry(ow, h, od), sandbagMat);
-        base.position.set(ox, h * 0.5, oz);
+        obHeight = baseY + h + 0.1;
+        const base = new THREE.Mesh(new THREE.BoxGeometry(ow, h, od), coverMat);
+        base.position.set(ox, baseY + h * 0.5, oz);
         base.castShadow = true;
         base.receiveShadow = true;
         const strip = new THREE.Mesh(new THREE.BoxGeometry(ow * 0.92, 0.1, od * 0.92), coverStripMat);
-        strip.position.set(ox, h + 0.05, oz);
+        strip.position.set(ox, baseY + h + 0.05, oz);
         scene.add(base, strip);
         parts.push(base, strip);
       } else if (ob.kind === 'barrel') {
         const rad = Math.min(ow, od) * 0.5;
         const h = 1.25;
-        obHeight = h;
-        const drum = new THREE.Mesh(new THREE.CylinderGeometry(rad, rad, h, 16), barrelMat);
-        drum.position.set(ox, h * 0.5, oz);
+        obHeight = baseY + h;
+        const drum = new THREE.Mesh(new THREE.CylinderGeometry(rad, rad, h, 14), barrelMat);
+        drum.position.set(ox, baseY + h * 0.5, oz);
         drum.castShadow = true;
         drum.receiveShadow = true;
-        const band = new THREE.Mesh(new THREE.CylinderGeometry(rad * 1.03, rad * 1.03, 0.22, 16), barrelBandMat);
-        band.position.set(ox, h * 0.55, oz);
+        const band = new THREE.Mesh(new THREE.CylinderGeometry(rad * 1.03, rad * 1.03, 0.22, 14), barrelBandMat);
+        band.position.set(ox, baseY + h * 0.55, oz);
         scene.add(drum, band);
         parts.push(drum, band);
       } else if (ob.kind === 'crate') {
         const h = Math.max(1.05, Math.min(1.5, Math.min(ow, od) * 0.72));
-        obHeight = h + 0.06;
+        obHeight = baseY + h + 0.06;
         const box = new THREE.Mesh(new THREE.BoxGeometry(ow, h, od), crateMat);
-        box.position.set(ox, h * 0.5, oz);
+        box.position.set(ox, baseY + h * 0.5, oz);
         box.castShadow = true;
         box.receiveShadow = true;
         const lid = new THREE.Mesh(new THREE.BoxGeometry(ow * 1.03, 0.12, od * 1.03), crateTrimMat);
-        lid.position.set(ox, h - 0.04, oz);
+        lid.position.set(ox, baseY + h - 0.04, oz);
         scene.add(box, lid);
         parts.push(box, lid);
       } else {
         const h = 2.9;
-        obHeight = h + 0.24;
-        const base = new THREE.Mesh(new THREE.BoxGeometry(ow, h, od), pillarMat);
-        base.position.set(ox, h * 0.5, oz);
+        obHeight = baseY + h + 0.24;
+        const base = new THREE.Mesh(new THREE.BoxGeometry(ow, h, od), ob.material === 'cyber' ? cyberMat : pillarMat);
+        base.position.set(ox, baseY + h * 0.5, oz);
         base.castShadow = true;
         base.receiveShadow = true;
         const cap = new THREE.Mesh(new THREE.BoxGeometry(ow * 0.78, 0.24, od * 0.78), steelCapMat);
-        cap.position.set(ox, h + 0.12, oz);
+        cap.position.set(ox, baseY + h + 0.12, oz);
         const beacon = new THREE.Mesh(new THREE.BoxGeometry(ow * 0.4, 0.08, od * 0.4), coverStripMat);
-        beacon.position.set(ox, h + 0.28, oz);
+        beacon.position.set(ox, baseY + h + 0.28, oz);
         scene.add(base, cap, beacon);
         parts.push(base, cap, beacon);
       }
@@ -643,7 +944,7 @@ export const Arena3DCanvas: React.FC<Arena3DCanvasProps> = ({
     scene.add(aiPathLines);
     const squadColors3D = squadsMeta.map((sq) => new THREE.Color(sq.color));
 
-    // Realistic Ballistic Projectile Pool (FMJ Copper Bullet Core + Subtle Aerodynamic Tracer Wake)
+    // Realistic Ballistic Projectile Pool (FMJ Copper Bullet Core + Air-Wake + 3D Spinning Grenades w/ Ground Shadows)
     const projGroup = new THREE.Group();
     scene.add(projGroup);
     const bulletSlugGeo = new THREE.LatheGeometry(
@@ -660,7 +961,8 @@ export const Arena3DCanvas: React.FC<Arena3DCanvasProps> = ({
     const tracerWakeGeo = new THREE.CylinderGeometry(0.004, 0.018, 1.0, 6);
     tracerWakeGeo.rotateZ(-Math.PI / 2);
     tracerWakeGeo.translate(-0.52, 0, 0);
-    const grenadeGeo = new THREE.SphereGeometry(0.24, 10, 8);
+    const grenadeShadowGeo = new THREE.PlaneGeometry(0.62, 0.62).rotateX(-Math.PI / 2);
+    const grenadeTemplates = createGrenadeMeshes3D();
 
     const copperBulletMat = new THREE.MeshStandardMaterial({
       color: 0xe0913c,
@@ -683,31 +985,52 @@ export const Arena3DCanvas: React.FC<Arena3DCanvasProps> = ({
       depthWrite: false,
       blending: THREE.AdditiveBlending,
     });
-    const fragGrenadeMat = new THREE.MeshStandardMaterial({
-      color: 0x3f6212,
-      emissive: 0xef4444,
-      emissiveIntensity: 0.9,
-    });
-    const empGrenadeMat = new THREE.MeshStandardMaterial({
-      color: 0x1e293b,
-      emissive: 0x22d3ee,
-      emissiveIntensity: 1.05,
-    });
-    const smokeGrenadeMat = new THREE.MeshStandardMaterial({
-      color: 0x64748b,
-      emissive: 0xe2e8f0,
-      emissiveIntensity: 0.65,
+    const grenadeShadowMat = new THREE.MeshBasicMaterial({
+      map: shadowTex,
+      transparent: true,
+      opacity: 0.48,
+      depthWrite: false,
     });
 
-    const projPool: { root: THREE.Group; core: THREE.Mesh; wake: THREE.Mesh }[] = [];
+    const projPool: {
+      root: THREE.Group;
+      core: THREE.Mesh;
+      wake: THREE.Mesh;
+      grenadeWrap: THREE.Group;
+      fragGroup: THREE.Group;
+      empGroup: THREE.Group;
+      smokeGroup: THREE.Group;
+      gShadow: THREE.Mesh;
+      spinX: number;
+      spinY: number;
+      spinZ: number;
+    }[] = [];
     for (let i = 0; i < 72; i++) {
       const root = new THREE.Group();
       const core = new THREE.Mesh(bulletSlugGeo, copperBulletMat);
       const wake = new THREE.Mesh(tracerWakeGeo, wakeBulletMat);
-      root.add(core, wake);
+      const grenadeWrap = new THREE.Group();
+      const gBuilt = grenadeTemplates.buildGrenadeSlot();
+      grenadeWrap.add(gBuilt.fragGroup, gBuilt.empGroup, gBuilt.smokeGroup);
+      grenadeWrap.visible = false;
+      const gShadow = new THREE.Mesh(grenadeShadowGeo, grenadeShadowMat);
+      gShadow.visible = false;
+      root.add(core, wake, grenadeWrap);
       root.visible = false;
-      projGroup.add(root);
-      projPool.push({ root, core, wake });
+      projGroup.add(root, gShadow);
+      projPool.push({
+        root,
+        core,
+        wake,
+        grenadeWrap,
+        fragGroup: gBuilt.fragGroup,
+        empGroup: gBuilt.empGroup,
+        smokeGroup: gBuilt.smokeGroup,
+        gShadow,
+        spinX: 0,
+        spinY: 0,
+        spinZ: 0,
+      });
     }
 
     // Pooled gunpowder muzzle smoke puffs (non-laser firearm firing smoke)
@@ -878,10 +1201,21 @@ export const Arena3DCanvas: React.FC<Arena3DCanvasProps> = ({
       }
     };
 
-    // Rain in storm weather
+    // Pooled dynamic explosion flash lights (medium/high tiers only)
+    const expFlashLights: { light: THREE.PointLight; life: number; maxLife: number }[] = [];
+    const expLightCount = quality.tier === 'low' ? 0 : 2;
+    for (let i = 0; i < expLightCount; i++) {
+      const pl = new THREE.PointLight(0xff9f43, 0, 24, 1.8);
+      pl.visible = false;
+      scene.add(pl);
+      expFlashLights.push({ light: pl, life: 0, maxLife: 0.35 });
+    }
+    let expFlashCursor = 0;
+
+    // Rain in storm weather (scaled by graphics quality tier)
     let rainPoints: THREE.Points | null = null;
     if (isWet) {
-      const count = 420;
+      const count = quality.rainCount;
       const rPos = new Float32Array(count * 3);
       for (let i = 0; i < count; i++) {
         rPos[i * 3] = (Math.random() - 0.5) * 90;
@@ -991,6 +1325,8 @@ export const Arena3DCanvas: React.FC<Arena3DCanvasProps> = ({
         const rig = soldierRigs[i];
         const tx = to3DX(s.x, arenaMap.width);
         const tz = to3DZ(s.y, arenaMap.height);
+        const terrainZ = getClientMapElevationAt(arenaMap, s.x, s.y);
+        const terrainY = terrainZ * WORLD_SCALE;
 
         let st = soldierInterp.get(s.id);
         const respawned = st && !st.alive && s.alive;
@@ -1008,31 +1344,42 @@ export const Arena3DCanvas: React.FC<Arena3DCanvasProps> = ({
           }
           const prevX = st.x;
           const prevZ = st.z;
+          const prevFwd = st.fwdSpeed;
           st.x = THREE.MathUtils.damp(st.x, tx, 20, dt);
           st.z = THREE.MathUtils.damp(st.z, tz, 20, dt);
           const dx = st.x - prevX;
           const dz = st.z - prevZ;
           const moved = Math.hypot(dx, dz);
-          const instSpeed = Math.min(1, moved / Math.max(0.001, dt * 6.5));
+          const vxWorld = s.vx !== undefined ? s.vx * WORLD_SCALE : dx / Math.max(0.001, dt);
+          const vzWorld = s.vy !== undefined ? s.vy * WORLD_SCALE : dz / Math.max(0.001, dt);
+          const instSpeed = Math.min(1.15, Math.hypot(vxWorld, vzWorld) / 6.5);
           st.speed = THREE.MathUtils.damp(st.speed, s.alive ? instSpeed : 0, 12, dt);
 
           const cosA = Math.cos(st.angle);
           const sinA = Math.sin(st.angle);
-          const rawFwd = (dx * cosA + dz * sinA) / Math.max(0.001, dt * 6.5);
-          const rawStrafe = (-dx * sinA + dz * cosA) / Math.max(0.001, dt * 6.5);
-          st.fwdSpeed = THREE.MathUtils.damp(st.fwdSpeed, s.alive ? THREE.MathUtils.clamp(rawFwd, -1, 1) : 0, 10, dt);
-          st.strafeSpeed = THREE.MathUtils.damp(st.strafeSpeed, s.alive ? THREE.MathUtils.clamp(rawStrafe, -1, 1) : 0, 10, dt);
+          const rawFwd = (vxWorld * cosA + vzWorld * sinA) / 6.5;
+          const rawStrafe = (-vxWorld * sinA + vzWorld * cosA) / 6.5;
+          st.fwdSpeed = THREE.MathUtils.damp(st.fwdSpeed, s.alive ? THREE.MathUtils.clamp(rawFwd, -1.1, 1.1) : 0, 11, dt);
+          st.strafeSpeed = THREE.MathUtils.damp(st.strafeSpeed, s.alive ? THREE.MathUtils.clamp(rawStrafe, -1, 1) : 0, 11, dt);
+          const rawAccel = (st.fwdSpeed - prevFwd) / Math.max(0.005, dt);
+          st.accelFwd = THREE.MathUtils.damp(st.accelFwd, THREE.MathUtils.clamp(rawAccel * 0.28, -1, 1), 10, dt);
 
-          if (s.alive && moved > 0.004) {
-            st.walkPhase += moved * 4.5;
+          const stepDist = Math.max(moved, Math.hypot(vxWorld, vzWorld) * dt);
+          if (s.alive && stepDist > 0.003) {
+            st.walkPhase += stepDist * (s.crouching ? 5.2 : 4.2);
           }
           let diff = s.angle - st.angle;
           while (diff > Math.PI) diff -= Math.PI * 2;
           while (diff < -Math.PI) diff += Math.PI * 2;
+          const prevAng = st.angle;
           st.angle += diff * (1 - Math.exp(-20 * dt));
+          let dAng = st.angle - prevAng;
+          while (dAng > Math.PI) dAng -= Math.PI * 2;
+          while (dAng < -Math.PI) dAng += Math.PI * 2;
+          st.turnVel = THREE.MathUtils.damp(st.turnVel, THREE.MathUtils.clamp(dAng / Math.max(0.005, dt) * 0.25, -1.5, 1.5), 14, dt);
         }
 
-        rig.root.position.set(st.x, 0, st.z);
+        rig.root.position.set(st.x, terrainY, st.z);
         rig.root.rotation.y = -st.angle;
 
         if (s.alive) {
@@ -1040,10 +1387,10 @@ export const Arena3DCanvas: React.FC<Arena3DCanvasProps> = ({
             resetRagdoll(rig, st);
           }
           st.alive = true;
-          updateAliveSoldierPose(rig, s, st, now, dt, WORLD_SCALE);
+          updateAliveSoldierPose(rig, s, st, now, dt, WORLD_SCALE, terrainZ);
 
-          const zVal = Math.max(0, s.z ?? 0);
-          const jumpY = zVal * WORLD_SCALE * 1.4;
+          const zRel = Math.max(0, (s.z ?? terrainZ) - terrainZ);
+          const jumpY = zRel * WORLD_SCALE * 1.35;
           const c = st.crouch;
 
           rig.reloadRing.visible = s.reloading;
@@ -1063,7 +1410,7 @@ export const Arena3DCanvas: React.FC<Arena3DCanvasProps> = ({
               const cosF = Math.cos(st.angle);
               const sinF = Math.sin(st.angle);
               const muzReach = s.role === 'sniper' ? 1.18 : s.role === 'assault' ? 0.96 : 0.84;
-              const smY = jumpY + THREE.MathUtils.lerp(1.36, 1.0, c);
+              const smY = terrainY + jumpY + THREE.MathUtils.lerp(1.36, 1.0, c);
               const sm = gunSmokePool[gunSmokeCursor];
               gunSmokeCursor = (gunSmokeCursor + 1) % gunSmokePool.length;
               sm.mesh.position.set(
@@ -1091,7 +1438,7 @@ export const Arena3DCanvas: React.FC<Arena3DCanvasProps> = ({
             const sinF = Math.sin(st.angle);
             const rightX = -sinF;
             const rightZ = cosF;
-            const ejY = jumpY + THREE.MathUtils.lerp(1.24, 0.92, c);
+            const ejY = terrainY + jumpY + THREE.MathUtils.lerp(1.24, 0.92, c);
             cs.mesh.position.set(st.x + cosF * 0.35 + rightX * 0.18, ejY, st.z + sinF * 0.35 + rightZ * 0.18);
             cs.mesh.visible = true;
             const ejSpd = 2.0 + Math.random() * 1.4;
@@ -1277,39 +1624,59 @@ export const Arena3DCanvas: React.FC<Arena3DCanvasProps> = ({
         }
       }
 
-      // Realistic Ballistic Projectiles (FMJ Copper Bullets + Subtle Air-Wake + Grenades)
+      // Realistic Ballistic Projectiles (FMJ Copper Bullets + Subtle Air-Wake + True-3D Spinning Grenades)
       const projs = projectilesRef.current;
       for (let i = 0; i < projPool.length; i++) {
         const slot = projPool[i];
         if (i >= projs.length) {
           slot.root.visible = false;
+          slot.gShadow.visible = false;
           continue;
         }
         const p = projs[i];
         slot.root.visible = true;
         const px = to3DX(p.x, arenaMap.width);
         const pz = to3DZ(p.y, arenaMap.height);
-        slot.root.position.set(px, p.kind === 'grenade' ? 0.55 : p.kind === 'drone' ? 1.85 : 1.04, pz);
+        const floorZ = getClientMapElevationAt(arenaMap, p.x, p.y);
+        const floorY = floorZ * WORLD_SCALE;
 
         if (p.kind === 'grenade') {
-          if (slot.core.geometry !== grenadeGeo) slot.core.geometry = grenadeGeo;
-          const gMat =
-            p.grenadeType === 'emp'
-              ? empGrenadeMat
-              : p.grenadeType === 'smoke'
-              ? smokeGrenadeMat
-              : fragGrenadeMat;
-          if (slot.core.material !== gMat) slot.core.material = gMat;
-          slot.core.scale.setScalar(1);
+          const gZ = p.z ?? floorZ + 12;
+          const gy = Math.max(floorY + 0.14, gZ * WORLD_SCALE);
+          slot.root.position.set(px, gy, pz);
+          slot.core.visible = false;
           slot.wake.visible = false;
-          slot.root.rotation.set(now * 0.01, now * 0.015, 0);
+          slot.grenadeWrap.visible = true;
+          const gType = p.grenadeType ?? 'frag';
+          slot.fragGroup.visible = gType === 'frag';
+          slot.empGroup.visible = gType === 'emp';
+          slot.smokeGroup.visible = gType === 'smoke';
+          slot.root.rotation.set(0, 0, 0);
+
+          const hSpd = Math.hypot(p.vx, p.vy) * WORLD_SCALE;
+          const vSpd = Math.abs(p.vz ?? 0) * WORLD_SCALE;
+          const spinRate = 1.4 + hSpd * 0.95 + vSpd * 0.45;
+          slot.spinX += dt * spinRate;
+          slot.spinY += dt * (spinRate * 0.7);
+          slot.spinZ += dt * (spinRate * 0.45);
+          slot.grenadeWrap.rotation.set(slot.spinX, slot.spinY, slot.spinZ);
+
+          // Grounded shadow anchored directly on terrain / platform directly underneath grenade
+          const heightAboveFloor = Math.max(0, gy - floorY);
+          const shScale = Math.max(0.35, 1 - heightAboveFloor * 0.14);
+          slot.gShadow.visible = true;
+          slot.gShadow.position.set(px, floorY + 0.025, pz);
+          slot.gShadow.scale.setScalar(shScale);
         } else {
-          if (slot.core.geometry !== bulletSlugGeo) slot.core.geometry = bulletSlugGeo;
-          if (slot.core.material !== copperBulletMat) slot.core.material = copperBulletMat;
+          slot.grenadeWrap.visible = false;
+          slot.gShadow.visible = false;
+          slot.core.visible = true;
+          slot.wake.visible = true;
+          const bulletY = floorY + (p.kind === 'drone' ? 1.85 : 1.04);
+          slot.root.position.set(px, bulletY, pz);
           const isSniper = p.kind === 'sniper';
           const isDrone = p.kind === 'drone';
           slot.core.scale.setScalar(isSniper ? 1.45 : isDrone ? 0.95 : 1.1);
-          slot.wake.visible = true;
           const targetWakeMat = isSniper ? wakeSniperMat : wakeBulletMat;
           if (slot.wake.material !== targetWakeMat) slot.wake.material = targetWakeMat;
           slot.wake.scale.set(isSniper ? 1.25 : isDrone ? 0.5 : 0.62, isSniper ? 1.15 : 0.8, isSniper ? 1.15 : 0.8);
@@ -1419,12 +1786,13 @@ export const Arena3DCanvas: React.FC<Arena3DCanvasProps> = ({
 
           const ex = to3DX(ev.x, arenaMap.width);
           const ez = to3DZ(ev.y, arenaMap.height);
+          const evFloorY = getClientMapElevationAt(arenaMap, ev.x, ev.y) * WORLD_SCALE;
           if (ev.kind === 'hit') {
-            emitSparks(ex, 1.0, ez, (Math.random() - 0.5) * 2, (Math.random() - 0.5) * 2, 3);
+            emitSparks(ex, evFloorY + 1.0, ez, (Math.random() - 0.5) * 2, (Math.random() - 0.5) * 2, 3);
             continue;
           }
           if (ev.kind === 'destroy') {
-            emitSparks(ex, 0.9, ez, 0, 0, 10);
+            emitSparks(ex, evFloorY + 0.9, ez, 0, 0, Math.max(4, Math.round(10 * quality.particleScale)));
             const distC = Math.hypot(camera.position.x - ex, camera.position.z - ez);
             camTrauma = Math.min(1, camTrauma + Math.max(0.08, 0.32 * (1 - Math.min(1, distC / 55))));
             continue;
@@ -1457,7 +1825,7 @@ export const Arena3DCanvas: React.FC<Arena3DCanvasProps> = ({
             if (slot.mesh.geometry !== targetGeo) slot.mesh.geometry = targetGeo;
             slot.mat.color.setHex(pulseColor);
             slot.mat.opacity = 0.85;
-            slot.mesh.position.set(ex, isExp ? 0.6 : 0.1, ez);
+            slot.mesh.position.set(ex, evFloorY + (isExp ? 0.6 : 0.1), ez);
             slot.mesh.scale.setScalar(0.25);
             slot.mesh.visible = true;
             slot.active = true;
@@ -1471,6 +1839,22 @@ export const Arena3DCanvas: React.FC<Arena3DCanvasProps> = ({
                 ? 0.52
                 : 0.42;
             slot.maxScale = Math.max(1.2, ev.radius * WORLD_SCALE);
+
+            // Secondary ground shockwave ring on explosions & EMP blasts
+            if (isExp || ev.kind === 'emp') {
+              const waveSlot = pulsePool[pulseCursor];
+              pulseCursor = (pulseCursor + 1) % pulsePool.length;
+              if (waveSlot.mesh.geometry !== ringPulseGeo) waveSlot.mesh.geometry = ringPulseGeo;
+              waveSlot.mat.color.setHex(isExp ? 0xfef08a : 0x67e8f9);
+              waveSlot.mat.opacity = 0.9;
+              waveSlot.mesh.position.set(ex, evFloorY + 0.12, ez);
+              waveSlot.mesh.scale.setScalar(0.35);
+              waveSlot.mesh.visible = true;
+              waveSlot.active = true;
+              waveSlot.life = 0;
+              waveSlot.maxLife = 0.58;
+              waveSlot.maxScale = Math.max(2.0, ev.radius * WORLD_SCALE * 1.25);
+            }
 
             if (ev.kind === 'kill' || ev.kind === 'streak_airstrike') {
               actionFocusX = ex;
@@ -1494,7 +1878,34 @@ export const Arena3DCanvas: React.FC<Arena3DCanvasProps> = ({
               const distToCam = Math.hypot(camera.position.x - ex, camera.position.z - ez);
               const shakeAmt = (ev.weapon === 'airstrike' ? 0.72 : 0.52) * (1 - Math.min(1, distToCam / 68));
               camTrauma = Math.min(1, camTrauma + Math.max(0.12, shakeAmt));
-              emitSparks(ex, 0.6, ez, 0, 0, 12);
+              emitSparks(ex, evFloorY + 0.6, ez, 0, 0, Math.max(4, Math.round(12 * quality.particleScale)));
+
+              if (expFlashLights.length > 0) {
+                const fl = expFlashLights[expFlashCursor];
+                expFlashCursor = (expFlashCursor + 1) % expFlashLights.length;
+                fl.light.position.set(ex, evFloorY + 1.5, ez);
+                fl.light.intensity = 28;
+                fl.light.visible = true;
+                fl.maxLife = 0.34;
+                fl.life = 0.34;
+              }
+
+              // Blast smoke puffs
+              const smokeCount = Math.max(2, Math.round(4 * quality.particleScale));
+              for (let k = 0; k < smokeCount; k++) {
+                const sm = gunSmokePool[gunSmokeCursor];
+                gunSmokeCursor = (gunSmokeCursor + 1) % gunSmokePool.length;
+                const a = Math.random() * Math.PI * 2;
+                sm.mesh.position.set(ex + Math.cos(a) * 0.4, evFloorY + 0.45, ez + Math.sin(a) * 0.4);
+                sm.mesh.scale.setScalar(2.4 + Math.random() * 1.4);
+                sm.mat.opacity = 0.44;
+                sm.vx = Math.cos(a) * (1.2 + Math.random() * 1.6);
+                sm.vy = 1.4 + Math.random() * 1.4;
+                sm.vz = Math.sin(a) * (1.2 + Math.random() * 1.6);
+                sm.maxLife = 0.95;
+                sm.life = 0.95;
+                sm.mesh.visible = true;
+              }
 
               for (const stItem of soldierInterp.values()) {
                 if (stItem.ragdoll) {
@@ -1504,17 +1915,18 @@ export const Arena3DCanvas: React.FC<Arena3DCanvasProps> = ({
 
               const sm = scorchPool[scorchCursor];
               scorchCursor = (scorchCursor + 1) % scorchPool.length;
-              sm.position.set(ex, 0.018, ez);
+              sm.position.set(ex, evFloorY + 0.018, ez);
               const sr = Math.max(0.85, ev.radius * WORLD_SCALE * 0.52);
               sm.scale.setScalar(sr);
               sm.visible = true;
 
-              for (let d = 0; d < 8; d++) {
+              const debCount = Math.max(3, Math.round(8 * quality.particleScale));
+              for (let d = 0; d < debCount; d++) {
                 const db = debrisPool[debrisCursor];
                 debrisCursor = (debrisCursor + 1) % debrisPool.length;
                 const ang = Math.random() * Math.PI * 2;
                 const spd = 2.5 + Math.random() * 6.5;
-                db.mesh.position.set(ex, 0.35, ez);
+                db.mesh.position.set(ex, evFloorY + 0.35, ez);
                 db.mesh.visible = true;
                 db.vx = Math.cos(ang) * spd;
                 db.vy = 4.2 + Math.random() * 5.2;
@@ -1625,6 +2037,18 @@ export const Arena3DCanvas: React.FC<Arena3DCanvasProps> = ({
         );
       }
 
+      for (let i = 0; i < expFlashLights.length; i++) {
+        const fl = expFlashLights[i];
+        if (fl.life <= 0) continue;
+        fl.life -= dt;
+        if (fl.life <= 0) {
+          fl.light.visible = false;
+          fl.light.intensity = 0;
+        } else {
+          fl.light.intensity = 28 * (fl.life / fl.maxLife);
+        }
+      }
+
       for (let i = 0; i < pulsePool.length; i++) {
         const p = pulsePool[i];
         if (!p.active) continue;
@@ -1697,6 +2121,7 @@ export const Arena3DCanvas: React.FC<Arena3DCanvasProps> = ({
           const st = soldierInterp.get(target.id);
           const cx = st ? st.x : to3DX(target.x, arenaMap.width);
           const cz = st ? st.z : to3DZ(target.y, arenaMap.height);
+          const cyBase = getClientMapElevationAt(arenaMap, target.x, target.y) * WORLD_SCALE;
           const ang = st ? st.angle : target.angle;
           const cosA = Math.cos(ang);
           const sinA = Math.sin(ang);
@@ -1706,7 +2131,7 @@ export const Arena3DCanvas: React.FC<Arena3DCanvasProps> = ({
           shoulderSmooth = THREE.MathUtils.damp(shoulderSmooth, shoulderSideRef.current, 10, dt);
           const sideOff = (isAim ? 0.68 : 0.84) * shoulderSmooth;
           const armDist = isAim ? 3.55 : 4.55;
-          const pivotY = target.crouching ? 1.18 : 1.5;
+          const pivotY = cyBase + (target.crouching ? 1.18 : 1.5);
 
           // Subtle locomotion breathing sway
           const bobAmt = st ? st.speed * 0.045 : 0;
@@ -1715,7 +2140,7 @@ export const Arena3DCanvas: React.FC<Arena3DCanvasProps> = ({
           _pivotPos.set(cx - sinA * (sideOff * 0.42), pivotY, cz + cosA * (sideOff * 0.42));
           _camGoal.set(
             cx - cosA * armDist - sinA * sideOff,
-            (target.crouching ? 1.62 : 2.06) + bobY,
+            cyBase + (target.crouching ? 1.62 : 2.06) + bobY,
             cz - sinA * armDist + cosA * sideOff
           );
 
@@ -1740,7 +2165,7 @@ export const Arena3DCanvas: React.FC<Arena3DCanvasProps> = ({
 
           _targetGoal.set(
             cx + cosA * (isAim ? 5.6 : 4.1) - sinA * (sideOff * 0.14),
-            target.crouching ? 0.94 : 1.18,
+            cyBase + (target.crouching ? 0.94 : 1.18),
             cz + sinA * (isAim ? 5.6 : 4.1) + cosA * (sideOff * 0.14)
           );
 
@@ -1934,10 +2359,13 @@ export const Arena3DCanvas: React.FC<Arena3DCanvasProps> = ({
       disposeThreeHierarchy(scene);
       soldierShared.dispose();
       soldierPBR.dispose();
+      grenadeTemplates.dispose();
       shadowTex.dispose();
       skyTex.dispose();
       floorPBR.dispose();
       concretePBR.dispose();
+      stonePBR.dispose();
+      cyberPBR.dispose();
       sandbagPBR.dispose();
       armorPBR.dispose();
       cratePBR.dispose();
@@ -1959,13 +2387,11 @@ export const Arena3DCanvas: React.FC<Arena3DCanvasProps> = ({
       smokeCloudGeo.dispose();
       bulletSlugGeo.dispose();
       tracerWakeGeo.dispose();
-      grenadeGeo.dispose();
+      grenadeShadowGeo.dispose();
       copperBulletMat.dispose();
       wakeBulletMat.dispose();
       wakeSniperMat.dispose();
-      fragGrenadeMat.dispose();
-      empGrenadeMat.dispose();
-      smokeGrenadeMat.dispose();
+      grenadeShadowMat.dispose();
       envRT?.dispose();
       renderer.dispose();
       if (renderer.domElement.parentElement === container) {

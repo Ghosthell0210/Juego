@@ -1,12 +1,9 @@
 # Security Specification — EvoRace Bet Firestore Rules
 
 ## 1. Data Invariants
-1. A `UserProfile` at `/users/{userId}` can only be read, listed, created, or updated by the verified owner (`request.auth.uid == userId`), with `email_verified == true`.
+1. A `UserProfile` at `/users/{userId}` can only be read, listed, created, or updated by the verified owner (`request.auth.uid == userId`), with `email_verified == true`. Clients can only update display metadata (`displayName`, `photoURL`, `updatedAt`) and can NEVER mutate `credits`, `matchesPlayed`, `betsWon`, `netProfit`, or `lastDailyBonusAt`.
 2. PII (`email`) is strictly isolated under `/users/{userId}/private/info`, accessible only to `userId`.
-3. `LeaderboardEntry` at `/leaderboard/{userId}` contains zero PII, requires `isPublic == true`, and can only be written by `userId`.
-4. `BetRecord` at `/bets/{betId}` belongs strictly to `userId == request.auth.uid`, is immutable after creation (`allow update, delete: if false`), and rejects negative amounts, invalid `gameMode`, or invalid statuses.
-5. `MatchRecord` at `/matches/{matchId}` requires `reporterUid == request.auth.uid`, `isPublic == true`, valid `gameMode` (`race` or `arena`) and `trackKey`, and is immutable once created.
-6. `TrackRecord` at `/track_records/{recordId}` requires `reporterUid == request.auth.uid`, `isPublic == true`, valid `trackKey` (`oval`, `s_curves`, `urban`, `procedural`, `bunker`, `ruins`, `compound`, `arena_proc`), and updates can only improve (decrease) `bestTimeMs`.
+3. `LeaderboardEntry` at `/leaderboard/{userId}`, `BetRecord` at `/bets/{betId}`, `MatchRecord` at `/matches/{matchId}`, and `TrackRecord` at `/track_records/{recordId}` are read-only from the Firebase client SDK (`allow create, update, delete: if false`) so clients cannot spoof balances, rankings, match results, or track records (`oval`, `s_curves`, `urban`, `procedural`, `bunker`, `ruins`, `compound`, `nexus`, `arena_proc`). All economy, bets, and history are verified and served by the Node.js server.
 
 ## 2. Adversarial Payloads Tested ("Dirty Dozen")
 1. Unauthenticated read on `/users/{uid}` -> `PERMISSION_DENIED`

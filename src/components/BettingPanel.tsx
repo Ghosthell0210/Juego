@@ -25,6 +25,7 @@ import {
 interface BettingPanelProps {
   room: RoomSnapshot;
   myClientId: string;
+  myParticipantKey?: string | null;
   myCredits: number;
   selectedSquadId: number;
   onSelectSquad: (team: number) => void;
@@ -47,6 +48,7 @@ interface BettingPanelProps {
   onStartTrainingBatch: (rounds: number) => void;
   onStopTrainingBatch: () => void;
   onOpenTrainingReport: () => void;
+  onLaunchTurboTraining?: (rounds?: number) => void;
 }
 
 const ARENA_OPTIONS: { key: ArenaMapKey; label: string }[] = [
@@ -98,6 +100,7 @@ const SquadShapeBadge: React.FC<{ shape: SquadMeta['shape']; color: string }> = 
 export const BettingPanel: React.FC<BettingPanelProps> = React.memo(({
   room,
   myClientId,
+  myParticipantKey,
   myCredits,
   selectedSquadId,
   onSelectSquad,
@@ -112,6 +115,7 @@ export const BettingPanel: React.FC<BettingPanelProps> = React.memo(({
   onStartTrainingBatch,
   onStopTrainingBatch,
   onOpenTrainingReport,
+  onLaunchTurboTraining,
 }) => {
   const [amountInput, setAmountInput] = useState<string>('100');
   const [trainingRoundsInput, setTrainingRoundsInput] = useState<string>('109');
@@ -126,8 +130,11 @@ export const BettingPanel: React.FC<BettingPanelProps> = React.memo(({
     batch && batch.targetRounds > 0
       ? Math.min(100, Math.round((batch.completedRounds / batch.targetRounds) * 100))
       : 0;
-  const isHostOrGlobal = room.isGlobal || room.hostClientId === myClientId;
-  const myBet = room.bets.find((b) => b.clientId === myClientId);
+  const isPrivateHost = !room.isGlobal && room.hostClientId === myClientId;
+  const isHostOrGlobal = room.isGlobal || isPrivateHost;
+  const myBet = room.bets.find(
+    (b) => (myParticipantKey && b.participantKey === myParticipantKey) || b.clientId === myClientId
+  );
   const currentPool = room.carPools.reduce((acc, v) => acc + v, 0);
   const totalPotWithJackpot = currentPool + room.rolloverPot;
 
@@ -575,7 +582,14 @@ export const BettingPanel: React.FC<BettingPanelProps> = React.memo(({
       {/* Controles de Simulación y Telemetría */}
       <div className="border-t border-[#243044] pt-3 space-y-2.5">
         <div className="space-y-1.5 pb-2 border-b border-[#243044]">
-          <span className="text-xs font-semibold text-slate-200">Submodo de Soldados</span>
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-xs font-semibold text-slate-200">Submodo de Soldados</span>
+            {room.isGlobal && (
+              <span className="text-[10px] font-mono text-amber-300">
+                Turbo abre sala privada
+              </span>
+            )}
+          </div>
           <div className="grid grid-cols-2 gap-1.5 p-1 bg-[#090D16] border border-[#243044] rounded-lg">
             <button
               type="button"
@@ -591,13 +605,23 @@ export const BettingPanel: React.FC<BettingPanelProps> = React.memo(({
             </button>
             <button
               type="button"
-              disabled={!isHostOrGlobal}
-              onClick={() => onConfigRoom({ arenaSubMode: 'training' })}
+              onClick={() => {
+                if (isPrivateHost) {
+                  if (room.arenaSubMode !== 'training') {
+                    onConfigRoom({ arenaSubMode: 'training' });
+                    onSetControls({ simSpeed: 100 });
+                  } else if (room.phase === 'LOBBY' && !batch?.active) {
+                    onStartTrainingBatch(hasValidRounds ? parsedRounds : 109);
+                  }
+                } else if (onLaunchTurboTraining) {
+                  onLaunchTurboTraining(hasValidRounds ? parsedRounds : 109);
+                }
+              }}
               className={`min-h-[36px] px-2 rounded text-xs font-semibold transition-colors ${focusRing} ${
                 room.arenaSubMode === 'training'
                   ? 'bg-amber-400 text-slate-950 font-bold'
-                  : 'text-slate-300 hover:text-white'
-              } disabled:opacity-50`}
+                  : 'text-amber-300 hover:text-amber-200 hover:bg-amber-500/10'
+              }`}
             >
               Entrenamiento Turbo
             </button>
@@ -614,22 +638,30 @@ export const BettingPanel: React.FC<BettingPanelProps> = React.memo(({
             role="group"
             aria-label="Velocidad de simulación"
           >
-            {([1, 2, 4, 25, 50, 100] as SimSpeed[]).map((sp) => (
-              <button
-                key={sp}
-                type="button"
-                disabled={!isHostOrGlobal}
-                aria-pressed={room.simSpeed === sp}
-                onClick={() => onSetControls({ simSpeed: sp })}
-                className={`min-h-[36px] px-1 py-1 rounded text-[11px] font-mono font-bold transition-colors ${focusRing} ${
-                  room.simSpeed === sp
-                    ? 'bg-cyan-400 text-slate-950'
-                    : 'text-slate-300 hover:text-white'
-                } disabled:opacity-50`}
-              >
-                {sp}x
-              </button>
-            ))}
+            {([1, 2, 4, 25, 50, 100] as SimSpeed[]).map((sp) => {
+              const speedDisabled = !isHostOrGlobal || (room.isGlobal && sp > 4);
+              return (
+                <button
+                  key={sp}
+                  type="button"
+                  disabled={speedDisabled}
+                  title={
+                    room.isGlobal && sp > 4
+                      ? 'Las velocidades Turbo (>4x) solo están disponibles en salas privadas'
+                      : undefined
+                  }
+                  aria-pressed={room.simSpeed === sp}
+                  onClick={() => onSetControls({ simSpeed: sp })}
+                  className={`min-h-[36px] px-1 py-1 rounded text-[11px] font-mono font-bold transition-colors ${focusRing} ${
+                    room.simSpeed === sp
+                      ? 'bg-cyan-400 text-slate-950'
+                      : 'text-slate-300 hover:text-white'
+                  } disabled:opacity-40`}
+                >
+                  {sp}x
+                </button>
+              );
+            })}
           </div>
         </div>
 

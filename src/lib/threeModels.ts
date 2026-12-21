@@ -1,9 +1,128 @@
 import * as THREE from 'three';
 import { RoomEnvironment } from 'three/examples/jsm/environments/RoomEnvironment.js';
-import { ROLE_LABELS, SoldierRole, SquadMeta } from '../../shared/types.ts';
+import {
+  ArenaMapData,
+  ElevationZone,
+  GraphicsQualitySetting,
+  GraphicsQualityTier,
+  ROLE_LABELS,
+  SoldierRole,
+  SquadMeta,
+} from '../../shared/types.ts';
 import { createSoldierIntentSpriteTexture, SoldierPBRBundle } from './pbrTextures.ts';
 
 export const WORLD_SCALE = 0.05; // 1600px -> 80m, 1000px -> 50m
+export const CLIENT_RAMP_RUN_PX = 34;
+
+export interface GraphicsProfile {
+  tier: GraphicsQualityTier;
+  dprCap: number;
+  shadowMapSize: number;
+  enableShadows: boolean;
+  cornerLightCount: number;
+  particleScale: number;
+  rainCount: number;
+  renderProps: boolean;
+  useEnvMap: boolean;
+  antialias: boolean;
+}
+
+export function detectAdaptiveQualityTier(isSoftwareGl: boolean): GraphicsQualityTier {
+  if (isSoftwareGl) return 'low';
+  if (typeof navigator === 'undefined') return 'high';
+  const ua = navigator.userAgent || '';
+  const isMobile = /Android|webOS|iPhone|iPad|iPod|BlackBerry|IEMobile|Opera Mini/i.test(ua);
+  const cores = navigator.hardwareConcurrency || 4;
+  const mem = (navigator as unknown as { deviceMemory?: number }).deviceMemory;
+  if (isMobile) {
+    if (cores <= 4 || (mem !== undefined && mem <= 3)) return 'low';
+    return 'medium';
+  }
+  if (cores <= 2 || (mem !== undefined && mem <= 2)) return 'low';
+  if (cores <= 4 || (mem !== undefined && mem <= 4)) return 'medium';
+  return 'high';
+}
+
+export function resolveGraphicsQuality(
+  setting: GraphicsQualitySetting = 'auto',
+  isSoftwareGl = false
+): GraphicsProfile {
+  const tier: GraphicsQualityTier =
+    setting === 'auto' ? detectAdaptiveQualityTier(isSoftwareGl) : isSoftwareGl ? 'low' : setting;
+  if (tier === 'low') {
+    return {
+      tier: 'low',
+      dprCap: 1.0,
+      shadowMapSize: 512,
+      enableShadows: false,
+      cornerLightCount: 0,
+      particleScale: 0.45,
+      rainCount: 160,
+      renderProps: false,
+      useEnvMap: false,
+      antialias: false,
+    };
+  }
+  if (tier === 'medium') {
+    return {
+      tier: 'medium',
+      dprCap: 1.35,
+      shadowMapSize: 1024,
+      enableShadows: true,
+      cornerLightCount: 2,
+      particleScale: 0.72,
+      rainCount: 260,
+      renderProps: true,
+      useEnvMap: true,
+      antialias: true,
+    };
+  }
+  return {
+    tier: 'high',
+    dprCap: 2.0,
+    shadowMapSize: 2048,
+    enableShadows: true,
+    cornerLightCount: 4,
+    particleScale: 1.0,
+    rainCount: 420,
+    renderProps: true,
+    useEnvMap: true,
+    antialias: true,
+  };
+}
+
+export function getClientElevationAtZones(
+  zones: ElevationZone[] | undefined,
+  x: number,
+  y: number
+): number {
+  if (!zones || zones.length === 0) return 0;
+  let maxZ = 0;
+  for (let i = 0; i < zones.length; i++) {
+    const z = zones[i];
+    if (x < z.x || x > z.x + z.w || y < z.y || y > z.y + z.h) continue;
+    let factor = 1;
+    if (z.rampSides.includes('w')) {
+      factor = Math.min(factor, Math.max(0, Math.min(1, (x - z.x) / CLIENT_RAMP_RUN_PX)));
+    }
+    if (z.rampSides.includes('e')) {
+      factor = Math.min(factor, Math.max(0, Math.min(1, (z.x + z.w - x) / CLIENT_RAMP_RUN_PX)));
+    }
+    if (z.rampSides.includes('n')) {
+      factor = Math.min(factor, Math.max(0, Math.min(1, (y - z.y) / CLIENT_RAMP_RUN_PX)));
+    }
+    if (z.rampSides.includes('s')) {
+      factor = Math.min(factor, Math.max(0, Math.min(1, (z.y + z.h - y) / CLIENT_RAMP_RUN_PX)));
+    }
+    const h = z.elevation * factor;
+    if (h > maxZ) maxZ = h;
+  }
+  return maxZ;
+}
+
+export function getClientMapElevationAt(map: ArenaMapData, x: number, y: number): number {
+  return getClientElevationAtZones(map.elevationZones, x, y);
+}
 
 export function to3DX(x: number, mapWidth: number): number {
   return (x - mapWidth * 0.5) * WORLD_SCALE;
@@ -31,19 +150,21 @@ export function detectSoftwareWebGL(): boolean {
 
 export function createStudioRenderer(
   container: HTMLElement,
-  isSoftwareGl: boolean
+  isSoftwareGl: boolean,
+  quality?: GraphicsProfile
 ): { renderer: THREE.WebGLRenderer; envRT: THREE.WebGLRenderTarget | null; envTex: THREE.Texture | null } {
+  const prof = quality ?? resolveGraphicsQuality('auto', isSoftwareGl);
   const renderer = new THREE.WebGLRenderer({
-    antialias: !isSoftwareGl,
+    antialias: prof.antialias && !isSoftwareGl,
     powerPreference: 'high-performance',
     preserveDrawingBuffer: isSoftwareGl,
   });
   renderer.outputColorSpace = THREE.SRGBColorSpace;
   renderer.toneMapping = THREE.ACESFilmicToneMapping;
   renderer.toneMappingExposure = 1.12;
-  renderer.setPixelRatio(isSoftwareGl ? 1 : Math.min(window.devicePixelRatio || 1, 2));
+  renderer.setPixelRatio(isSoftwareGl ? 1 : Math.min(window.devicePixelRatio || 1, prof.dprCap));
   renderer.setSize(Math.max(1, container.clientWidth), Math.max(1, container.clientHeight));
-  renderer.shadowMap.enabled = !isSoftwareGl;
+  renderer.shadowMap.enabled = prof.enableShadows && !isSoftwareGl;
   renderer.shadowMap.type = THREE.PCFSoftShadowMap;
   renderer.domElement.style.display = 'block';
   renderer.domElement.style.width = '100%';
@@ -52,16 +173,18 @@ export function createStudioRenderer(
 
   let envRT: THREE.WebGLRenderTarget | null = null;
   let envTex: THREE.Texture | null = null;
-  try {
-    const pmrem = new THREE.PMREMGenerator(renderer);
-    const roomEnv = new RoomEnvironment();
-    envRT = pmrem.fromScene(roomEnv, 0.04);
-    envTex = envRT.texture;
-    roomEnv.dispose();
-    pmrem.dispose();
-  } catch {
-    envRT = null;
-    envTex = null;
+  if (prof.useEnvMap && !isSoftwareGl) {
+    try {
+      const pmrem = new THREE.PMREMGenerator(renderer);
+      const roomEnv = new RoomEnvironment();
+      envRT = pmrem.fromScene(roomEnv, 0.04);
+      envTex = envRT.texture;
+      roomEnv.dispose();
+      pmrem.dispose();
+    } catch {
+      envRT = null;
+      envTex = null;
+    }
   }
 
   return { renderer, envRT, envTex };
@@ -2047,4 +2170,106 @@ export function disposeThreeHierarchy(obj: THREE.Object3D): void {
       disposeMat(mat);
     }
   });
+}
+
+export interface GrenadeSharedTemplates {
+  buildGrenadeSlot: () => {
+    fragGroup: THREE.Group;
+    empGroup: THREE.Group;
+    smokeGroup: THREE.Group;
+  };
+  dispose: () => void;
+}
+
+export function createGrenadeMeshes3D(): GrenadeSharedTemplates {
+  const fragBodyGeo = new THREE.SphereGeometry(0.145, 12, 10);
+  const fragBandGeo = new THREE.TorusGeometry(0.142, 0.02, 6, 16);
+  fragBandGeo.rotateX(Math.PI / 2);
+  const spoonGeo = new THREE.BoxGeometry(0.05, 0.16, 0.045);
+  const collarGeo = new THREE.CylinderGeometry(0.05, 0.055, 0.075, 10);
+  const empCanGeo = new THREE.CylinderGeometry(0.125, 0.125, 0.28, 12);
+  const empRingGeo = new THREE.CylinderGeometry(0.132, 0.132, 0.09, 12);
+  const empCapGeo = new THREE.CylinderGeometry(0.135, 0.135, 0.05, 12);
+  const smokeCanGeo = new THREE.CylinderGeometry(0.115, 0.115, 0.34, 12);
+  const smokeBandGeo = new THREE.CylinderGeometry(0.12, 0.12, 0.07, 12);
+
+  const oliveMat = new THREE.MeshStandardMaterial({ color: 0x3f5327, roughness: 0.65, metalness: 0.22 });
+  const redBandMat = new THREE.MeshStandardMaterial({
+    color: 0xdc2626,
+    emissive: 0xef4444,
+    emissiveIntensity: 0.85,
+    roughness: 0.4,
+  });
+  const spoonSteelMat = new THREE.MeshStandardMaterial({ color: 0x64748b, roughness: 0.35, metalness: 0.82 });
+  const empSlateMat = new THREE.MeshStandardMaterial({ color: 0x1e293b, roughness: 0.4, metalness: 0.72 });
+  const empGlowMat = new THREE.MeshStandardMaterial({
+    color: 0x22d3ee,
+    emissive: 0x22d3ee,
+    emissiveIntensity: 1.45,
+    roughness: 0.2,
+  });
+  const smokeBodyMat = new THREE.MeshStandardMaterial({ color: 0x64748b, roughness: 0.6, metalness: 0.28 });
+  const smokeStripeMat = new THREE.MeshStandardMaterial({
+    color: 0xf8fafc,
+    emissive: 0xe2e8f0,
+    emissiveIntensity: 0.45,
+    roughness: 0.5,
+  });
+
+  const buildGrenadeSlot = () => {
+    // M67 Fragmentation Grenade
+    const fragGroup = new THREE.Group();
+    const fragBody = new THREE.Mesh(fragBodyGeo, oliveMat);
+    fragBody.scale.set(1, 1.15, 1);
+    const fragBand = new THREE.Mesh(fragBandGeo, redBandMat);
+    fragBand.position.y = 0.03;
+    const fragCollar = new THREE.Mesh(collarGeo, spoonSteelMat);
+    fragCollar.position.y = 0.175;
+    const fragSpoon = new THREE.Mesh(spoonGeo, spoonSteelMat);
+    fragSpoon.position.set(0.11, 0.11, 0);
+    fragSpoon.rotation.z = -0.25;
+    fragGroup.add(fragBody, fragBand, fragCollar, fragSpoon);
+
+    // Tactical EMP Pulse Device
+    const empGroup = new THREE.Group();
+    const empBody = new THREE.Mesh(empCanGeo, empSlateMat);
+    const empCore = new THREE.Mesh(empRingGeo, empGlowMat);
+    const empTop = new THREE.Mesh(empCapGeo, spoonSteelMat);
+    empTop.position.y = 0.145;
+    const empBot = new THREE.Mesh(empCapGeo, spoonSteelMat);
+    empBot.position.y = -0.145;
+    empGroup.add(empBody, empCore, empTop, empBot);
+
+    // M18 Tactical Smoke Canister
+    const smokeGroup = new THREE.Group();
+    const smokeBody = new THREE.Mesh(smokeCanGeo, smokeBodyMat);
+    const smokeBand = new THREE.Mesh(smokeBandGeo, smokeStripeMat);
+    smokeBand.position.y = 0.04;
+    const smokeCap = new THREE.Mesh(collarGeo, spoonSteelMat);
+    smokeCap.position.y = 0.185;
+    smokeGroup.add(smokeBody, smokeBand, smokeCap);
+
+    return { fragGroup, empGroup, smokeGroup };
+  };
+
+  const geos = [
+    fragBodyGeo,
+    fragBandGeo,
+    spoonGeo,
+    collarGeo,
+    empCanGeo,
+    empRingGeo,
+    empCapGeo,
+    smokeCanGeo,
+    smokeBandGeo,
+  ];
+  const mats = [oliveMat, redBandMat, spoonSteelMat, empSlateMat, empGlowMat, smokeBodyMat, smokeStripeMat];
+
+  return {
+    buildGrenadeSlot,
+    dispose: () => {
+      for (const g of geos) g.dispose();
+      for (const m of mats) m.dispose();
+    },
+  };
 }

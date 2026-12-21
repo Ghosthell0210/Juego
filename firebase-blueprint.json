@@ -54,7 +54,7 @@
         "matchId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "roomCode": { "type": "string", "minLength": 1, "maxLength": 16, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "gameMode": { "type": "string", "enum": ["race", "arena"] },
-        "trackKey": { "type": "string", "enum": ["oval", "s_curves", "urban", "procedural", "bunker", "ruins", "compound", "arena_proc"] },
+        "trackKey": { "type": "string", "enum": ["oval", "s_curves", "urban", "procedural", "bunker", "ruins", "compound", "nexus", "arena_proc"] },
         "trackSeed": { "type": "number" },
         "weather": { "type": "string", "enum": ["dry", "wet"] },
         "winnerCarIndex": { "type": "number" },
@@ -84,7 +84,7 @@
         "amount": { "type": "number" },
         "payout": { "type": "number" },
         "status": { "type": "string", "enum": ["won", "lost", "rolled_over"] },
-        "trackKey": { "type": "string", "enum": ["oval", "s_curves", "urban", "procedural", "bunker", "ruins", "compound", "arena_proc"] },
+        "trackKey": { "type": "string", "enum": ["oval", "s_curves", "urban", "procedural", "bunker", "ruins", "compound", "nexus", "arena_proc"] },
         "weather": { "type": "string", "enum": ["dry", "wet"] },
         "createdAt": { "type": "string", "format": "date-time" }
       },
@@ -97,7 +97,7 @@
       "properties": {
         "recordId": { "type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "gameMode": { "type": "string", "enum": ["race", "arena"] },
-        "trackKey": { "type": "string", "enum": ["oval", "s_curves", "urban", "procedural", "bunker", "ruins", "compound", "arena_proc"] },
+        "trackKey": { "type": "string", "enum": ["oval", "s_curves", "urban", "procedural", "bunker", "ruins", "compound", "nexus", "arena_proc"] },
         "weather": { "type": "string", "enum": ["dry", "wet"] },
         "bestTimeMs": { "type": "number" },
         "bestGeneration": { "type": "number" },

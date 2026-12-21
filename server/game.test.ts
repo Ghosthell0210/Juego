@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { generateArenaMap } from './arenaMaps';
+import { generateArenaMap, getMapElevationAt } from './arenaMaps';
 import {
   buildTrainingReport,
   computeRoleAverageFitness,
@@ -21,7 +21,9 @@ import {
 } from './arenaNeural';
 import { ArenaNavGrid } from './arenaNav';
 import { ArenaPhysicsEngine, hasLineOfSight } from './arenaPhysics';
+import { EconomyStore } from './economyStore';
 import { RoomManager } from './rooms';
+import { WsRateLimiter } from '../server';
 import { AI_STATE_LABELS, SQUAD_ROLE_PATTERN } from '../shared/types';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -304,7 +306,8 @@ test('evolutionStore tolerates legacy race field while upgrading outdated 174-we
 test('RoomManager stops training batch strictly at targetRounds and single training match does not loop', async () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'evorace-rm-'));
   const storePath = path.join(tmpDir, 'evo.json');
-  const rm = new RoomManager(storePath);
+  const econPath = path.join(tmpDir, 'econ.json');
+  const rm = new RoomManager(storePath, econPath);
   try {
     const sentMessages: any[] = [];
     const fakeWs = {
@@ -321,7 +324,7 @@ test('RoomManager stops training batch strictly at targetRounds and single train
 
     const session = rm.registerConnection(fakeWs);
     rm.authenticateGuest(session, 'TesterBatch');
-    rm.configureRoom(session, { arenaSubMode: 'training' });
+    rm.createPrivateRoom(session, { arenaSubMode: 'training' });
 
     // Start a 2-round batch and poll until trainingBatch stops
     rm.startTrainingBatch(session, 2);
@@ -574,8 +577,10 @@ test('ArenaPhysicsEngine applies normal-aware grenade bounce, blast knockback, a
     weapon: 'frag',
     x: 400,
     y: 23,
+    z: 22,
     vx: 180,
     vy: -140,
+    vz: 0,
     damage: 56,
     distLeft: 999,
     fuse: 1.5,
@@ -609,8 +614,10 @@ test('ArenaPhysicsEngine applies normal-aware grenade bounce, blast knockback, a
     weapon: 'frag',
     x: 560,
     y: 500,
+    z: 0,
     vx: 0,
     vy: 0,
+    vz: 0,
     damage: 40,
     distLeft: 999,
     fuse: 0.01,
@@ -633,8 +640,10 @@ test('ArenaPhysicsEngine applies normal-aware grenade bounce, blast knockback, a
     weapon: 'sniper',
     x: victim.x - 10,
     y: victim.y,
+    z: 20,
     vx: 900,
     vy: 0,
+    vz: 0,
     damage: 60,
     distLeft: 200,
     fuse: 0,
@@ -644,5 +653,304 @@ test('ArenaPhysicsEngine applies normal-aware grenade bounce, blast knockback, a
   assert.equal(victim.reloading, false, 'death should clear reloading');
   assert.equal(victim.aiming, false, 'death should clear aiming');
   assert.equal(victim.jumping, false, 'death should clear jumping');
+});
+
+test('EconomyStore enforces server credits, daily bonus cooldown, and atomic idempotent settlements', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'evorace-econ-'));
+  const econPath = path.join(tmpDir, 'econ.json');
+  try {
+    const store = new EconomyStore(econPath);
+    const u1 = store.getOrCreateGoogleUser('uid-1', 'Alpha');
+    assert.equal(u1.credits, 1000);
+
+    // Bonus rejected while credits > 0
+    const denyRich = store.claimDailyBonus(false, 'uid-1', 1_000_000);
+    assert.equal(denyRich.ok, false);
+
+    // Drain balance and claim daily bonus
+    store.adjustCredits(false, 'uid-1', -1000);
+    const grant = store.claimDailyBonus(false, 'uid-1', 2_000_000);
+    assert.equal(grant.ok, true);
+    assert.equal(store.getCredits(false, 'uid-1'), 500);
+
+    // Replay within 24h rejected even if balance drops back to 0
+    store.adjustCredits(false, 'uid-1', -500);
+    const denyCooldown = store.claimDailyBonus(false, 'uid-1', 2_000_000 + 60_000);
+    assert.equal(denyCooldown.ok, false);
+
+    // Atomic settlement + duplicate matchId replay protection
+    store.adjustCredits(false, 'uid-1', 400);
+    store.adjustCredits(false, 'uid-1', -200); // stake 200
+    const first = store.settleMatchIdempotent({
+      matchId: 'match_atomic_1',
+      roomCode: 'GLOBAL',
+      gameMode: 'arena',
+      trackKey: 'nexus',
+      trackSeed: 4201,
+      weather: 'dry',
+      winnerCarIndex: 0,
+      winnerCarName: 'Escuadrón Cian',
+      generationReached: 2,
+      finishTimeMs: 12345,
+      rolloverIn: 100,
+      bets: [
+        {
+          participantKey: 'u:uid-1',
+          clientId: 'c1',
+          uid: 'uid-1',
+          guestSessionId: null,
+          displayName: 'Alpha',
+          isGuest: false,
+          carIndex: 0,
+          amount: 200,
+        },
+      ],
+    });
+    assert.ok(first);
+    assert.equal(first.rolloverOut, 0);
+    assert.equal(first.payload.settlements[0].payout, 300);
+    assert.equal(store.getCredits(false, 'uid-1'), 500);
+
+    // Duplicate settlement with identical matchId MUST return null and not double-pay
+    const duplicate = store.settleMatchIdempotent({
+      matchId: 'match_atomic_1',
+      roomCode: 'GLOBAL',
+      gameMode: 'arena',
+      trackKey: 'nexus',
+      trackSeed: 4201,
+      weather: 'dry',
+      winnerCarIndex: 0,
+      winnerCarName: 'Escuadrón Cian',
+      generationReached: 2,
+      finishTimeMs: 12345,
+      rolloverIn: 100,
+      bets: [
+        {
+          participantKey: 'u:uid-1',
+          clientId: 'c1',
+          uid: 'uid-1',
+          guestSessionId: null,
+          displayName: 'Alpha',
+          isGuest: false,
+          carIndex: 0,
+          amount: 200,
+        },
+      ],
+    });
+    assert.equal(duplicate, null);
+    assert.equal(store.getCredits(false, 'uid-1'), 500);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('RoomManager protects GLOBAL room governance, recovers private host on reconnect, and WsRateLimiter throttles spam', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'evorace-gov-'));
+  const evoPath = path.join(tmpDir, 'evo.json');
+  const econPath = path.join(tmpDir, 'econ.json');
+  const rm = new RoomManager(evoPath, econPath);
+  const makeFakeWs = (inbox: any[]) =>
+    ({
+      readyState: 1,
+      bufferedAmount: 0,
+      send: (raw: string) => {
+        try {
+          inbox.push(JSON.parse(raw));
+        } catch {
+          // ignore
+        }
+      },
+    }) as any;
+
+  try {
+    const msgs1: any[] = [];
+    const c1 = rm.registerConnection(makeFakeWs(msgs1));
+    // Unauthenticated mutations blocked
+    rm.startRace(c1);
+    assert.ok(msgs1.some((m) => m.type === 'error'));
+
+    msgs1.length = 0;
+    rm.authenticateGoogle(c1, 'host-uid-1', 'Commander', undefined);
+    // GLOBAL blocks training, evo_reset, and >4x speeds
+    rm.startTrainingBatch(c1, 5);
+    assert.ok(msgs1.some((m) => m.type === 'error' && String(m.message).includes('privadas')));
+    msgs1.length = 0;
+    rm.setSimControls(c1, { simSpeed: 100 });
+    assert.ok(msgs1.some((m) => m.type === 'error' && String(m.message).includes('Turbo')));
+    msgs1.length = 0;
+    rm.resetEvolution(c1);
+    assert.ok(msgs1.some((m) => m.type === 'error' && String(m.message).includes('privadas')));
+
+    // Private room auto-launches Turbo Training and preserves host identity on reconnect
+    msgs1.length = 0;
+    rm.createPrivateRoom(c1, {
+      arenaMapKey: 'nexus',
+      arenaSubMode: 'training',
+      autoStartTraining: true,
+      targetRounds: 2,
+    });
+    const privateState = [...msgs1].reverse().find((m) => m.type === 'room:state')?.state;
+    assert.ok(privateState && !privateState.isGlobal);
+    assert.equal(privateState.arenaMapKey, 'nexus');
+    assert.equal(privateState.trainingBatch.active, true);
+
+    // Wait for 2 rounds to complete
+    const deadline = Date.now() + 8000;
+    while (Date.now() < deadline) {
+      if (msgs1.some((m) => m.type === 'arena:training_completed')) break;
+      await new Promise((r) => setTimeout(r, 40));
+    }
+    assert.ok(msgs1.some((m) => m.type === 'arena:training_completed'));
+
+    // Second player joins, creator disconnects then reconnects -> creator recovers host
+    const msgs2: any[] = [];
+    const c2 = rm.registerConnection(makeFakeWs(msgs2));
+    rm.authenticateGuest(c2, 'PlayerTwo');
+    rm.joinRoom(c2, privateState.roomCode);
+
+    // Non-host c2 cannot start race
+    msgs2.length = 0;
+    rm.startRace(c2);
+    assert.ok(msgs2.some((m) => m.type === 'error' && String(m.message).includes('anfitrión')));
+
+    // Creator disconnects (host temporarily passes to c2), then creator reconnects and reclaims host
+    rm.removeConnection(c1.clientId);
+    const msgs1Re: any[] = [];
+    const c1Re = rm.registerConnection(makeFakeWs(msgs1Re));
+    rm.authenticateGoogle(c1Re, 'host-uid-1', 'Commander', undefined);
+    rm.joinRoom(c1Re, privateState.roomCode);
+    const reclaimedState = [...msgs1Re].reverse().find((m) => m.type === 'room:state')?.state;
+    assert.equal(reclaimedState.hostClientId, c1Re.clientId);
+
+    // Rate limiter sanity
+    const rl = new WsRateLimiter(3, 1000);
+    assert.equal(rl.allow(1000).allowed, true);
+    assert.equal(rl.allow(1010).allowed, true);
+    assert.equal(rl.allow(1020).allowed, true);
+    assert.equal(rl.allow(1030).allowed, false);
+    assert.equal(rl.allow(2100).allowed, true);
+  } finally {
+    rm.stop();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('ArenaPhysicsEngine models 3D parabolic grenade arc, bounces, arcing over low cover, and soldier throwing snapshots', () => {
+  const baseMap = generateArenaMap('bunker', 4201);
+  const testMap = {
+    ...baseMap,
+    elevationZones: [],
+    obstacles: [
+      {
+        id: 1,
+        kind: 'cover' as const,
+        material: 'sandbag' as const,
+        x: 500,
+        y: 440,
+        w: 36,
+        h: 120,
+        hp: 135,
+        maxHp: 135,
+        destroyed: false,
+      },
+    ],
+  };
+  const engine = new ArenaPhysicsEngine(testMap, 'dry', undefined, 'training');
+  const thrower = engine.soldiers[0];
+  thrower.x = 420;
+  thrower.y = 500;
+  thrower.hp = 200;
+
+  // Throw grenade across the waist-high cover at x=500..536 toward x=620
+  const thrown = engine.throwGrenade(thrower, 620, 500, 'frag');
+  assert.equal(thrown, 'frag');
+
+  const initSnap = engine.getSoldierSnapshots().find((s) => s.id === thrower.id)!;
+  assert.equal(initSnap.throwing, true, 'soldier snapshot should expose throwing animation state');
+  assert.ok(Number.isFinite(initSnap.vx) && Number.isFinite(initSnap.vy));
+
+  const grenade = engine.projectiles.find((p) => p.kind === 'grenade')!;
+  assert.ok(grenade.z > 10, `grenade should release at hand height z > 10, got ${grenade.z}`);
+  assert.ok(grenade.vz > 0, `grenade should launch upward vz > 0, got ${grenade.vz}`);
+
+  let peakZ = grenade.z;
+  let crossedCoverX = false;
+  let bounced = false;
+  for (let t = 0; t < 80; t++) {
+    const prevVz = grenade.vz;
+    engine.step();
+    if (!engine.projectiles.includes(grenade)) break;
+    if (grenade.z > peakZ) peakZ = grenade.z;
+    if (grenade.x > 540) crossedCoverX = true;
+    if (prevVz < 0 && grenade.vz > 0) bounced = true;
+  }
+
+  assert.ok(peakZ > 36, `grenade arc peakZ should clear low cover (>36), got ${peakZ.toFixed(1)}`);
+  assert.equal(crossedCoverX, true, 'airborne grenade should arc over low cover at x=500..536');
+  assert.equal(bounced, true, 'grenade should bounce off terrain with upward restitution');
+});
+
+test('All 5 maps provide distinct elevationZones/props, continuous ramp slopes, and cover avoids explosive barrels', () => {
+  for (const key of ['bunker', 'ruins', 'compound', 'nexus', 'arena_proc'] as const) {
+    const map = generateArenaMap(key, 4201);
+    assert.ok((map.elevationZones?.length ?? 0) >= 2, `${key} should have elevation zones`);
+    assert.ok((map.props?.length ?? 0) >= 4, `${key} should have tactical/ambient props`);
+
+    // Check smooth elevation transition onto first zone with ramp
+    const z0 = map.elevationZones![0];
+    const topElev = getMapElevationAt(map, z0.x + z0.w * 0.5, z0.y + z0.h * 0.5);
+    assert.equal(topElev, z0.elevation);
+    if (z0.rampSides.includes('w')) {
+      const midRampElev = getMapElevationAt(map, z0.x + 17, z0.y + z0.h * 0.5);
+      assert.ok(midRampElev > 0 && midRampElev < z0.elevation, 'west ramp should interpolate smoothly');
+    }
+  }
+
+  // Cover search should reject cover touching an unexploded barrel in favor of safe cover
+  const baseMap = generateArenaMap('bunker', 4201);
+  const hazardMap = {
+    ...baseMap,
+    elevationZones: [],
+    obstacles: [
+      {
+        id: 1,
+        kind: 'cover' as const,
+        x: 500,
+        y: 500,
+        w: 60,
+        h: 32,
+        hp: 135,
+        maxHp: 135,
+        destroyed: false,
+      },
+      {
+        id: 2,
+        kind: 'barrel' as const,
+        x: 470,
+        y: 530,
+        w: 24,
+        h: 24,
+        hp: 45,
+        maxHp: 45,
+        destroyed: false,
+      },
+      {
+        id: 3,
+        kind: 'cover' as const,
+        x: 340,
+        y: 500,
+        w: 60,
+        h: 32,
+        hp: 135,
+        maxHp: 135,
+        destroyed: false,
+      },
+    ],
+  };
+  const nav = new ArenaNavGrid(hazardMap);
+  const chosen = nav.findCoverPoint(430, 560, 460, 320, 260, false);
+  assert.ok(chosen, 'should find safe cover');
+  const distToBarrel = Math.hypot(chosen!.x - 482, chosen!.y - 542);
+  assert.ok(distToBarrel > 90, `selected cover should avoid adjacent barrel (dist=${distToBarrel.toFixed(1)})`);
 });
 

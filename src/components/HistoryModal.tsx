@@ -1,8 +1,9 @@
 import React, { useEffect, useState } from 'react';
+import { User } from 'firebase/auth';
 import { Award, History, Trophy, X } from 'lucide-react';
 import { PublicMatchSummary, PublicTrackRecordSummary } from '../../shared/types.ts';
 import {
-  fetchPersistentHistory,
+  fetchVerifiedHistory,
   PersistentBetItem,
   PersistentLeaderboardItem,
 } from '../lib/firestoreStore.ts';
@@ -10,7 +11,7 @@ import {
 interface HistoryModalProps {
   open: boolean;
   onClose: () => void;
-  googleUid: string | null;
+  firebaseUser: User | null;
 }
 
 type TabKey = 'matches' | 'bets' | 'leaderboard' | 'records';
@@ -30,7 +31,7 @@ const TRACK_LABELS: Record<string, string> = {
 const focusRing =
   'focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400';
 
-export const HistoryModal: React.FC<HistoryModalProps> = ({ open, onClose, googleUid }) => {
+export const HistoryModal: React.FC<HistoryModalProps> = ({ open, onClose, firebaseUser }) => {
   const [tab, setTab] = useState<TabKey>('matches');
   const [loading, setLoading] = useState(false);
   const [matches, setMatches] = useState<PublicMatchSummary[]>([]);
@@ -54,27 +55,15 @@ export const HistoryModal: React.FC<HistoryModalProps> = ({ open, onClose, googl
 
     const load = async () => {
       try {
-        const pubRes = await fetch('/api/public/summary');
-        const pubJson = pubRes.ok ? await pubRes.json() : { matches: [], trackRecords: [] };
-
-        if (googleUid) {
-          const fsData = await fetchPersistentHistory(googleUid);
-          if (!cancelled) {
-            setMatches(fsData.matches.length > 0 ? fsData.matches : pubJson.matches || []);
-            setBets(fsData.bets);
-            setLeaderboard(fsData.leaderboard);
-            setRecords(
-              fsData.trackRecords.length > 0 ? fsData.trackRecords : pubJson.trackRecords || []
-            );
-          }
-        } else if (!cancelled) {
-          setMatches(pubJson.matches || []);
-          setRecords(pubJson.trackRecords || []);
-          setBets([]);
-          setLeaderboard([]);
+        const data = await fetchVerifiedHistory(firebaseUser);
+        if (!cancelled) {
+          setMatches(data.matches || []);
+          setBets(data.bets || []);
+          setLeaderboard(data.leaderboard || []);
+          setRecords(data.trackRecords || []);
         }
       } catch (err) {
-        console.error('Error cargando historial:', err);
+        console.error('Error cargando historial verificado:', err);
       } finally {
         if (!cancelled) setLoading(false);
       }
@@ -84,7 +73,7 @@ export const HistoryModal: React.FC<HistoryModalProps> = ({ open, onClose, googl
     return () => {
       cancelled = true;
     };
-  }, [open, googleUid]);
+  }, [open, firebaseUser]);
 
   if (!open) return null;
 
@@ -199,9 +188,9 @@ export const HistoryModal: React.FC<HistoryModalProps> = ({ open, onClose, googl
 
               {tab === 'bets' && (
                 <div className="space-y-2">
-                  {!googleUid ? (
+                  {!firebaseUser ? (
                     <p className="text-sm text-slate-300 text-center py-8">
-                      Inicia sesión con Google para guardar y consultar tu historial persistente de apuestas.
+                      Inicia sesión con Google para guardar y consultar tu historial verificado de apuestas.
                     </p>
                   ) : bets.length === 0 ? (
                     <p className="text-sm text-slate-300 text-center py-8">
@@ -246,11 +235,7 @@ export const HistoryModal: React.FC<HistoryModalProps> = ({ open, onClose, googl
 
               {tab === 'leaderboard' && (
                 <div className="space-y-2">
-                  {!googleUid ? (
-                    <p className="text-sm text-slate-300 text-center py-8">
-                      Inicia sesión con Google para consultar el ranking global persistente.
-                    </p>
-                  ) : leaderboard.length === 0 ? (
+                  {leaderboard.length === 0 ? (
                     <p className="text-sm text-slate-300 text-center py-8">
                       Aún no hay jugadores clasificados.
                     </p>

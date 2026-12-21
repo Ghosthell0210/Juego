@@ -102,7 +102,7 @@ function buildStaticArenaCanvas(arenaMap: ArenaMapData, weather: WeatherMode): H
 
   const rand = seededRand(arenaMap.seed + (weather === 'wet' ? 7919 : 101));
 
-  // Base de hormigón táctico con degradado radial sutil
+  // Base cromática diferenciada por mapa y clima
   const bgGrad = ctx.createRadialGradient(
     arenaMap.width * 0.5,
     arenaMap.height * 0.5,
@@ -111,7 +111,19 @@ function buildStaticArenaCanvas(arenaMap: ArenaMapData, weather: WeatherMode): H
     arenaMap.height * 0.5,
     arenaMap.width * 0.72
   );
-  if (weather === 'wet') {
+  if (arenaMap.key === 'ruins') {
+    bgGrad.addColorStop(0, weather === 'wet' ? '#161412' : '#262019');
+    bgGrad.addColorStop(1, weather === 'wet' ? '#0B0A09' : '#14110D');
+  } else if (arenaMap.key === 'nexus') {
+    bgGrad.addColorStop(0, weather === 'wet' ? '#081420' : '#0D1C2E');
+    bgGrad.addColorStop(1, '#040912');
+  } else if (arenaMap.key === 'compound') {
+    bgGrad.addColorStop(0, weather === 'wet' ? '#11161F' : '#1B2129');
+    bgGrad.addColorStop(1, '#0B0E14');
+  } else if (arenaMap.key === 'bunker') {
+    bgGrad.addColorStop(0, weather === 'wet' ? '#0F151E' : '#181E27');
+    bgGrad.addColorStop(1, '#090D13');
+  } else if (weather === 'wet') {
     bgGrad.addColorStop(0, '#0C1320');
     bgGrad.addColorStop(1, '#060A12');
   } else {
@@ -220,11 +232,70 @@ function buildStaticArenaCanvas(arenaMap: ArenaMapData, weather: WeatherMode): H
     ctx.stroke();
   }
 
+  // Plataformas elevadas y rampas tácticas (sincronizadas con nav/colisiones 34px)
+  const rampRun = 34;
+  for (const ez of arenaMap.elevationZones ?? []) {
+    ctx.save();
+    ctx.fillStyle = 'rgba(0, 0, 0, 0.36)';
+    ctx.fillRect(ez.x + 5, ez.y + 6, ez.w, ez.h);
+
+    ctx.fillStyle =
+      arenaMap.key === 'ruins'
+        ? 'rgba(72, 60, 48, 0.52)'
+        : arenaMap.key === 'nexus'
+          ? 'rgba(14, 52, 74, 0.56)'
+          : 'rgba(41, 52, 68, 0.58)';
+    ctx.fillRect(ez.x, ez.y, ez.w, ez.h);
+    ctx.strokeStyle = arenaMap.key === 'nexus' ? 'rgba(34, 211, 238, 0.45)' : 'rgba(226, 232, 240, 0.3)';
+    ctx.lineWidth = 1.6;
+    ctx.strokeRect(ez.x, ez.y, ez.w, ez.h);
+
+    // Rampas direccionales
+    ctx.fillStyle = arenaMap.key === 'nexus' ? 'rgba(34, 211, 238, 0.16)' : 'rgba(245, 158, 11, 0.16)';
+    if (ez.rampSides.includes('w')) ctx.fillRect(ez.x, ez.y, rampRun, ez.h);
+    if (ez.rampSides.includes('e')) ctx.fillRect(ez.x + ez.w - rampRun, ez.y, rampRun, ez.h);
+    if (ez.rampSides.includes('n')) ctx.fillRect(ez.x, ez.y, ez.w, rampRun);
+    if (ez.rampSides.includes('s')) ctx.fillRect(ez.x, ez.y + ez.h - rampRun, ez.w, rampRun);
+
+    if (ez.label) {
+      ctx.font = '600 10px "JetBrains Mono", monospace';
+      ctx.fillStyle = 'rgba(226, 232, 240, 0.32)';
+      ctx.fillText(ez.label.toUpperCase(), ez.x + rampRun + 6, ez.y + 18);
+    }
+    ctx.restore();
+  }
+
+  // Elementos ambientales decorativos en 2D
+  for (const pr of arenaMap.props ?? []) {
+    const px = pr.x + pr.w * 0.5;
+    const py = pr.y + pr.h * 0.5;
+    ctx.save();
+    if (pr.kind === 'foliage') {
+      ctx.fillStyle = 'rgba(34, 84, 48, 0.55)';
+      ctx.beginPath();
+      ctx.arc(px, py, Math.max(pr.w, pr.h) * 0.48, 0, Math.PI * 2);
+      ctx.fill();
+    } else if (pr.kind === 'rubble') {
+      ctx.fillStyle = 'rgba(87, 75, 62, 0.55)';
+      ctx.fillRect(pr.x, pr.y, pr.w, pr.h);
+    } else if (pr.kind === 'conduit' || pr.kind === 'antenna') {
+      ctx.strokeStyle = 'rgba(34, 211, 238, 0.55)';
+      ctx.lineWidth = 1.6;
+      ctx.beginPath();
+      ctx.arc(px, py, 7, 0, Math.PI * 2);
+      ctx.stroke();
+    } else {
+      ctx.fillStyle = 'rgba(51, 65, 85, 0.55)';
+      ctx.fillRect(pr.x, pr.y, pr.w, pr.h);
+    }
+    ctx.restore();
+  }
+
   // Perímetro exterior de barreras Jersey con franja ámbar/negro industrial
   ctx.strokeStyle = '#3B4148';
   ctx.lineWidth = 12;
   ctx.strokeRect(7, 7, arenaMap.width - 14, arenaMap.height - 14);
-  ctx.strokeStyle = 'rgba(202, 138, 36, 0.72)';
+  ctx.strokeStyle = arenaMap.key === 'nexus' ? 'rgba(34, 211, 238, 0.72)' : 'rgba(202, 138, 36, 0.72)';
   ctx.lineWidth = 2.6;
   ctx.setLineDash([18, 14]);
   ctx.strokeRect(12, 12, arenaMap.width - 24, arenaMap.height - 24);
@@ -311,13 +382,23 @@ function drawArenaObstacles(
 
     if (ob.kind === 'wall') {
       const grad = ctx.createLinearGradient(ob.x, ob.y, ob.x, ob.y + ob.h);
-      grad.addColorStop(0, '#334155');
-      grad.addColorStop(0.25, '#1E293B');
-      grad.addColorStop(1, '#0F172A');
+      if (ob.material === 'stone') {
+        grad.addColorStop(0, '#6B5D4D');
+        grad.addColorStop(0.35, '#4A3F34');
+        grad.addColorStop(1, '#2B241D');
+      } else if (ob.material === 'cyber') {
+        grad.addColorStop(0, '#164E63');
+        grad.addColorStop(0.4, '#0F2940');
+        grad.addColorStop(1, '#091526');
+      } else {
+        grad.addColorStop(0, '#334155');
+        grad.addColorStop(0.25, '#1E293B');
+        grad.addColorStop(1, '#0F172A');
+      }
       ctx.fillStyle = grad;
       ctx.fillRect(ob.x, ob.y, ob.w, ob.h);
 
-      ctx.strokeStyle = '#64748B';
+      ctx.strokeStyle = ob.material === 'cyber' ? '#22D3EE' : ob.material === 'stone' ? '#8C7A66' : '#64748B';
       ctx.lineWidth = 1.8;
       ctx.strokeRect(ob.x, ob.y, ob.w, ob.h);
 
@@ -811,27 +892,40 @@ function drawDetailedSoldier(
     ctx.strokeRect(-6, 9.8, 10.5, 4);
   }
 
-  // Brazos articulados sosteniendo el arma (retroceso suave al disparar)
+  // Brazos articulados sosteniendo el arma (retroceso suave, recarga y lanzamiento de granada)
   ctx.save();
   ctx.translate(-recoil, 0);
 
-  // Brazo izquierdo de apoyo + brazo derecho en empuñadura
+  const reloadOffset = s.alive && s.reloading ? Math.sin(performance.now() * 0.015) * 4 : 0;
+  const throwExtend = s.alive && s.throwing ? 9 : 0;
+
+  // Brazo izquierdo de apoyo + brazo derecho en empuñadura (o adelantado lanzando granada)
   ctx.strokeStyle = mainColor;
   ctx.lineWidth = 4.2;
   ctx.lineCap = 'round';
   ctx.beginPath();
   ctx.moveTo(2, -shoulderSpan * 0.72);
-  ctx.lineTo(11, -1.5);
+  ctx.lineTo(11 - Math.abs(reloadOffset) * 0.8, -1.5 + reloadOffset * 0.4);
   ctx.moveTo(1, shoulderSpan * 0.72);
-  ctx.lineTo(7, 3.8);
+  ctx.lineTo(7 + throwExtend, 3.8 + throwExtend * 0.35);
   ctx.stroke();
 
   // Guantes tácticos
   ctx.fillStyle = '#0F172A';
   ctx.beginPath();
-  ctx.arc(11, -1.2, 2.3, 0, Math.PI * 2);
-  ctx.arc(7, 3.6, 2.3, 0, Math.PI * 2);
+  ctx.arc(11 - Math.abs(reloadOffset) * 0.8, -1.2 + reloadOffset * 0.4, 2.3, 0, Math.PI * 2);
+  ctx.arc(7 + throwExtend, 3.6 + throwExtend * 0.35, 2.3, 0, Math.PI * 2);
   ctx.fill();
+
+  if (s.alive && s.throwing) {
+    ctx.fillStyle = '#4D7C0F';
+    ctx.strokeStyle = '#EF4444';
+    ctx.lineWidth = 1.2;
+    ctx.beginPath();
+    ctx.arc(7 + throwExtend + 2.5, 3.6 + throwExtend * 0.35, 3.4, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+  }
 
   // Arma detallada realista específica por rol (acero pavonado / polímero oscuro)
   ctx.save();
@@ -1420,6 +1514,9 @@ export const ArenaCanvas: React.FC<ArenaCanvasProps> = ({
             cur.jumping = t.jumping;
             cur.reloading = t.reloading;
             cur.stunned = t.stunned;
+            cur.throwing = t.throwing;
+            cur.vx = t.vx;
+            cur.vy = t.vy;
             cur.ammo = t.ammo;
             cur.maxAmmo = t.maxAmmo;
             cur.grenadesLeft = t.grenadesLeft;
@@ -1593,24 +1690,44 @@ export const ArenaCanvas: React.FC<ArenaCanvasProps> = ({
 
         if (p.kind === 'grenade') {
           const gType = p.grenadeType ?? 'frag';
+          const gz = Math.max(0, p.z ?? 12);
+          const gScale = 1 + gz * 0.008;
+          const gSpin = (performance.now() * 0.012 + p.id) % (Math.PI * 2);
           ctx.save();
-          ctx.translate(p.x, p.y);
-          ctx.fillStyle = 'rgba(0,0,0,0.45)';
+          // Sombra en el suelo directamente debajo del arco parabólico
+          const shScale = Math.max(0.45, 1 - gz * 0.007);
+          ctx.fillStyle = `rgba(0,0,0,${(0.46 * shScale).toFixed(2)})`;
           ctx.beginPath();
-          ctx.arc(2, 3, 6, 0, Math.PI * 2);
+          ctx.ellipse(p.x + 2, p.y + 3, 6 * shScale, 4.5 * shScale, 0, 0, Math.PI * 2);
           ctx.fill();
 
-          ctx.fillStyle =
-            gType === 'emp' ? '#1E293B' : gType === 'smoke' ? '#64748B' : '#3F6212';
-          ctx.beginPath();
-          ctx.arc(0, 0, 5.8, 0, Math.PI * 2);
-          ctx.fill();
-          ctx.strokeStyle =
-            gType === 'emp' ? '#22D3EE' : gType === 'smoke' ? '#F8FAFC' : '#EF4444';
-          ctx.lineWidth = 2;
-          ctx.beginPath();
-          ctx.arc(0, 0, 9.2, 0, Math.PI * 2);
-          ctx.stroke();
+          ctx.translate(p.x, p.y - gz * 0.45);
+          ctx.scale(gScale, gScale);
+          ctx.rotate(gSpin);
+
+          if (gType === 'emp') {
+            ctx.fillStyle = '#1E293B';
+            ctx.fillRect(-5.5, -4, 11, 8);
+            ctx.fillStyle = '#22D3EE';
+            ctx.fillRect(-2.5, -4.3, 5, 8.6);
+          } else if (gType === 'smoke') {
+            ctx.fillStyle = '#64748B';
+            ctx.beginPath();
+            ctx.roundRect(-6.5, -3.5, 13, 7, 2);
+            ctx.fill();
+            ctx.fillStyle = '#F8FAFC';
+            ctx.fillRect(-2, -3.6, 4, 7.2);
+          } else {
+            ctx.fillStyle = '#3F6212';
+            ctx.beginPath();
+            ctx.arc(0, 0, 5.5, 0, Math.PI * 2);
+            ctx.fill();
+            ctx.strokeStyle = '#EF4444';
+            ctx.lineWidth = 1.6;
+            ctx.stroke();
+            ctx.fillStyle = '#94A3B8';
+            ctx.fillRect(2, -6.5, 3, 3.2);
+          }
           ctx.restore();
           continue;
         }

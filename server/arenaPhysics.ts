@@ -21,6 +21,7 @@ import {
 } from '../shared/types.ts';
 import { ARENA_NN_INPUTS, ArenaBrain } from './arenaNeural.ts';
 import { ArenaNavGrid } from './arenaNav.ts';
+import { getMapElevationAt } from './arenaMaps.ts';
 
 /**
  * EvoArena — Motor Táctico 2D Headless (60 Hz)
@@ -35,6 +36,7 @@ const WALL_RAY_ANGLES = [-1.0472, -0.349066, 0.349066, 1.0472]; // -60°, -20°,
 const MAX_RAY_RANGE = 220;
 const RING_START_SEC = 32;
 const RING_MIN_RADIUS = 0;
+const GRENADE_G = 540;
 
 interface RoleStats {
   maxHp: number;
@@ -132,6 +134,7 @@ export interface PhysicsSoldier {
   x: number;
   y: number;
   z: number;
+  groundZ: number;
   vx: number;
   vy: number;
   angle: number;
@@ -145,6 +148,7 @@ export interface PhysicsSoldier {
   firingTimer: number;
   meleeTimer: number;
   healTimer: number;
+  throwTimer: number;
   reloadTimer: number;
   jumpTimer: number;
   jumpCd: number;
@@ -185,8 +189,10 @@ interface ActiveProjectile {
   weapon: ArenaWeaponKind;
   x: number;
   y: number;
+  z: number;
   vx: number;
   vy: number;
+  vz: number;
   damage: number;
   distLeft: number;
   fuse: number;
@@ -387,13 +393,14 @@ function castObstacleRay(
 }
 
 function resolveCircleRect(
-  s: { x: number; y: number; z?: number },
+  s: { x: number; y: number; z?: number; groundZ?: number },
   r: number,
   ob: ArenaObstacle
 ): void {
   if (ob.destroyed) return;
-  // Al saltar, los soldados pueden sortear barricadas bajas y cajas
-  if ((s.z ?? 0) > 6 && (ob.kind === 'cover' || ob.kind === 'crate')) return;
+  // Al saltar sobre el suelo actual, los soldados pueden sortear barricadas bajas y cajas
+  const relZ = (s.z ?? 0) - (s.groundZ ?? 0);
+  if (relZ > 6 && (ob.kind === 'cover' || ob.kind === 'crate')) return;
   const closestX = Math.max(ob.x, Math.min(s.x, ob.x + ob.w));
   const closestY = Math.max(ob.y, Math.min(s.y, ob.y + ob.h));
   const dx = s.x - closestX;
@@ -507,9 +514,23 @@ export class ArenaPhysicsEngine {
 
     const grenadeType: GrenadeKind =
       s.grenadeQueue.length > 0 ? s.grenadeQueue.splice(gIdx, 1)[0] : (forcedType as GrenadeKind);
-    const dist = Math.hypot(targetX - s.x, targetY - s.y);
-    const gAng = Math.atan2(targetY - s.y, targetX - s.x);
-    const throwSpd = Math.min(280, Math.max(95, dist * 0.9));
+    const clampedTx = Math.max(28, Math.min(this.map.width - 28, targetX));
+    const clampedTy = Math.max(28, Math.min(this.map.height - 28, targetY));
+    const dist = Math.hypot(clampedTx - s.x, clampedTy - s.y);
+    const gAng = Math.atan2(clampedTy - s.y, clampedTx - s.x);
+
+    const startZ = s.z + 24;
+    const targetGroundZ = getMapElevationAt(this.map, clampedTx, clampedTy) + 3;
+    const flightTime = Math.max(0.46, Math.min(1.05, dist / 285));
+    const deltaZ = targetGroundZ - startZ;
+    const initVz = (deltaZ + 0.5 * GRENADE_G * flightTime * flightTime) / flightTime;
+    const horizSpd = Math.min(340, Math.max(85, dist / flightTime));
+
+    const baseFuse = grenadeType === 'smoke' ? 0.95 : grenadeType === 'emp' ? 1.05 : 1.25;
+    const fuse = Math.max(baseFuse, Math.min(1.5, flightTime + 0.24));
+
+    s.throwTimer = 0.28;
+    s.aiming = false;
 
     this.projectiles.push({
       id: this.nextProjId++,
@@ -518,13 +539,15 @@ export class ArenaPhysicsEngine {
       kind: 'grenade',
       grenadeType,
       weapon: grenadeType,
-      x: s.x + Math.cos(gAng) * 16,
-      y: s.y + Math.sin(gAng) * 16,
-      vx: Math.cos(gAng) * throwSpd,
-      vy: Math.sin(gAng) * throwSpd,
+      x: s.x + Math.cos(gAng) * 14,
+      y: s.y + Math.sin(gAng) * 14,
+      z: startZ,
+      vx: Math.cos(gAng) * horizSpd,
+      vy: Math.sin(gAng) * horizSpd,
+      vz: initVz,
       damage: grenadeType === 'frag' ? 56 : grenadeType === 'emp' ? 18 : 0,
       distLeft: 999,
-      fuse: grenadeType === 'smoke' ? 0.95 : grenadeType === 'emp' ? 1.05 : 1.25,
+      fuse,
     });
     this.pushEvent('grenade', s.x, s.y, s.team, 22, s.id, -1, grenadeType);
     return grenadeType;
@@ -545,6 +568,7 @@ export class ArenaPhysicsEngine {
     victim.jumpTimer = 0;
     victim.firingTimer = 0;
     victim.healTimer = 0;
+    victim.throwTimer = 0;
     victim.recoilBloom = 0;
     const validKill = Boolean(killer && killer.team !== victim.team);
     const actorId = validKill && killer ? killer.id : -1;
@@ -788,7 +812,7 @@ export class ArenaPhysicsEngine {
       const d = Math.hypot(target.x - ex, target.y - ey);
       if (d <= radius) {
         const falloff = Math.max(0.25, 1 - d / (radius + 10));
-        const airMitigation = target.z > 8 ? 0.65 : 1.0;
+        const airMitigation = (target.z - target.groundZ) > 8 ? 0.65 : 1.0;
         const dmg = Math.round(damage * falloff * airMitigation);
         target.hp -= dmg;
         // Onda expansiva física radial
@@ -881,13 +905,15 @@ export class ArenaPhysicsEngine {
             ? brains[idCounter].clone()
             : new ArenaBrain(role, undefined, arenaSubMode === 'rookie');
 
+        const initGroundZ = getMapElevationAt(map, pos.x, pos.y);
         this.soldiers.push({
           id: idCounter,
           team,
           role,
           x: pos.x,
           y: pos.y,
-          z: 0,
+          z: initGroundZ,
+          groundZ: initGroundZ,
           vx: 0,
           vy: 0,
           angle: lookCenter,
@@ -901,6 +927,7 @@ export class ArenaPhysicsEngine {
           firingTimer: 0,
           meleeTimer: 0,
           healTimer: 0,
+          throwTimer: 0,
           reloadTimer: 0,
           jumpTimer: 0,
           jumpCd: 0.4,
@@ -1056,10 +1083,13 @@ export class ArenaPhysicsEngine {
       s.firingTimer = Math.max(0, s.firingTimer - DT);
       s.meleeTimer = Math.max(0, s.meleeTimer - DT);
       s.healTimer = Math.max(0, s.healTimer - DT);
+      s.throwTimer = Math.max(0, s.throwTimer - DT);
       s.jumpCd = Math.max(0, s.jumpCd - DT);
       s.stunTimer = Math.max(0, s.stunTimer - DT);
       const bloomDecay = (s.aiming ? 2.4 : 1.75) * (s.crouching ? 1.25 : 1.0);
       s.recoilBloom = Math.max(0, s.recoilBloom - bloomDecay * DT);
+
+      s.groundZ = getMapElevationAt(this.map, s.x, s.y);
 
       // Progreso de recarga
       if (s.reloading) {
@@ -1075,18 +1105,18 @@ export class ArenaPhysicsEngine {
         }
       }
 
-      // Progreso de salto parabólico
+      // Progreso de salto parabólico sincronizado con elevación del terreno
       if (s.jumpTimer > 0) {
         s.jumpTimer = Math.max(0, s.jumpTimer - DT);
         const prog = 1 - s.jumpTimer / JUMP_DURATION;
-        s.z = Math.sin(prog * Math.PI) * 26;
+        s.z = s.groundZ + Math.sin(prog * Math.PI) * 26;
         if (s.jumpTimer <= 0) {
           s.jumping = false;
-          s.z = 0;
+          s.z = s.groundZ;
         }
       } else {
         s.jumping = false;
-        s.z = 0;
+        s.z = s.groundZ;
       }
 
       // Daño fuera de zona segura
@@ -1103,6 +1133,7 @@ export class ArenaPhysicsEngine {
           s.jumpTimer = 0;
           s.firingTimer = 0;
           s.healTimer = 0;
+          s.throwTimer = 0;
           s.recoilBloom = 0;
           this.pushEvent('kill', s.x, s.y, s.team, 18, -1, s.id, 'zone');
           continue;
@@ -1309,6 +1340,8 @@ export class ArenaPhysicsEngine {
       let goalX = primaryEnemy ? primaryEnemy.x : cx;
       let goalY = primaryEnemy ? primaryEnemy.y : cy;
 
+      const preferElevation = s.role === 'sniper' || s.role === 'assault';
+
       if (incomingAirstrikeThreat > 0.22 || incomingGrenadeThreat > 0.45) {
         nextState = 'evade_hazard';
         if (incomingAirstrikeThreat > 0.22) {
@@ -1337,14 +1370,28 @@ export class ArenaPhysicsEngine {
         goalY = cy;
       } else if (s.reloading && primaryEnemy) {
         nextState = 'reload_cover';
-        const cover = this.navGrid.findCoverPoint(s.x, s.y, primaryEnemy.x, primaryEnemy.y, 240);
+        const cover = this.navGrid.findCoverPoint(
+          s.x,
+          s.y,
+          primaryEnemy.x,
+          primaryEnemy.y,
+          240,
+          preferElevation
+        );
         if (cover) {
           goalX = cover.x;
           goalY = cover.y;
         }
       } else if (s.hp < s.maxHp * retreatHpRatio && primaryEnemy) {
         nextState = 'retreat';
-        const cover = this.navGrid.findCoverPoint(s.x, s.y, primaryEnemy.x, primaryEnemy.y, 300);
+        const cover = this.navGrid.findCoverPoint(
+          s.x,
+          s.y,
+          primaryEnemy.x,
+          primaryEnemy.y,
+          300,
+          preferElevation
+        );
         if (cover) {
           goalX = cover.x;
           goalY = cover.y;
@@ -1362,7 +1409,14 @@ export class ArenaPhysicsEngine {
       } else if (s.role === 'sniper' && bestEnemy && bestEnemyVisible) {
         if (bestEnemyDist < 260) {
           nextState = 'retreat';
-          const cover = this.navGrid.findCoverPoint(s.x, s.y, bestEnemy.x, bestEnemy.y, 320);
+          const cover = this.navGrid.findCoverPoint(
+            s.x,
+            s.y,
+            bestEnemy.x,
+            bestEnemy.y,
+            320,
+            true
+          );
           if (cover) {
             goalX = cover.x;
             goalY = cover.y;
@@ -1386,7 +1440,14 @@ export class ArenaPhysicsEngine {
           goalY = fp.y;
         } else if (s.hp < s.maxHp * 0.72 && nearCoverDist > 40 && nearCoverDist < 210 && aimCmd < 0.2) {
           nextState = 'take_cover';
-          const cover = this.navGrid.findCoverPoint(s.x, s.y, bestEnemy.x, bestEnemy.y, 220);
+          const cover = this.navGrid.findCoverPoint(
+            s.x,
+            s.y,
+            bestEnemy.x,
+            bestEnemy.y,
+            220,
+            preferElevation
+          );
           if (cover) {
             goalX = cover.x;
             goalY = cover.y;
@@ -1397,12 +1458,21 @@ export class ArenaPhysicsEngine {
           goalY = bestEnemy.y;
         }
       } else if (primaryEnemy) {
-        // Sin línea de visión: usar flanqueo táctico con A* para rodear muros en L o pilares
+        // Sin línea de visión: usar flanqueo táctico con A* para rodear muros, edificios o rampas
         nextState = 'flank';
         const desiredDist = s.role === 'sniper' ? 380 : s.role === 'cqb' ? 95 : 210;
-        const fp = this.navGrid.findFlankPoint(s.x, s.y, primaryEnemy.x, primaryEnemy.y, flankSide, desiredDist);
+        const activeFlank = s.stallTicks >= 16 ? -flankSide : flankSide;
+        const fp = this.navGrid.findFlankPoint(s.x, s.y, primaryEnemy.x, primaryEnemy.y, activeFlank, desiredDist);
         goalX = fp.x;
         goalY = fp.y;
+      }
+
+      // Desbloqueo anti-atasco: forzar replanificación si lleva varios ticks trabado
+      if (s.stallTicks >= 16) {
+        s.repathTimer = 0;
+        if (nextState === 'engage') {
+          nextState = 'flank';
+        }
       }
 
       const stateChanged = s.aiState !== nextState;
@@ -1417,7 +1487,7 @@ export class ArenaPhysicsEngine {
       ) {
         s.aiGoalX = goalX;
         s.aiGoalY = goalY;
-        s.aiPath = this.navGrid.findPath(s.x, s.y, goalX, goalY, 5, nextState !== 'evade_hazard');
+        s.aiPath = this.navGrid.findPath(s.x, s.y, goalX, goalY, 6, nextState !== 'evade_hazard');
         s.repathTimer = nextState === 'evade_hazard' ? 0.14 : 0.22 + (s.id % 5) * 0.03;
       } else if (nextState === 'engage' || nextState === 'hold_angle') {
         s.aiPath = [];
@@ -1497,7 +1567,7 @@ export class ArenaPhysicsEngine {
         desiredMoveY = fy * moveFwd + ly * moveStrafe * 0.78;
       }
 
-      // Evitar agruparse como ovejas (separación suave entre compañeros del mismo equipo)
+      // Evitar agruparse o bloquear pasillos entre compañeros del mismo equipo
       for (let j = 0; j < this.soldiers.length; j++) {
         if (j === i) continue;
         const ally = this.soldiers[j];
@@ -1505,10 +1575,19 @@ export class ArenaPhysicsEngine {
         const adx = s.x - ally.x;
         const ady = s.y - ally.y;
         const ad = Math.hypot(adx, ady);
-        if (ad > 0.1 && ad < 54) {
-          const push = (1 - ad / 54) * 0.58;
+        if (ad > 0.1 && ad < 58) {
+          const push = (1 - ad / 58) * 0.65;
           desiredMoveX += (adx / ad) * push;
           desiredMoveY += (ady / ad) * push;
+          // Ceder paso lateralmente si un compañero bloquea la dirección deseada
+          if (ad < 42) {
+            const dot = (-adx * desiredMoveX - ady * desiredMoveY) / ad;
+            if (dot > 0.55) {
+              const side = s.id % 2 === 0 ? 1 : -1;
+              desiredMoveX += (-ady / ad) * 0.42 * side;
+              desiredMoveY += (adx / ad) * 0.42 * side;
+            }
+          }
         }
       }
 
@@ -1628,20 +1707,23 @@ export class ArenaPhysicsEngine {
         }
       }
 
-      // Lanzamiento táctico estricto de granadas: validar distancia segura y que ningún muro alto/pilar bloquee el tramo inicial
+      // Lanzamiento táctico estricto de granadas con predicción de movimiento y seguridad aliada
       if (
         !isStunned &&
         s.grenadeCd <= 0 &&
         s.grenadeQueue.length > 0 &&
         bestEnemy &&
         bestEnemyVisible &&
-        bestEnemyDist >= 115 &&
-        bestEnemyDist < 340 &&
-        utilityCmd > 0.35
+        bestEnemyDist >= 110 &&
+        bestEnemyDist < 345 &&
+        utilityCmd > 0.32
       ) {
-        const gDirX = (bestEnemy.x - s.x) / bestEnemyDist;
-        const gDirY = (bestEnemy.y - s.y) / bestEnemyDist;
-        const checkReach = Math.min(bestEnemyDist, 105);
+        const leadTx = Math.max(30, Math.min(this.map.width - 30, bestEnemy.x + bestEnemy.vx * 0.35));
+        const leadTy = Math.max(30, Math.min(this.map.height - 30, bestEnemy.y + bestEnemy.vy * 0.35));
+        const gDist = Math.hypot(leadTx - s.x, leadTy - s.y) || 1;
+        const gDirX = (leadTx - s.x) / gDist;
+        const gDirY = (leadTy - s.y) / gDist;
+        const checkReach = Math.min(gDist, 95);
         const tallBlockAhead = hasTallObstacleBlocking(
           s.x + gDirX * 14,
           s.y + gDirY * 14,
@@ -1649,23 +1731,33 @@ export class ArenaPhysicsEngine {
           s.y + gDirY * checkReach,
           this.map.obstacles
         );
-        if (!tallBlockAhead && hasLineOfSight(s.x, s.y, bestEnemy.x, bestEnemy.y, this.map.obstacles, [])) {
+        if (!tallBlockAhead && hasLineOfSight(s.x, s.y, leadTx, leadTy, this.map.obstacles, [])) {
+          let allyTooClose = false;
+          for (let j = 0; j < this.soldiers.length; j++) {
+            const ally = this.soldiers[j];
+            if (!ally.alive || ally.team !== s.team) continue;
+            if (Math.hypot(ally.x - leadTx, ally.y - leadTy) < 88) {
+              allyTooClose = true;
+              break;
+            }
+          }
           let preferredType: GrenadeKind | undefined;
           if (
-            (s.hp < s.maxHp * 0.5 || bestEnemy.role === 'sniper') &&
+            (s.hp < s.maxHp * 0.52 || bestEnemy.role === 'sniper' || allyTooClose) &&
             s.grenadeQueue.includes('smoke')
           ) {
             preferredType = 'smoke';
           } else if (
+            !allyTooClose &&
             (bestEnemy.aiming || bestEnemy.reloading || bestEnemy.crouching) &&
             s.grenadeQueue.includes('emp')
           ) {
             preferredType = 'emp';
-          } else if (s.grenadeQueue.includes('frag')) {
+          } else if (!allyTooClose && s.grenadeQueue.includes('frag')) {
             preferredType = 'frag';
           }
           if (preferredType) {
-            const thrown = this.throwGrenade(s, bestEnemy.x, bestEnemy.y, preferredType);
+            const thrown = this.throwGrenade(s, leadTx, leadTy, preferredType);
             if (thrown) {
               s.grenadeCd = s.role === 'cqb' ? 3.8 : 4.8;
             }
@@ -1674,7 +1766,9 @@ export class ArenaPhysicsEngine {
       }
 
       // Disparo con arma de fuego si tiene munición, no recarga ni está aturdido
-      const effectiveRange = s.aiming ? cfg.range * cfg.aimRangeMult : cfg.range;
+      const highGround = bestEnemy ? s.groundZ > bestEnemy.groundZ + 10 : false;
+      const effectiveRange =
+        (s.aiming ? cfg.range * cfg.aimRangeMult : cfg.range) * (highGround ? 1.08 : 1.0);
       if (
         !isStunned &&
         !s.reloading &&
@@ -1695,6 +1789,7 @@ export class ArenaPhysicsEngine {
         if (s.aiming) spread *= cfg.aimSpreadMult;
         if (s.crouching) spread *= 0.65;
         if (s.jumping) spread *= 1.65;
+        if (highGround) spread *= 0.88;
         if (isInSmoke(s.x, s.y, this.smokeClouds) || isInSmoke(bestEnemy.x, bestEnemy.y, this.smokeClouds)) {
           spread *= 2.4;
         }
@@ -1715,8 +1810,10 @@ export class ArenaPhysicsEngine {
           weapon: weaponKind,
           x: s.x + Math.cos(shotAng) * 16,
           y: s.y + Math.sin(shotAng) * 16,
+          z: s.z + 18,
           vx: Math.cos(shotAng) * cfg.bulletSpeed,
           vy: Math.sin(shotAng) * cfg.bulletSpeed,
+          vz: 0,
           damage: shotDmg,
           distLeft: effectiveRange,
           fuse: 0,
@@ -1768,8 +1865,13 @@ export class ArenaPhysicsEngine {
 
       if (p.kind === 'grenade') {
         p.fuse -= DT;
-        // Arrastre aerodinámico/rodamiento independiente del framerate
-        const drag = Math.exp(-2.15 * DT);
+        p.vz -= GRENADE_G * DT;
+        p.z += p.vz * DT;
+
+        const approxFloorZ = getMapElevationAt(this.map, p.x, p.y) + 3;
+        const onGround = p.z <= approxFloorZ + 1.5;
+        // Arrastre aéreo ligero en vuelo; mayor fricción al rodar por el suelo
+        const drag = Math.exp((onGround ? -2.8 : -0.32) * DT);
         p.vx *= drag;
         p.vy *= drag;
         const nx = p.x + p.vx * DT;
@@ -1801,10 +1903,25 @@ export class ArenaPhysicsEngine {
           p.vx *= wallFriction;
         }
 
-        // Rebote físico por normal contra obstáculos activos (sin invertir ambos ejes)
+        const floorZ = getMapElevationAt(this.map, nextX, nextY) + 3;
+        if (p.z <= floorZ) {
+          p.z = floorZ;
+          if (p.vz < -35) {
+            p.vz = -p.vz * 0.48;
+            p.vx *= 0.72;
+            p.vy *= 0.72;
+          } else {
+            p.vz = 0;
+          }
+        }
+
+        // Rebote físico por normal contra obstáculos activos; granadas altas cruzan sobre cobertura baja
         for (let o = 0; o < this.map.obstacles.length; o++) {
           const ob = this.map.obstacles[o];
           if (ob.destroyed) continue;
+          const isLowObstacle = ob.kind === 'cover' || ob.kind === 'crate' || ob.kind === 'barrel';
+          if (isLowObstacle && p.z > floorZ + 22) continue;
+
           const closestX = Math.max(ob.x, Math.min(nextX, ob.x + ob.w));
           const closestY = Math.max(ob.y, Math.min(nextY, ob.y + ob.h));
           const dx = nextX - closestX;
@@ -2156,8 +2273,10 @@ export class ArenaPhysicsEngine {
               weapon: 'drone',
               x: dr.x + Math.cos(shotAng) * 14,
               y: dr.y + Math.sin(shotAng) * 14,
+              z: dr.z,
               vx: Math.cos(shotAng) * spd,
               vy: Math.sin(shotAng) * spd,
+              vz: 0,
               damage: dr.kind === 'recon' ? 9 : 11,
               distLeft: range,
               fuse: 0,
@@ -2206,6 +2325,8 @@ export class ArenaPhysicsEngine {
       x: Math.round(s.x * 10) / 10,
       y: Math.round(s.y * 10) / 10,
       z: Math.round(s.z * 10) / 10,
+      vx: Math.round(s.vx * 10) / 10,
+      vy: Math.round(s.vy * 10) / 10,
       angle: Math.round(s.angle * 1000) / 1000,
       hp: Math.max(0, Math.round(s.hp)),
       maxHp: s.maxHp,
@@ -2213,6 +2334,7 @@ export class ArenaPhysicsEngine {
       firing: s.firingTimer > 0,
       meleeing: s.meleeTimer > 0,
       healing: s.healTimer > 0,
+      throwing: s.throwTimer > 0,
       inCover: s.inCover,
       aiming: s.aiming,
       crouching: s.crouching,
@@ -2248,8 +2370,10 @@ export class ArenaPhysicsEngine {
       grenadeType: p.grenadeType,
       x: Math.round(p.x * 10) / 10,
       y: Math.round(p.y * 10) / 10,
+      z: Math.round(p.z * 10) / 10,
       vx: Math.round(p.vx),
       vy: Math.round(p.vy),
+      vz: Math.round(p.vz),
       fuse: p.kind === 'grenade' ? Math.round(p.fuse * 100) / 100 : undefined,
     }));
   }

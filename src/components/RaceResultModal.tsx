@@ -5,6 +5,8 @@ import { RaceFinishPayload, SQUAD_ROSTER } from '../../shared/types.ts';
 interface RaceResultModalProps {
   result: RaceFinishPayload | null;
   myClientId: string;
+  myUid?: string | null;
+  myParticipantKey?: string | null;
   isHostOrGlobal: boolean;
   onNextRound: () => void;
   onDismiss: () => void;
@@ -16,6 +18,8 @@ const focusRing =
 export const RaceResultModal: React.FC<RaceResultModalProps> = ({
   result,
   myClientId,
+  myUid,
+  myParticipantKey,
   isHostOrGlobal,
   onNextRound,
   onDismiss,
@@ -32,7 +36,12 @@ export const RaceResultModal: React.FC<RaceResultModalProps> = ({
   if (!result) return null;
 
   const winnerMeta = SQUAD_ROSTER[result.winnerCarIndex];
-  const mySettlement = result.settlements.find((s) => s.clientId === myClientId);
+  const mySettlement = result.settlements.find(
+    (s) =>
+      (myUid && !s.isGuest && s.uid === myUid) ||
+      (myParticipantKey && s.participantKey === myParticipantKey) ||
+      s.clientId === myClientId
+  );
   const myPickName = mySettlement ? SQUAD_ROSTER[mySettlement.carIndex]?.name ?? 'Escuadrón' : '';
 
   return (

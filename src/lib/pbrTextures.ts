@@ -784,3 +784,108 @@ export function createSoldierPBRBundle(maxAniso: number): SoldierPBRBundle {
   };
 }
 
+export function createStoneWallPBR(maxAniso: number, seed = 808): PBRMapSet {
+  const size = 256;
+  const col = document.createElement('canvas');
+  const bmp = document.createElement('canvas');
+  col.width = bmp.width = size;
+  col.height = bmp.height = size;
+  const cCtx = col.getContext('2d')!;
+  const bCtx = bmp.getContext('2d')!;
+  const rand = seeded(seed);
+
+  cCtx.fillStyle = '#6f6351';
+  cCtx.fillRect(0, 0, size, size);
+  bCtx.fillStyle = '#404040';
+  bCtx.fillRect(0, 0, size, size);
+
+  const rowH = 32;
+  for (let r = 0; r < size / rowH; r++) {
+    const offset = r % 2 === 0 ? 0 : 32;
+    for (let x = -64; x < size + 64; x += 64) {
+      const bx = x + offset;
+      const by = r * rowH;
+      const shade = Math.floor((rand() - 0.5) * 26);
+      cCtx.fillStyle = `rgb(${120 + shade},${106 + shade},${84 + shade})`;
+      cCtx.fillRect(bx + 2, by + 2, 60, rowH - 4);
+
+      bCtx.fillStyle = `rgb(${165 + shade},${165 + shade},${165 + shade})`;
+      bCtx.fillRect(bx + 2, by + 2, 60, rowH - 4);
+
+      // Mortar cracks & moss patches
+      if (rand() > 0.72) {
+        cCtx.fillStyle = 'rgba(64, 82, 48, 0.36)';
+        cCtx.fillRect(bx + 6 + rand() * 20, by + 4, 18, 10);
+      }
+    }
+  }
+
+  for (let i = 0; i < 3200; i++) {
+    const x = rand() * size;
+    const y = rand() * size;
+    cCtx.fillStyle = rand() > 0.5 ? 'rgba(235,220,195,0.06)' : 'rgba(25,20,14,0.16)';
+    cCtx.fillRect(x, y, 2, 2);
+  }
+
+  const map = finalizeColorTex(col, 1, 1, maxAniso);
+  const bumpMap = finalizeDataTex(bmp, 1, 1, maxAniso);
+  return {
+    map,
+    bumpMap,
+    dispose: () => {
+      map.dispose();
+      bumpMap.dispose();
+    },
+  };
+}
+
+export function createCyberMetalPBR(maxAniso: number, seed = 909): PBRMapSet {
+  const size = 256;
+  const col = document.createElement('canvas');
+  const bmp = document.createElement('canvas');
+  col.width = bmp.width = size;
+  col.height = bmp.height = size;
+  const cCtx = col.getContext('2d')!;
+  const bCtx = bmp.getContext('2d')!;
+  const rand = seeded(seed);
+
+  cCtx.fillStyle = '#1b2432';
+  cCtx.fillRect(0, 0, size, size);
+  bCtx.fillStyle = '#757575';
+  bCtx.fillRect(0, 0, size, size);
+
+  // Anodized geometric armor panels + subtle cyan energy conduit trim
+  for (let py = 0; py < size; py += 64) {
+    for (let px = 0; px < size; px += 64) {
+      const tint = Math.floor((rand() - 0.5) * 12);
+      cCtx.fillStyle = `rgb(${28 + tint},${38 + tint},${52 + tint})`;
+      cCtx.fillRect(px + 3, py + 3, 58, 58);
+      cCtx.strokeStyle = 'rgba(10, 14, 22, 0.85)';
+      cCtx.lineWidth = 2;
+      cCtx.strokeRect(px + 3, py + 3, 58, 58);
+
+      bCtx.fillStyle = '#a8a8a8';
+      bCtx.fillRect(px + 4, py + 4, 56, 56);
+    }
+  }
+
+  cCtx.fillStyle = 'rgba(34, 211, 238, 0.45)';
+  cCtx.fillRect(0, 126, size, 3);
+  cCtx.fillRect(126, 0, 3, size);
+  bCtx.fillStyle = '#d8d8d8';
+  bCtx.fillRect(0, 126, size, 3);
+  bCtx.fillRect(126, 0, 3, size);
+
+  const map = finalizeColorTex(col, 1, 1, maxAniso);
+  const bumpMap = finalizeDataTex(bmp, 1, 1, maxAniso);
+  return {
+    map,
+    bumpMap,
+    dispose: () => {
+      map.dispose();
+      bumpMap.dispose();
+    },
+  };
+}
+
+
