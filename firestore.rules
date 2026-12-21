@@ -1,0 +1,227 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global Safety Net (Default Deny)
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // Global Hardened Helpers
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isValidTrackKey(val) {
+      return val is string && val in ['oval', 's_curves', 'urban', 'procedural', 'bunker', 'ruins', 'compound', 'arena_proc'];
+    }
+
+    function isValidGameMode(val) {
+      return val is string && val in ['race', 'arena'];
+    }
+
+    function isValidWeather(val) {
+      return val is string && val in ['dry', 'wet'];
+    }
+
+    function isValidUserProfile(data, userId) {
+      return data.keys().hasAll(['uid', 'displayName', 'credits', 'matchesPlayed', 'betsWon', 'netProfit', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'displayName', 'photoURL', 'credits', 'matchesPlayed', 'betsWon', 'netProfit', 'lastDailyBonusAt', 'createdAt', 'updatedAt'])
+        && data.uid is string && data.uid == userId && data.uid.size() <= 128 && data.uid.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 64
+        && (!('photoURL' in data) || (data.photoURL is string && data.photoURL.size() <= 512))
+        && (!('lastDailyBonusAt' in data) || (data.lastDailyBonusAt is string && data.lastDailyBonusAt.size() <= 64))
+        && data.credits is number && data.credits >= 0 && data.credits <= 100000000
+        && data.matchesPlayed is number && data.matchesPlayed >= 0
+        && data.betsWon is number && data.betsWon >= 0
+        && data.netProfit is number
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidUserPrivateInfo(data, userId) {
+      return data.keys().hasAll(['uid', 'email', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'email', 'updatedAt'])
+        && data.uid is string && data.uid == userId && data.uid.size() <= 128 && data.uid.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.email is string && data.email.size() >= 3 && data.email.size() <= 256
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidLeaderboardEntry(data, userId) {
+      return data.keys().hasAll(['uid', 'displayName', 'credits', 'matchesPlayed', 'betsWon', 'netProfit', 'isPublic', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'displayName', 'photoURL', 'credits', 'matchesPlayed', 'betsWon', 'netProfit', 'isPublic', 'updatedAt'])
+        && data.uid is string && data.uid == userId && data.uid.size() <= 128 && data.uid.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 64
+        && (!('photoURL' in data) || (data.photoURL is string && data.photoURL.size() <= 512))
+        && data.credits is number && data.credits >= 0 && data.credits <= 100000000
+        && data.matchesPlayed is number && data.matchesPlayed >= 0
+        && data.betsWon is number && data.betsWon >= 0
+        && data.netProfit is number
+        && data.isPublic is bool && data.isPublic == true
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidMatchRecord(data, matchId) {
+      return data.keys().hasAll(['matchId', 'roomCode', 'trackKey', 'trackSeed', 'weather', 'winnerCarIndex', 'winnerCarName', 'generationReached', 'finishTimeMs', 'totalPool', 'jackpotRolloverIn', 'jackpotRolloverOut', 'reporterUid', 'isPublic', 'createdAt'])
+        && data.keys().hasOnly(['matchId', 'roomCode', 'gameMode', 'trackKey', 'trackSeed', 'weather', 'winnerCarIndex', 'winnerCarName', 'generationReached', 'finishTimeMs', 'totalPool', 'jackpotRolloverIn', 'jackpotRolloverOut', 'reporterUid', 'isPublic', 'createdAt'])
+        && data.matchId is string && data.matchId == matchId && data.matchId.size() <= 128 && data.matchId.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.roomCode is string && data.roomCode.size() >= 1 && data.roomCode.size() <= 16 && data.roomCode.matches('^[a-zA-Z0-9_\\-]+$')
+        && (!('gameMode' in data) || isValidGameMode(data.gameMode))
+        && isValidTrackKey(data.trackKey)
+        && data.trackSeed is number
+        && isValidWeather(data.weather)
+        && data.winnerCarIndex is number && data.winnerCarIndex >= 0 && data.winnerCarIndex <= 9
+        && data.winnerCarName is string && data.winnerCarName.size() >= 1 && data.winnerCarName.size() <= 64
+        && data.generationReached is number && data.generationReached >= 1
+        && data.finishTimeMs is number && data.finishTimeMs > 0
+        && data.totalPool is number && data.totalPool >= 0
+        && data.jackpotRolloverIn is number && data.jackpotRolloverIn >= 0
+        && data.jackpotRolloverOut is number && data.jackpotRolloverOut >= 0
+        && data.reporterUid is string && data.reporterUid == request.auth.uid && data.reporterUid.size() <= 128
+        && data.isPublic is bool && data.isPublic == true
+        && data.createdAt is timestamp;
+    }
+
+    function isValidBetRecord(data, betId) {
+      return data.keys().hasAll(['betId', 'matchId', 'userId', 'carIndex', 'carName', 'amount', 'payout', 'status', 'trackKey', 'weather', 'createdAt'])
+        && data.keys().hasOnly(['betId', 'matchId', 'userId', 'gameMode', 'carIndex', 'carName', 'amount', 'payout', 'status', 'trackKey', 'weather', 'createdAt'])
+        && data.betId is string && data.betId == betId && data.betId.size() <= 128 && data.betId.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.matchId is string && data.matchId.size() >= 1 && data.matchId.size() <= 128 && data.matchId.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.userId is string && data.userId == request.auth.uid && data.userId.size() <= 128
+        && (!('gameMode' in data) || isValidGameMode(data.gameMode))
+        && data.carIndex is number && data.carIndex >= 0 && data.carIndex <= 9
+        && data.carName is string && data.carName.size() >= 1 && data.carName.size() <= 64
+        && data.amount is number && data.amount > 0 && data.amount <= 100000000
+        && data.payout is number && data.payout >= 0
+        && data.status is string && data.status in ['won', 'lost', 'rolled_over']
+        && isValidTrackKey(data.trackKey)
+        && isValidWeather(data.weather)
+        && data.createdAt is timestamp;
+    }
+
+    function isValidTrackRecord(data, recordId) {
+      return data.keys().hasAll(['recordId', 'trackKey', 'weather', 'bestTimeMs', 'bestGeneration', 'bestCarName', 'matchId', 'reporterUid', 'isPublic', 'achievedAt'])
+        && data.keys().hasOnly(['recordId', 'gameMode', 'trackKey', 'weather', 'bestTimeMs', 'bestGeneration', 'bestCarName', 'matchId', 'reporterUid', 'isPublic', 'achievedAt'])
+        && data.recordId is string && data.recordId == recordId && data.recordId.size() <= 64 && data.recordId.matches('^[a-zA-Z0-9_\\-]+$')
+        && (!('gameMode' in data) || isValidGameMode(data.gameMode))
+        && isValidTrackKey(data.trackKey)
+        && isValidWeather(data.weather)
+        && data.bestTimeMs is number && data.bestTimeMs > 0
+        && data.bestGeneration is number && data.bestGeneration >= 1
+        && data.bestCarName is string && data.bestCarName.size() >= 1 && data.bestCarName.size() <= 64
+        && data.matchId is string && data.matchId.size() >= 1 && data.matchId.size() <= 128 && data.matchId.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.reporterUid is string && data.reporterUid == request.auth.uid && data.reporterUid.size() <= 128
+        && data.isPublic is bool && data.isPublic == true
+        && data.achievedAt is timestamp;
+    }
+
+    // Users Collection (Owner-isolated)
+    match /users/{userId} {
+      allow get: if isValidId(userId) && isOwner(userId);
+      allow list: if isSignedIn() && existing().uid == request.auth.uid;
+      allow create: if isValidId(userId)
+        && isOwner(userId)
+        && isValidUserProfile(incoming(), userId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && incoming().credits == 1000
+        && incoming().matchesPlayed == 0
+        && incoming().betsWon == 0
+        && incoming().netProfit == 0;
+      allow update: if isValidId(userId)
+        && isOwner(userId)
+        && isValidUserProfile(incoming(), userId)
+        && incoming().uid == existing().uid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'photoURL', 'credits', 'matchesPlayed', 'betsWon', 'netProfit', 'lastDailyBonusAt', 'updatedAt']);
+      allow delete: if false;
+
+      match /private/{docId} {
+        allow get: if isValidId(userId) && isValidId(docId) && isOwner(userId);
+        allow list: if isOwner(userId);
+        allow create: if isValidId(userId) && isValidId(docId) && isOwner(userId)
+          && isValidUserPrivateInfo(incoming(), userId)
+          && incoming().updatedAt == request.time;
+        allow update: if isValidId(userId) && isValidId(docId) && isOwner(userId)
+          && isValidUserPrivateInfo(incoming(), userId)
+          && incoming().uid == existing().uid
+          && incoming().updatedAt == request.time;
+        allow delete: if false;
+      }
+    }
+
+    // Public Leaderboard (No PII)
+    match /leaderboard/{userId} {
+      allow get: if isValidId(userId) && isSignedIn() && existing().isPublic == true;
+      allow list: if isSignedIn() && existing().isPublic == true;
+      allow create: if isValidId(userId)
+        && isOwner(userId)
+        && isValidLeaderboardEntry(incoming(), userId)
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(userId)
+        && isOwner(userId)
+        && isValidLeaderboardEntry(incoming(), userId)
+        && incoming().uid == existing().uid
+        && incoming().updatedAt == request.time;
+      allow delete: if false;
+    }
+
+    // Match History (Immutable public race & arena logs)
+    match /matches/{matchId} {
+      allow get: if isValidId(matchId) && isSignedIn() && existing().isPublic == true;
+      allow list: if isSignedIn() && existing().isPublic == true;
+      allow create: if isValidId(matchId)
+        && isSignedIn()
+        && isValidMatchRecord(incoming(), matchId)
+        && incoming().createdAt == request.time;
+      allow update, delete: if false;
+    }
+
+    // User Bets (Owner-only, immutable)
+    match /bets/{betId} {
+      allow get: if isValidId(betId) && isSignedIn() && existing().userId == request.auth.uid;
+      allow list: if isSignedIn() && existing().userId == request.auth.uid;
+      allow create: if isValidId(betId)
+        && isSignedIn()
+        && isValidBetRecord(incoming(), betId)
+        && incoming().createdAt == request.time;
+      allow update, delete: if false;
+    }
+
+    // Track & Arena Records (Public best records per circuit/arena + condition)
+    match /track_records/{recordId} {
+      allow get: if isValidId(recordId) && isSignedIn() && existing().isPublic == true;
+      allow list: if isSignedIn() && existing().isPublic == true;
+      allow create: if isValidId(recordId)
+        && isSignedIn()
+        && isValidTrackRecord(incoming(), recordId)
+        && incoming().achievedAt == request.time;
+      allow update: if isValidId(recordId)
+        && isSignedIn()
+        && isValidTrackRecord(incoming(), recordId)
+        && incoming().recordId == existing().recordId
+        && incoming().trackKey == existing().trackKey
+        && incoming().weather == existing().weather
+        && incoming().bestTimeMs < existing().bestTimeMs
+        && incoming().achievedAt == request.time;
+      allow delete: if false;
+    }
+  }
+}

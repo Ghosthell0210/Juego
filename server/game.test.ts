@@ -1,0 +1,648 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { generateArenaMap } from './arenaMaps';
+import {
+  buildTrainingReport,
+  computeRoleAverageFitness,
+  summarizeFitnessHistory,
+} from '../shared/evolutionStats';
+import {
+  deserializeArenaBrains,
+  loadEvolutionState,
+  saveEvolutionState,
+  serializeArenaBrains,
+} from './evolutionStore';
+import {
+  ARENA_GENOME_SIZE,
+  ARENA_NN_INPUTS,
+  ARENA_NN_OUTPUTS,
+  ArenaBrain,
+  evolveArenaSquads,
+} from './arenaNeural';
+import { ArenaNavGrid } from './arenaNav';
+import { ArenaPhysicsEngine, hasLineOfSight } from './arenaPhysics';
+import { RoomManager } from './rooms';
+import { AI_STATE_LABELS, SQUAD_ROLE_PATTERN } from '../shared/types';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+
+test('generateArenaMap builds 3 squad spawns of 5 soldiers each and keeps procedural corridors clear', () => {
+  for (const key of ['bunker', 'ruins', 'compound', 'nexus', 'arena_proc'] as const) {
+    const map = generateArenaMap(key, 4201);
+    assert.equal(map.teamSpawns.length, 3);
+    for (const team of map.teamSpawns) {
+      assert.equal(team.length, 5);
+      for (const sp of team) {
+        for (const ob of map.obstacles) {
+          const cx = Math.max(ob.x, Math.min(sp.x, ob.x + ob.w));
+          const cy = Math.max(ob.y, Math.min(sp.y, ob.y + ob.h));
+          const dist = Math.hypot(sp.x - cx, sp.y - cy);
+          assert.ok(
+            dist >= 24,
+            `${key} spawn (${sp.x},${sp.y}) too close (${dist.toFixed(1)}px) to obstacle #${ob.id}`
+          );
+        }
+      }
+    }
+    assert.ok(map.obstacles.length > 0);
+  }
+
+  const procMap = generateArenaMap('arena_proc', 9182);
+  for (let i = 0; i < procMap.obstacles.length; i++) {
+    for (let j = i + 1; j < procMap.obstacles.length; j++) {
+      const a = procMap.obstacles[i];
+      const b = procMap.obstacles[j];
+      const dx = Math.max(0, Math.max(a.x - (b.x + b.w), b.x - (a.x + a.w)));
+      const dy = Math.max(0, Math.max(a.y - (b.y + b.h), b.y - (a.y + a.h)));
+      assert.ok(Math.hypot(dx, dy) >= 56, 'procedural obstacles should maintain >= 56px corridor clearance');
+    }
+  }
+});
+
+test('summarizeFitnessHistory computes peak and percentage improvement across generations', () => {
+  const empty = summarizeFitnessHistory([]);
+  assert.equal(empty.count, 0);
+  assert.equal(empty.avgDeltaPct, 0);
+
+  const summary = summarizeFitnessHistory([
+    { generation: 1, avgFitness: 500, bestFitness: 900, mutationRate: 14 },
+    { generation: 2, avgFitness: 650, bestFitness: 1400, mutationRate: 13 },
+    { generation: 3, avgFitness: 750, bestFitness: 1300, mutationRate: 15 },
+  ]);
+  assert.equal(summary.count, 3);
+  assert.equal(summary.firstAvg, 500);
+  assert.equal(summary.latestAvg, 750);
+  assert.equal(summary.peakAvg, 750);
+  assert.equal(summary.peakBest, 1400);
+  assert.equal(summary.avgDeltaPct, 50);
+});
+
+test('computeRoleAverageFitness and buildTrainingReport produce accurate 109-round report', () => {
+  const roleAvgs = computeRoleAverageFitness([
+    { role: 'assault', fitness: 400 },
+    { role: 'assault', fitness: 600 },
+    { role: 'sniper', fitness: 800 },
+    { role: 'medic', fitness: 300 },
+    { role: 'cqb', fitness: 500 },
+  ]);
+  assert.deepEqual(roleAvgs, { assault: 500, sniper: 800, medic: 300, cqb: 500 });
+
+  const report = buildTrainingReport({
+    roundsCompleted: 109,
+    targetRounds: 109,
+    stoppedEarly: false,
+    startGeneration: 1,
+    endGeneration: 109,
+    initialAvgFitness: 400,
+    finalAvgFitness: 840,
+    initialBestFitness: 900,
+    finalBestFitness: 2160,
+    initialMutationRate: 14,
+    finalMutationRate: 10,
+    durationMs: 4200,
+    squadWins: [40, 38, 31],
+    roleStartAvg: { assault: 400, sniper: 420, medic: 300, cqb: 450 },
+    roleEndAvg: { assault: 800, sniper: 1050, medic: 540, cqb: 900 },
+    roleTotalKills: { assault: 210, sniper: 185, medic: 42, cqb: 195 },
+    roleTotalDamage: { assault: 42000, sniper: 38000, medic: 9000, cqb: 39500 },
+    history: [
+      { generation: 1, avgFitness: 400, bestFitness: 900, mutationRate: 14 },
+      { generation: 109, avgFitness: 840, bestFitness: 2160, mutationRate: 10 },
+    ],
+  });
+
+  assert.equal(report.roundsCompleted, 109);
+  assert.equal(report.avgImprovementPct, 110);
+  assert.equal(report.bestImprovementPct, 140);
+  assert.equal(report.roleStats.length, 4);
+  assert.ok(report.verdict.includes('109 rondas'));
+  assert.ok(report.verdict.includes('Francotirador'));
+});
+
+test('evolutionStore persists and restores arena neural weights, generation, and fitness history across restarts', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'evorace-test-'));
+  const storePath = path.join(tmpDir, 'evo.json');
+  try {
+    const arenaBrains = Array.from(
+      { length: 15 },
+      (_, idx) => new ArenaBrain(SQUAD_ROLE_PATTERN[idx % 5], undefined, false)
+    );
+    arenaBrains[2].weights[10] = -2.34567;
+
+    saveEvolutionState(
+      {
+        version: 1,
+        updatedAt: new Date().toISOString(),
+        arena: {
+          generation: 110,
+          mutationRate: 0.09,
+          bestFitnessRecord: 3200,
+          rollingAvgFitness: 980,
+          brains: serializeArenaBrains(arenaBrains),
+          history: [{ generation: 109, avgFitness: 980, bestFitness: 3200, mutationRate: 9 }],
+        },
+      },
+      storePath
+    );
+
+    const loaded = loadEvolutionState(storePath);
+    assert.ok(loaded);
+    assert.equal(loaded.arena.generation, 110);
+    assert.equal(loaded.arena.history.length, 1);
+
+    const restoredArena = deserializeArenaBrains(loaded.arena.brains);
+    assert.equal(restoredArena[2].weights[10], -2.34567);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('evolveArenaSquads keeps role champions intact and bounds mutation rate', () => {
+  const soldiers = Array.from({ length: 15 }, (_, idx) => {
+    const role = SQUAD_ROLE_PATTERN[idx % 5];
+    return {
+      team: Math.floor(idx / 5),
+      role,
+      brain: new ArenaBrain(role, undefined, false),
+      fitness: idx * 100,
+    };
+  });
+
+  const res = evolveArenaSquads(soldiers, 5000, 0.24, 2000);
+  assert.equal(res.nextBrains.length, 15);
+  assert.ok(res.nextMutationRate >= 0.06 && res.nextMutationRate <= 0.24);
+  // El campeón de cada rol (slot 0 de cada rol) conserva sus pesos exactamente intactos
+  assert.deepEqual(res.nextBrains[2].weights, soldiers[12].brain.weights); // top sniper
+});
+
+test('ArenaBrain 20-input / 8-output forward stays bounded in [-1, 1]', () => {
+  const brain = new ArenaBrain('assault', undefined, false);
+  assert.equal(brain.weights.length, ARENA_GENOME_SIZE);
+  const inp = new Float64Array(ARENA_NN_INPUTS);
+  inp.fill(0.4);
+  const out = brain.forward(inp);
+  assert.equal(out.length, ARENA_NN_OUTPUTS);
+  for (let i = 0; i < out.length; i++) {
+    assert.ok(Number.isFinite(out[i]) && out[i] >= -1 && out[i] <= 1);
+  }
+});
+
+test('ArenaPhysicsEngine handles magazine reload, EMP stun interruption, jump vaulting, and smoke LoS blocking', () => {
+  const map = generateArenaMap('bunker', 4201);
+  const engine = new ArenaPhysicsEngine(map, 'dry', undefined, 'training');
+
+  const shooter = engine.soldiers[0];
+  const enemy = engine.soldiers[7]; // sniper has ['smoke', 'emp'] in grenadeQueue
+
+  // 1. Magazine reload + EMP interruption
+  shooter.ammo = 0;
+  assert.equal(engine.startReload(shooter), true);
+  assert.equal(shooter.reloading, true);
+
+  // Throw EMP near shooter from enemy (shorten fuse so evade_hazard AI cannot sprint out of radius during reload-interrupt test)
+  enemy.x = shooter.x + 40;
+  enemy.y = shooter.y;
+  shooter.aiming = true;
+  const thrownEmp = engine.throwGrenade(enemy, shooter.x, shooter.y, 'emp');
+  assert.equal(thrownEmp, 'emp');
+  const empProj = engine.projectiles.find((p) => p.kind === 'grenade' && p.grenadeType === 'emp');
+  assert.ok(empProj);
+  empProj.x = shooter.x;
+  empProj.y = shooter.y;
+  empProj.vx = 0;
+  empProj.vy = 0;
+  empProj.fuse = 0.05;
+  for (let t = 0; t < 12; t++) {
+    engine.step();
+  }
+  assert.ok(shooter.stunTimer > 0, 'EMP blast should stun enemy soldier');
+  assert.equal(shooter.reloading, false, 'EMP stun should interrupt reload');
+  assert.equal(shooter.aiming, false, 'EMP stun should cancel ADS aiming');
+
+  // After stun wears off, reload finishes cleanly (keep enemy out of lethal range during reload timer check)
+  enemy.x = 1350;
+  enemy.y = 850;
+  shooter.hp = shooter.maxHp;
+  shooter.stunTimer = 0;
+  shooter.fireCd = 2.5;
+  shooter.ammo = 2;
+  assert.equal(engine.startReload(shooter), true);
+  for (let t = 0; t < 140; t++) {
+    engine.step();
+  }
+  assert.equal(shooter.reloading, false);
+  assert.equal(shooter.ammo, shooter.maxAmmo);
+
+  // 2. Jump parabolic height & cover vaulting
+  const jumper = engine.soldiers[1];
+  jumper.jumpCd = 0;
+  jumper.stunTimer = 0;
+  assert.equal(engine.triggerJump(jumper), true);
+  assert.equal(jumper.jumping, true);
+  for (let t = 0; t < 12; t++) {
+    engine.step();
+  }
+  assert.ok(jumper.z > 6, 'jumper should reach airborne height z > 6');
+
+  // 3. Smoke grenade spawns cloud that blocks line of sight
+  const grenadier = engine.soldiers[6];
+  grenadier.stunTimer = 0;
+  const thrownSmoke = engine.throwGrenade(grenadier, grenadier.x + 80, grenadier.y, 'smoke');
+  assert.equal(thrownSmoke, 'smoke');
+  for (let t = 0; t < 70; t++) {
+    engine.step();
+  }
+  assert.ok(engine.smokeClouds.length >= 1, 'smoke grenade should deploy smoke cloud');
+  const sm = engine.smokeClouds[0];
+  assert.equal(
+    hasLineOfSight(sm.x - sm.radius - 40, sm.y, sm.x + sm.radius + 40, sm.y, [], engine.smokeClouds),
+    false,
+    'smoke cloud should block line of sight across it'
+  );
+});
+
+test('evolutionStore tolerates legacy race field while upgrading outdated 174-weight arena genomes cleanly', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'evorace-mig-'));
+  const storePath = path.join(tmpDir, 'evo.json');
+  try {
+    const legacyPayload = {
+      version: 1,
+      updatedAt: new Date().toISOString(),
+      race: {
+        generation: 42,
+        mutationRate: 0.12,
+        bestFitnessRecord: 3200,
+        rollingAvgFitness: 1400,
+        brains: [],
+        history: [{ generation: 41, avgFitness: 1300, bestFitness: 3200, mutationRate: 12 }],
+      },
+      arena: {
+        generation: 250,
+        mutationRate: 0.08,
+        bestFitnessRecord: 2500,
+        rollingAvgFitness: 900,
+        brains: Array.from({ length: 15 }, (_, idx) => ({
+          role: SQUAD_ROLE_PATTERN[idx % 5],
+          weights: new Array(174).fill(0.1),
+        })),
+        history: [{ generation: 249, avgFitness: 900, bestFitness: 2500, mutationRate: 8 }],
+      },
+    };
+    fs.writeFileSync(storePath, JSON.stringify(legacyPayload), 'utf8');
+
+    const loaded = loadEvolutionState(storePath);
+    assert.ok(loaded);
+    assert.equal(loaded.arena.generation, 1);
+    assert.equal(loaded.arena.brains.length, 15);
+    assert.equal(loaded.arena.brains[0].weights.length, ARENA_GENOME_SIZE);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('RoomManager stops training batch strictly at targetRounds and single training match does not loop', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'evorace-rm-'));
+  const storePath = path.join(tmpDir, 'evo.json');
+  const rm = new RoomManager(storePath);
+  try {
+    const sentMessages: any[] = [];
+    const fakeWs = {
+      readyState: 1,
+      bufferedAmount: 0,
+      send: (raw: string) => {
+        try {
+          sentMessages.push(JSON.parse(raw));
+        } catch {
+          // ignore
+        }
+      },
+    } as any;
+
+    const session = rm.registerConnection(fakeWs);
+    rm.authenticateGuest(session, 'TesterBatch');
+    rm.configureRoom(session, { arenaSubMode: 'training' });
+
+    // Start a 2-round batch and poll until trainingBatch stops
+    rm.startTrainingBatch(session, 2);
+
+    const deadline = Date.now() + 8000;
+    let completedReport: any = null;
+    while (Date.now() < deadline) {
+      const compMsg = sentMessages.find((m) => m.type === 'arena:training_completed');
+      if (compMsg) {
+        completedReport = compMsg.report;
+        break;
+      }
+      await new Promise((r) => setTimeout(r, 40));
+    }
+
+    assert.ok(completedReport, 'training batch should emit arena:training_completed');
+    assert.equal(completedReport.roundsCompleted, 2);
+    assert.equal(completedReport.targetRounds, 2);
+    assert.equal(completedReport.startGeneration, 1);
+    assert.equal(completedReport.endGeneration, 3);
+    assert.equal(completedReport.stoppedEarly, false);
+
+    // Wait a moment longer and confirm NO extra rounds ran beyond target 2
+    await new Promise((r) => setTimeout(r, 150));
+    const latestState = [...sentMessages]
+      .reverse()
+      .find((m) => m.type === 'room:state')?.state;
+    assert.ok(latestState);
+    assert.equal(latestState.trainingBatch.active, false);
+    assert.equal(latestState.trainingBatch.completedRounds, 2);
+    assert.equal(latestState.phase, 'LOBBY');
+    assert.equal(latestState.arenaGeneration, 3);
+
+    // Now test single combat (startRace) at 100x in training mode -> stops after 1 round in FINISHED
+    sentMessages.length = 0;
+    rm.setSimControls(session, { simSpeed: 100 });
+    rm.startRace(session);
+
+    let finishedMsg: any = null;
+    const finishDeadline = Date.now() + 6000;
+    while (Date.now() < finishDeadline) {
+      const m = sentMessages.find((x) => x.type === 'race:finished');
+      if (m) {
+        finishedMsg = m;
+        break;
+      }
+      await new Promise((r) => setTimeout(r, 40));
+    }
+    assert.ok(finishedMsg, 'single match in training mode should emit race:finished');
+    await new Promise((r) => setTimeout(r, 150));
+    const genAfterFinish = [...sentMessages]
+      .reverse()
+      .find((m) => m.type === 'room:state')?.state?.arenaGeneration;
+    assert.equal(genAfterFinish, 3, 'single match should not auto-loop generations infinitely');
+  } finally {
+    rm.stop();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('ArenaPhysicsEngine killstreaks deploy recon/hunter drones and airstrikes, EMP stuns drones, and frags spare squadmates', () => {
+  const map = generateArenaMap('bunker', 4201);
+  const engine = new ArenaPhysicsEngine(map, 'dry', undefined, 'training');
+
+  const hero = engine.soldiers[0];
+  const teammate = engine.soldiers[1];
+  const enemy0 = engine.soldiers[5];
+  const enemy1 = engine.soldiers[6];
+  const enemy2 = engine.soldiers[7];
+  const enemy3 = engine.soldiers[8];
+  const enemy4 = engine.soldiers[9];
+
+  // 1. Frag grenade thrown by team 0 must NOT damage/kill squadmate or thrower
+  hero.x = 300;
+  hero.y = 300;
+  teammate.x = 310;
+  teammate.y = 300;
+  const teammateHpBefore = teammate.hp;
+  const heroHpBefore = hero.hp;
+  const fragOk = engine.throwGrenade(hero, 305, 300, 'frag');
+  assert.equal(fragOk, 'frag');
+  for (let t = 0; t < 75; t++) {
+    engine.step();
+  }
+  assert.equal(teammate.hp, teammateHpBefore, 'friendly frag should not hurt teammate');
+  assert.equal(hero.hp, heroHpBefore, 'friendly frag should not self-damage thrower');
+  engine.drainEvents();
+
+  // 2. Killstreak 2 -> recon drone, Killstreak 3 -> hunter drone, Killstreak 4 -> airstrike
+  enemy0.hp = 5;
+  enemy1.hp = 5;
+  enemy2.hp = 5;
+  enemy3.hp = 5;
+  enemy4.x = 1200;
+  enemy4.y = 650;
+  enemy4.hp = 300;
+
+  // Kill 1 & 2 -> recon drone, Kill 3 -> hunter drone, Kill 4 -> airstrike
+  const victims = [enemy0, enemy1, enemy2, enemy3];
+  for (let k = 0; k < victims.length; k++) {
+    const victim = victims[k];
+    victim.x = hero.x + 18;
+    victim.y = hero.y;
+    hero.meleeCd = 0;
+    hero.angle = 0;
+    engine.step();
+    if (k === 1) {
+      assert.ok(engine.drones.some((d) => d.kind === 'recon'), '2-kill streak deploys recon drone');
+    } else if (k === 2) {
+      assert.ok(engine.drones.some((d) => d.kind === 'hunter'), '3-kill streak deploys hunter drone');
+    }
+  }
+
+  assert.equal(hero.streak, 4);
+  assert.equal(hero.kills, 4);
+  const evAfterStreak = engine.drainEvents();
+  assert.ok(evAfterStreak.some((e) => e.kind === 'streak_drone'), 'should emit streak_drone event');
+  assert.ok(evAfterStreak.some((e) => e.kind === 'streak_airstrike'), 'should emit streak_airstrike event');
+  assert.equal(engine.airstrikes.length, 1, '4-kill streak schedules airstrike');
+  assert.equal(engine.airstrikes[0].phase, 'warning');
+
+  // Enemy EMP grenade damages and stuns drones (soldiers[12] is sniper with EMP in loadout)
+  const enemyEmpThrower = engine.soldiers[12];
+  const reconDrone = engine.drones.find((d) => d.kind === 'recon')!;
+  const reconHpBefore = reconDrone.hp;
+  enemyEmpThrower.alive = true;
+  enemyEmpThrower.stunTimer = 0;
+  enemyEmpThrower.x = reconDrone.x + 60;
+  enemyEmpThrower.y = reconDrone.y;
+  const empThrown = engine.throwGrenade(enemyEmpThrower, reconDrone.x, reconDrone.y, 'emp');
+  assert.equal(empThrown, 'emp');
+
+  // Step through warning (1.35s) + striking sweep (0.9s) (~160 ticks)
+  let sawAirstrikeBomb = false;
+  for (let t = 0; t < 165; t++) {
+    engine.step();
+    if (engine.drones.includes(reconDrone) && reconDrone.stunTimer > 0) {
+      assert.ok(reconDrone.hp < reconHpBefore, 'EMP blast should damage enemy drone');
+    }
+    const batch = engine.drainEvents();
+    if (batch.some((e) => e.kind === 'explosion' && e.weapon === 'airstrike')) {
+      sawAirstrikeBomb = true;
+    }
+  }
+  assert.equal(sawAirstrikeBomb, true, 'airstrike should drop bombs along corridor after warning phase');
+});
+
+test('Context-steering wall-slide prevents soldiers from getting stuck staring at walls', () => {
+  const map = generateArenaMap('nexus', 4201);
+  const engine = new ArenaPhysicsEngine(map, 'dry', undefined, 'training');
+
+  // Place soldier 0 directly in front of the top central nexus wall (x=720..880, y=310..342) facing south toward occluded enemy
+  const s = engine.soldiers[0];
+  s.x = 795;
+  s.y = 285;
+  s.angle = Math.PI / 2; // facing south straight into wall
+  for (let i = 1; i < engine.soldiers.length; i++) {
+    if (engine.soldiers[i].team !== s.team) {
+      engine.soldiers[i].x = 795;
+      engine.soldiers[i].y = 420;
+    } else {
+      engine.soldiers[i].alive = false;
+    }
+  }
+
+  for (let t = 0; t < 90; t++) {
+    engine.step();
+  }
+
+  const movedFromWallStart = Math.hypot(s.x - 795, s.y - 285);
+  assert.ok(movedFromWallStart > 35, `soldier should slide/flank around wall (moved ${movedFromWallStart.toFixed(1)}px)`);
+  assert.ok(s.stallTicks < 45, `soldier should not stall against wall (stallTicks=${s.stallTicks})`);
+});
+
+test('ArenaNavGrid routes around L-shaped wall and reopens direct path after obstacle destruction', () => {
+  const baseMap = generateArenaMap('bunker', 4201);
+  const testMap = {
+    ...baseMap,
+    obstacles: [
+      { id: 1, kind: 'wall' as const, x: 760, y: 360, w: 60, h: 280, hp: 100, maxHp: 100, destructible: true, destroyed: false },
+      { id: 2, kind: 'wall' as const, x: 760, y: 360, w: 180, h: 50, hp: 100, maxHp: 100, destructible: true, destroyed: false },
+    ],
+  };
+
+  const nav = new ArenaNavGrid(testMap);
+  const detour = nav.findPath(620, 500, 980, 500, 8, true);
+  assert.ok(detour.length >= 2, 'A* should find multi-waypoint detour around L-shaped wall');
+  const goesAround = detour.some((pt) => pt.y < 350 || pt.y > 640);
+  assert.equal(goesAround, true, 'detour path must go around the wall rather than cutting through it');
+
+  // Destroy obstacles and rebuild nav grid
+  testMap.obstacles[0].destroyed = true;
+  testMap.obstacles[1].destroyed = true;
+  nav.rebuild(testMap);
+  assert.equal(nav.hasDirectClearance(620, 500, 980, 500), true, 'destroyed wall should reopen direct clearance');
+  const direct = nav.findPath(620, 500, 980, 500, 8, true);
+  assert.equal(direct.length, 1, 'string-pulled path should collapse to single direct waypoint once cleared');
+});
+
+test('ArenaPhysicsEngine emits valid hybrid AI states/paths and routes medic toward wounded teammate', () => {
+  const map = generateArenaMap('nexus', 4201);
+  const engine = new ArenaPhysicsEngine(map, 'dry', undefined, 'training');
+
+  // Medic is slot 3 on team 0
+  const medic = engine.soldiers[3];
+  const wounded = engine.soldiers[0];
+  assert.equal(medic.role, 'medic');
+  medic.x = 220;
+  medic.y = 500;
+  wounded.x = 380;
+  wounded.y = 500;
+  wounded.hp = 20;
+  // Move enemies far so medic focuses on wounded ally
+  for (const s of engine.soldiers) {
+    if (s.team !== 0) {
+      s.x = 1380;
+      s.y = 820;
+    }
+  }
+
+  for (let t = 0; t < 24; t++) {
+    engine.step();
+  }
+
+  const snaps = engine.getSoldierSnapshots();
+  assert.equal(snaps.length, 15);
+  for (const sn of snaps) {
+    if (!sn.alive) continue;
+    assert.ok(sn.aiState && sn.aiState in AI_STATE_LABELS, `invalid aiState: ${sn.aiState}`);
+    if (sn.aiPath) {
+      assert.ok(sn.aiPath.length <= 5, 'aiPath snapshot should stay capped at 5 waypoints');
+    }
+  }
+  const medicSnap = snaps.find((sn) => sn.id === medic.id)!;
+  assert.equal(medicSnap.aiState, 'heal_ally', `expected medic aiState heal_ally, got ${medicSnap.aiState}`);
+});
+
+test('ArenaPhysicsEngine applies normal-aware grenade bounce, blast knockback, and clears combat state on death', () => {
+  const map = generateArenaMap('bunker', 4201);
+  const engine = new ArenaPhysicsEngine(map, 'dry', undefined, 'training');
+
+  // 1. Grenade glancing off top perimeter wall reflects vy > 0 while preserving forward vx > 0
+  const thrower = engine.soldiers[0];
+  engine.projectiles.push({
+    id: 99901,
+    ownerId: thrower.id,
+    team: thrower.team,
+    kind: 'grenade',
+    grenadeType: 'frag',
+    weapon: 'frag',
+    x: 400,
+    y: 23,
+    vx: 180,
+    vy: -140,
+    damage: 56,
+    distLeft: 999,
+    fuse: 1.5,
+  });
+  engine.step();
+  const bounced = engine.projectiles.find((p) => p.id === 99901);
+  assert.ok(bounced, 'grenade should still be active after bounce');
+  assert.ok(bounced.vy > 0, `expected vertical reflection vy > 0, got ${bounced.vy}`);
+  assert.ok(bounced.vx > 0, `expected tangential vx > 0 preserved along wall, got ${bounced.vx}`);
+
+  // 2. Frag explosion applies radial knockback impulse to surviving enemy
+  const victim = engine.soldiers[5];
+  victim.x = 600;
+  victim.y = 500;
+  victim.vx = 0;
+  victim.vy = 0;
+  victim.hp = 120;
+  victim.stunTimer = 0;
+  // Isolate other soldiers so AI steering does not mask explosion impulse
+  for (const s of engine.soldiers) {
+    if (s.id !== victim.id && s.id !== thrower.id) s.alive = false;
+  }
+  thrower.x = 200;
+  thrower.y = 200;
+  engine.projectiles.push({
+    id: 99902,
+    ownerId: thrower.id,
+    team: thrower.team,
+    kind: 'grenade',
+    grenadeType: 'frag',
+    weapon: 'frag',
+    x: 560,
+    y: 500,
+    vx: 0,
+    vy: 0,
+    damage: 40,
+    distLeft: 999,
+    fuse: 0.01,
+  });
+  engine.step();
+  assert.ok(victim.vx > 50, `expected blast knockback vx > 50 away from explosion, got ${victim.vx}`);
+
+  // 3. Death clears reloading, aiming, and jumping states cleanly
+  victim.hp = 5;
+  victim.reloading = true;
+  victim.reloadTimer = 1.2;
+  victim.aiming = true;
+  victim.jumping = true;
+  victim.jumpTimer = 0.3;
+  engine.projectiles.push({
+    id: 99903,
+    ownerId: thrower.id,
+    team: thrower.team,
+    kind: 'sniper',
+    weapon: 'sniper',
+    x: victim.x - 10,
+    y: victim.y,
+    vx: 900,
+    vy: 0,
+    damage: 60,
+    distLeft: 200,
+    fuse: 0,
+  });
+  engine.step();
+  assert.equal(victim.alive, false);
+  assert.equal(victim.reloading, false, 'death should clear reloading');
+  assert.equal(victim.aiming, false, 'death should clear aiming');
+  assert.equal(victim.jumping, false, 'death should clear jumping');
+});
+

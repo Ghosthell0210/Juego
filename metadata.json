@@ -1,0 +1,6 @@
+{
+  "name": "EvoRace Bet",
+  "description": "Juego multijugador en tiempo real de carreras autónomas con física 2D con deriva, neuroevolución a 60 Hz y apuestas virtuales entre amigos.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
