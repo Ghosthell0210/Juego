@@ -115,7 +115,7 @@ export const ArenaLeaderboard: React.FC<ArenaLeaderboardProps> = React.memo(({
                       aria-pressed={isFocused}
                       aria-label={`Enfocar ${sq.name} soldado ${(s.id % 5) + 1}, rol ${roleInfo.name}, salud ${s.hp} de ${s.maxHp}`}
                       onClick={() => onSelectSoldier(s.id)}
-                      className={`min-h-[40px] w-full text-left px-2.5 py-1.5 rounded-md border transition-colors flex flex-col gap-1 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400 ${
+                      className={`min-h-[44px] w-full text-left px-2.5 py-1.5 rounded-md border transition-colors flex flex-col gap-1 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400 ${
                         isFocused
                           ? 'bg-slate-800/90 border-cyan-400'
                           : 'bg-[#0F1420] border-[#1E293B] hover:border-slate-500'

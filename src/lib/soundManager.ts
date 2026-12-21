@@ -46,7 +46,37 @@ export class SoundManager {
   private lastKillAt = 0;
   private lastZonePulseAt = 0;
   private lastDroneShotAt = 0;
+  private lastGrenadeBounceAt = 0;
   private prevDroneFiring = new Map<number, boolean>();
+  private lifecycleBound = false;
+
+  private handleVisibilityLifecycle = (): void => {
+    if (!this.ctx) return;
+    if (typeof document !== 'undefined' && document.hidden) {
+      if (this.ctx.state === 'running') {
+        void this.ctx.suspend().catch(() => {});
+      }
+      return;
+    }
+    if (!this.muted && this.initialized && this.ctx.state === 'suspended') {
+      void this.ctx.resume().catch(() => {});
+    }
+  };
+
+  private handlePageHide = (): void => {
+    if (this.ctx && this.ctx.state === 'running') {
+      void this.ctx.suspend().catch(() => {});
+    }
+  };
+
+  private bindLifecycleListeners(): void {
+    if (this.lifecycleBound || typeof document === 'undefined' || typeof window === 'undefined') {
+      return;
+    }
+    this.lifecycleBound = true;
+    document.addEventListener('visibilitychange', this.handleVisibilityLifecycle);
+    window.addEventListener('pagehide', this.handlePageHide);
+  }
 
   public isInitialized(): boolean {
     return this.initialized;
@@ -67,13 +97,15 @@ export class SoundManager {
       (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
     if (!AudioCtx) return false;
 
+    this.bindLifecycleListeners();
+
     if (!this.ctx) {
       this.ctx = new AudioCtx();
       this.setupGraph(this.ctx);
       this.initialized = true;
     }
 
-    if (this.ctx.state === 'suspended') {
+    if (this.ctx.state === 'suspended' && (typeof document === 'undefined' || !document.hidden)) {
       void this.ctx.resume();
     }
     this.applyMasterGain();
@@ -862,7 +894,54 @@ export class SoundManager {
     });
   }
 
+  public playGrenadeBounce(intensity = 0.45): void {
+    if (!this.ctx || !this.compressor || this.muted) return;
+    if (this.ctx.state !== 'running') return;
+    const nowMs = performance.now();
+    if (nowMs - this.lastGrenadeBounceAt < 85) return;
+    this.lastGrenadeBounceAt = nowMs;
+
+    const ctx = this.ctx;
+    const now = ctx.currentTime;
+    const amp = Math.max(0.12, Math.min(0.85, intensity));
+
+    // Metallic clink of grenade body off concrete/stone + short damped surface thud
+    const osc = ctx.createOscillator();
+    const g = ctx.createGain();
+    osc.type = 'triangle';
+    osc.frequency.setValueAtTime(1650 + Math.random() * 420, now);
+    osc.frequency.exponentialRampToValueAtTime(620, now + 0.045);
+    g.gain.setValueAtTime(0.14 * amp, now);
+    g.gain.exponentialRampToValueAtTime(0.001, now + 0.055);
+    osc.connect(g);
+    g.connect(this.compressor);
+    osc.start(now);
+    osc.stop(now + 0.06);
+
+    const buf = this.crackBuffer || this.noiseBuffer;
+    if (buf) {
+      const thud = ctx.createBufferSource();
+      thud.buffer = buf;
+      const bp = ctx.createBiquadFilter();
+      bp.type = 'bandpass';
+      bp.frequency.value = 320;
+      bp.Q.value = 1.6;
+      const tg = ctx.createGain();
+      tg.gain.setValueAtTime(0.15 * amp, now);
+      tg.gain.exponentialRampToValueAtTime(0.001, now + 0.035);
+      thud.connect(bp);
+      bp.connect(tg);
+      tg.connect(this.compressor);
+      thud.start(now, 0.05, 0.04);
+    }
+  }
+
   public dispose(): void {
+    if (this.lifecycleBound && typeof document !== 'undefined' && typeof window !== 'undefined') {
+      document.removeEventListener('visibilitychange', this.handleVisibilityLifecycle);
+      window.removeEventListener('pagehide', this.handlePageHide);
+      this.lifecycleBound = false;
+    }
     try {
       this.ambientSource?.stop();
       void this.ctx?.close();

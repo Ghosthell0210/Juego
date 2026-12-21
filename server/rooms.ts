@@ -171,6 +171,8 @@ export class RoomManager {
   }
 
   private persistRoomEvolution(room: RoomState, force = false): void {
+    // Las salas privadas evolucionan de forma aislada y nunca sobrescriben el estado global en disco
+    if (!room.isGlobal) return;
     const prev = this.persistedEvolution;
     if (!force && prev && room.arenaGeneration < prev.arena.generation) {
       return;
@@ -319,7 +321,7 @@ export class RoomManager {
     }
     this.persistRoomEvolution(room);
     room.lastActivityAt = Date.now();
-    this.broadcastRoomState(room);
+    this.broadcastRoomAndArenaInit(room);
   }
 
   private startLoop(): void {
@@ -697,6 +699,44 @@ export class RoomManager {
     return null;
   }
 
+  private findOtherConnectionForKey(
+    room: RoomState,
+    excludeClientId: string,
+    participantKey: string
+  ): ClientSession | null {
+    for (const cid of room.clients) {
+      if (cid === excludeClientId) continue;
+      const other = this.clients.get(cid);
+      if (other && other.authenticated && this.getParticipantKey(other) === participantKey) {
+        return other;
+      }
+    }
+    return null;
+  }
+
+  private hasActiveGuestReferences(guestSessionId: string, excludeClientId?: string): boolean {
+    const pKey = `g:${guestSessionId}`;
+    for (const c of this.clients.values()) {
+      if (excludeClientId && c.clientId === excludeClientId) continue;
+      if (c.authenticated && c.isGuest && c.guestSessionId === guestSessionId) {
+        return true;
+      }
+    }
+    for (const room of this.rooms.values()) {
+      if (room.bets.has(pKey)) return true;
+    }
+    return false;
+  }
+
+  private notifyParticipantCredits(room: RoomState, participantKey: string, credits: number): void {
+    for (const cid of room.clients) {
+      const c = this.clients.get(cid);
+      if (c && this.getParticipantKey(c) === participantKey) {
+        this.send(c.ws, { type: 'user:credits', credits });
+      }
+    }
+  }
+
   public removeConnection(clientId: string): void {
     const client = this.clients.get(clientId);
     if (!client) return;
@@ -705,11 +745,16 @@ export class RoomManager {
     if (room) {
       room.clients.delete(clientId);
       const pKey = this.getParticipantKey(client);
-      // Si la partida NO ha empezado, devolver apuesta al desconectarse para no bloquear fondos
+      const remainingSameAccount = this.findOtherConnectionForKey(room, clientId, pKey);
+      // Si la partida NO ha empezado y no quedan otras pestañas de la misma cuenta en la sala, devolver apuesta
       if (room.phase === 'LOBBY' && room.bets.has(pKey)) {
         const bet = room.bets.get(pKey)!;
-        this.adjustClientCredits(client, bet.amount);
-        room.bets.delete(pKey);
+        if (remainingSameAccount) {
+          bet.clientId = remainingSameAccount.clientId;
+        } else {
+          this.adjustClientCredits(client, bet.amount);
+          room.bets.delete(pKey);
+        }
       }
       if (room.hostClientId === clientId) {
         this.promoteNextHost(room);
@@ -727,13 +772,18 @@ export class RoomManager {
     displayName: string,
     photoURL: string | undefined
   ): void {
-    // Reasignar apuestas en lobby si existían bajo identidad previa en la misma sala
+    // Reasignar apuestas en lobby si existían bajo identidad previa en la misma sala sin otra pestaña activa
     const oldKey = this.getParticipantKey(client);
     const oldRoom = this.rooms.get(client.roomCode);
     if (oldRoom && oldRoom.phase === 'LOBBY' && oldRoom.bets.has(oldKey)) {
+      const otherSameOld = this.findOtherConnectionForKey(oldRoom, client.clientId, oldKey);
       const prevBet = oldRoom.bets.get(oldKey)!;
-      this.adjustClientCredits(client, prevBet.amount);
-      oldRoom.bets.delete(oldKey);
+      if (otherSameOld) {
+        prevBet.clientId = otherSameOld.clientId;
+      } else {
+        this.adjustClientCredits(client, prevBet.amount);
+        oldRoom.bets.delete(oldKey);
+      }
     }
 
     client.uid = uid;
@@ -795,9 +845,14 @@ export class RoomManager {
     if (room) {
       room.clients.delete(client.clientId);
       if (room.phase === 'LOBBY' && room.bets.has(pKey)) {
+        const otherSameAccount = this.findOtherConnectionForKey(room, client.clientId, pKey);
         const bet = room.bets.get(pKey)!;
-        this.adjustClientCredits(client, bet.amount);
-        room.bets.delete(pKey);
+        if (otherSameAccount) {
+          bet.clientId = otherSameAccount.clientId;
+        } else {
+          this.adjustClientCredits(client, bet.amount);
+          room.bets.delete(pKey);
+        }
       }
       if (room.hostClientId === client.clientId) {
         this.promoteNextHost(room);
@@ -805,7 +860,11 @@ export class RoomManager {
       room.lastActivityAt = Date.now();
       this.broadcastRoomState(room);
     }
-    if (client.isGuest && client.guestSessionId) {
+    if (
+      client.isGuest &&
+      client.guestSessionId &&
+      !this.hasActiveGuestReferences(client.guestSessionId, client.clientId)
+    ) {
       this.economyStore.deleteGuest(client.guestSessionId);
     }
     client.authenticated = false;
@@ -901,10 +960,15 @@ export class RoomManager {
     if (prevRoom && prevRoom.roomCode !== cleanCode) {
       prevRoom.clients.delete(client.clientId);
       if (prevRoom.phase === 'LOBBY' && prevRoom.bets.has(pKey)) {
+        const otherSameAccount = this.findOtherConnectionForKey(prevRoom, client.clientId, pKey);
         const prevBet = prevRoom.bets.get(pKey)!;
-        const refundedCredits = this.adjustClientCredits(client, prevBet.amount);
-        prevRoom.bets.delete(pKey);
-        this.send(client.ws, { type: 'user:credits', credits: refundedCredits });
+        if (otherSameAccount) {
+          prevBet.clientId = otherSameAccount.clientId;
+        } else {
+          const refundedCredits = this.adjustClientCredits(client, prevBet.amount);
+          prevRoom.bets.delete(pKey);
+          this.send(client.ws, { type: 'user:credits', credits: refundedCredits });
+        }
       }
       if (prevRoom.hostClientId === client.clientId) {
         this.promoteNextHost(prevRoom);
@@ -940,6 +1004,8 @@ export class RoomManager {
     }
 
     this.broadcastRoomState(targetRoom);
+    // Enviar el estado inicial de la arena solo al cliente que entra para no reiniciar logs/audios de otros espectadores
+    this.sendArenaInit(targetRoom, client);
   }
 
   public configureRoom(
@@ -1016,7 +1082,7 @@ export class RoomManager {
 
     room.arenaEngine.reset(room.arenaMap, room.weather, room.arenaBrains, room.arenaSubMode);
     room.lastActivityAt = Date.now();
-    this.broadcastRoomState(room);
+    this.broadcastRoomAndArenaInit(room);
   }
 
   public resetEvolution(client: ClientSession): void {
@@ -1041,7 +1107,7 @@ export class RoomManager {
     room.arenaEngine.reset(room.arenaMap, room.weather, room.arenaBrains, room.arenaSubMode);
     this.persistRoomEvolution(room, true);
     room.lastActivityAt = Date.now();
-    this.broadcastRoomState(room);
+    this.broadcastRoomAndArenaInit(room);
   }
 
   public placeBet(client: ClientSession, carIndex: number, amount: number): void {
@@ -1084,7 +1150,7 @@ export class RoomManager {
     });
     room.lastActivityAt = Date.now();
 
-    this.send(client.ws, { type: 'user:credits', credits: newBalance });
+    this.notifyParticipantCredits(room, pKey, newBalance);
     this.broadcastRoomState(room);
   }
 
@@ -1097,7 +1163,7 @@ export class RoomManager {
 
     const newCredits = this.adjustClientCredits(client, existing.amount);
     room.bets.delete(pKey);
-    this.send(client.ws, { type: 'user:credits', credits: newCredits });
+    this.notifyParticipantCredits(room, pKey, newCredits);
     this.broadcastRoomState(room);
   }
 
@@ -1116,7 +1182,10 @@ export class RoomManager {
     });
 
     const room = this.rooms.get(client.roomCode);
-    if (room) this.broadcastRoomState(room);
+    if (room) {
+      this.notifyParticipantCredits(room, this.getParticipantKey(client), result.credits);
+      this.broadcastRoomState(room);
+    }
   }
 
   public startRace(client: ClientSession): void {
@@ -1134,7 +1203,7 @@ export class RoomManager {
     room.autoResetAt = 0;
     room.arenaEngine.reset(room.arenaMap, room.weather, room.arenaBrains, room.arenaSubMode);
     room.lastActivityAt = Date.now();
-    this.broadcastRoomState(room);
+    this.broadcastRoomAndArenaInit(room);
   }
 
   public startTrainingBatch(client: ClientSession, targetRoundsRaw: number): void {
@@ -1143,6 +1212,13 @@ export class RoomManager {
     const denied = this.assertRoomControl(room, client, 'training_start');
     if (denied) {
       this.send(client.ws, { type: 'error', message: denied });
+      return;
+    }
+    if (room.training.active) {
+      this.send(client.ws, {
+        type: 'error',
+        message: 'Ya hay un entrenamiento automático en ejecución en esta sala.',
+      });
       return;
     }
     if (room.phase !== 'LOBBY') {
@@ -1166,10 +1242,7 @@ export class RoomManager {
       const accountId = bet.isGuest ? bet.guestSessionId : bet.uid;
       if (accountId) {
         const refunded = this.economyStore.adjustCredits(bet.isGuest, accountId, bet.amount);
-        const betClient = this.clients.get(bet.clientId);
-        if (betClient) {
-          this.send(betClient.ws, { type: 'user:credits', credits: refunded });
-        }
+        this.notifyParticipantCredits(room, bet.participantKey, refunded);
       }
     }
     room.bets.clear();
@@ -1205,7 +1278,7 @@ export class RoomManager {
 
     room.arenaEngine.reset(room.arenaMap, room.weather, room.arenaBrains, 'training');
     room.lastActivityAt = Date.now();
-    this.broadcastRoomState(room);
+    this.broadcastRoomAndArenaInit(room);
   }
 
   public stopTrainingBatch(client: ClientSession): void {
@@ -1277,7 +1350,7 @@ export class RoomManager {
 
     this.persistRoomEvolution(room);
     room.lastActivityAt = Date.now();
-    this.broadcastRoomState(room);
+    this.broadcastRoomAndArenaInit(room);
   }
 
   private handleMatchFinish(
@@ -1319,11 +1392,8 @@ export class RoomManager {
     room.lastActivityAt = Date.now();
 
     for (const s of settled.payload.settlements) {
-      const targetClient = Array.from(room.clients)
-        .map((cid) => this.clients.get(cid))
-        .find((c) => c && this.getParticipantKey(c) === s.participantKey);
-      if (targetClient) {
-        this.send(targetClient.ws, { type: 'user:credits', credits: s.newCredits });
+      if (s.participantKey) {
+        this.notifyParticipantCredits(room, s.participantKey, s.newCredits);
       }
     }
 
@@ -1427,7 +1497,10 @@ export class RoomManager {
   private broadcastRoomState(room: RoomState): void {
     const snapshot = this.buildRoomSnapshot(room);
     this.broadcastToRoom(room, { type: 'room:state', state: snapshot });
-    this.broadcastToRoom(room, {
+  }
+
+  private sendArenaInit(room: RoomState, targetClient?: ClientSession): void {
+    const payload = {
       type: 'arena:soldiers_init',
       soldiers: room.arenaEngine.getSoldierSnapshots(),
       projectiles: room.arenaEngine.getProjectileSnapshots(),
@@ -1436,7 +1509,17 @@ export class RoomManager {
       airstrikes: room.arenaEngine.getAirstrikeSnapshots(),
       destroyedObstacleIds: room.arenaEngine.getDestroyedObstacleIds(),
       zoneRadius: Math.round(room.arenaEngine.zoneRadius),
-    });
+    };
+    if (targetClient) {
+      this.send(targetClient.ws, payload);
+    } else {
+      this.broadcastToRoom(room, payload);
+    }
+  }
+
+  private broadcastRoomAndArenaInit(room: RoomState): void {
+    this.broadcastRoomState(room);
+    this.sendArenaInit(room);
   }
 
   private broadcastToRoom(room: RoomState, message: unknown): void {

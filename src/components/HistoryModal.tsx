@@ -82,9 +82,9 @@ export const HistoryModal: React.FC<HistoryModalProps> = ({ open, onClose, fireb
       role="dialog"
       aria-modal="true"
       aria-labelledby="history-modal-title"
-      className="fixed inset-0 z-50 bg-black/85 flex items-center justify-center p-4"
+      className="fixed inset-0 z-50 bg-black/85 flex items-center justify-center p-3 sm:p-4"
     >
-      <div className="bg-[#0F1420] border border-[#243044] rounded-xl max-w-3xl w-full max-h-[85vh] flex flex-col">
+      <div className="bg-[#0F1420] border border-[#243044] rounded-xl max-w-3xl w-full max-h-[90dvh] flex flex-col">
         <div className="flex items-center justify-between px-5 py-3.5 border-b border-[#243044]">
           <h2 id="history-modal-title" className="text-lg font-display font-bold text-white">
             Historial, Ranking y Récords

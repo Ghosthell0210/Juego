@@ -178,6 +178,12 @@ export interface PhysicsSoldier {
   aiGoalY: number;
   repathTimer: number;
   recoilBloom: number;
+  pendingGrenade?: {
+    targetX: number;
+    targetY: number;
+    kind: GrenadeKind;
+    timer: number;
+  };
 }
 
 interface ActiveProjectile {
@@ -501,6 +507,25 @@ export class ArenaPhysicsEngine {
     return true;
   }
 
+  public startGrenadeWindup(
+    s: PhysicsSoldier,
+    targetX: number,
+    targetY: number,
+    kind: GrenadeKind
+  ): boolean {
+    if (!s.alive || s.stunTimer > 0 || s.pendingGrenade || s.reloading) return false;
+    if (!s.grenadeQueue.includes(kind) && s.grenadeQueue.length === 0) return false;
+    s.aiming = false;
+    s.throwTimer = 0.42;
+    s.pendingGrenade = {
+      targetX: Math.max(28, Math.min(this.map.width - 28, targetX)),
+      targetY: Math.max(28, Math.min(this.map.height - 28, targetY)),
+      kind,
+      timer: 0.14,
+    };
+    return true;
+  }
+
   public throwGrenade(
     s: PhysicsSoldier,
     targetX: number,
@@ -519,7 +544,7 @@ export class ArenaPhysicsEngine {
     const dist = Math.hypot(clampedTx - s.x, clampedTy - s.y);
     const gAng = Math.atan2(clampedTy - s.y, clampedTx - s.x);
 
-    const startZ = s.z + 24;
+    const startZ = s.z + 25;
     const targetGroundZ = getMapElevationAt(this.map, clampedTx, clampedTy) + 3;
     const flightTime = Math.max(0.46, Math.min(1.05, dist / 285));
     const deltaZ = targetGroundZ - startZ;
@@ -529,7 +554,7 @@ export class ArenaPhysicsEngine {
     const baseFuse = grenadeType === 'smoke' ? 0.95 : grenadeType === 'emp' ? 1.05 : 1.25;
     const fuse = Math.max(baseFuse, Math.min(1.5, flightTime + 0.24));
 
-    s.throwTimer = 0.28;
+    s.throwTimer = Math.max(s.throwTimer, 0.28);
     s.aiming = false;
 
     this.projectiles.push({
@@ -569,6 +594,7 @@ export class ArenaPhysicsEngine {
     victim.firingTimer = 0;
     victim.healTimer = 0;
     victim.throwTimer = 0;
+    victim.pendingGrenade = undefined;
     victim.recoilBloom = 0;
     const validKill = Boolean(killer && killer.team !== victim.team);
     const actorId = validKill && killer ? killer.id : -1;
@@ -957,6 +983,7 @@ export class ArenaPhysicsEngine {
           aiGoalY: cy,
           repathTimer: 0.04 + (slot % 5) * 0.045,
           recoilBloom: 0,
+          pendingGrenade: undefined,
         });
         idCounter++;
       }
@@ -1119,6 +1146,21 @@ export class ArenaPhysicsEngine {
         s.z = s.groundZ;
       }
 
+      // Liberación sincronizada de granada tras la fase de preparación de brazo
+      if (s.pendingGrenade) {
+        if (s.stunTimer > 0) {
+          s.pendingGrenade = undefined;
+          s.throwTimer = 0;
+        } else {
+          s.pendingGrenade.timer -= DT;
+          if (s.pendingGrenade.timer <= 0) {
+            const pending = s.pendingGrenade;
+            s.pendingGrenade = undefined;
+            this.throwGrenade(s, pending.targetX, pending.targetY, pending.kind);
+          }
+        }
+      }
+
       // Daño fuera de zona segura
       const distCenter = Math.hypot(s.x - cx, s.y - cy);
       if (distCenter > this.zoneRadius) {
@@ -1134,6 +1176,7 @@ export class ArenaPhysicsEngine {
           s.firingTimer = 0;
           s.healTimer = 0;
           s.throwTimer = 0;
+          s.pendingGrenade = undefined;
           s.recoilBloom = 0;
           this.pushEvent('kill', s.x, s.y, s.team, 18, -1, s.id, 'zone');
           continue;
@@ -1307,13 +1350,14 @@ export class ArenaPhysicsEngine {
         !isStunned &&
         !s.reloading &&
         !s.jumping &&
+        !s.pendingGrenade &&
         s.ammo > 0 &&
         Boolean(bestEnemy) &&
         (aimCmd > 0.05 || (s.role === 'sniper' && bestEnemyVisible && bestEnemyDist > 140));
       s.aiming = wantsAim;
 
       // Recarga automática al vaciar cargador o recarga táctica temprana tras cobertura
-      if (!s.reloading && !isStunned) {
+      if (!s.reloading && !isStunned && !s.pendingGrenade) {
         if (s.ammo <= 0) {
           this.startReload(s);
         } else if (
@@ -1404,8 +1448,28 @@ export class ArenaPhysicsEngine {
         }
       } else if (s.role === 'medic' && woundedAlly && woundedAlly.id !== s.id && s.hp > 32) {
         nextState = 'heal_ally';
-        goalX = woundedAlly.x;
-        goalY = woundedAlly.y;
+        const distToWounded = Math.hypot(woundedAlly.x - s.x, woundedAlly.y - s.y);
+        if (distToWounded > 125 && bestEnemy && bestEnemyVisible) {
+          // Buscar cobertura cercana al aliado herido dentro del rango de curación (145 px)
+          const coverNearAlly = this.navGrid.findCoverPoint(
+            woundedAlly.x,
+            woundedAlly.y,
+            bestEnemy.x,
+            bestEnemy.y,
+            125,
+            false
+          );
+          if (coverNearAlly && Math.hypot(coverNearAlly.x - woundedAlly.x, coverNearAlly.y - woundedAlly.y) <= 125) {
+            goalX = coverNearAlly.x;
+            goalY = coverNearAlly.y;
+          } else {
+            goalX = woundedAlly.x;
+            goalY = woundedAlly.y;
+          }
+        } else {
+          goalX = woundedAlly.x;
+          goalY = woundedAlly.y;
+        }
       } else if (s.role === 'sniper' && bestEnemy && bestEnemyVisible) {
         if (bestEnemyDist < 260) {
           nextState = 'retreat';
@@ -1460,15 +1524,16 @@ export class ArenaPhysicsEngine {
       } else if (primaryEnemy) {
         // Sin línea de visión: usar flanqueo táctico con A* para rodear muros, edificios o rampas
         nextState = 'flank';
-        const desiredDist = s.role === 'sniper' ? 380 : s.role === 'cqb' ? 95 : 210;
-        const activeFlank = s.stallTicks >= 16 ? -flankSide : flankSide;
+        const baseDesiredDist = s.role === 'sniper' ? 380 : s.role === 'cqb' ? 95 : 210;
+        const desiredDist = baseDesiredDist + ((slot % 3) - 1) * 32;
+        const activeFlank = s.stallTicks >= 10 ? -flankSide : flankSide;
         const fp = this.navGrid.findFlankPoint(s.x, s.y, primaryEnemy.x, primaryEnemy.y, activeFlank, desiredDist);
         goalX = fp.x;
         goalY = fp.y;
       }
 
       // Desbloqueo anti-atasco: forzar replanificación si lleva varios ticks trabado
-      if (s.stallTicks >= 16) {
+      if (s.stallTicks >= 10) {
         s.repathTimer = 0;
         if (nextState === 'engage') {
           nextState = 'flank';
@@ -1510,17 +1575,22 @@ export class ArenaPhysicsEngine {
         ? normalizeAngle(Math.atan2(activeWp.y - s.y, activeWp.x - s.x) - s.angle) / Math.PI
         : 0;
 
-      // Asistencia de puntería o seguimiento de waypoint A*
-      const desiredAimTurn = bestEnemy && bestEnemyVisible
-        ? Math.max(-1, Math.min(1, enemyAngleNorm * (s.aiming ? 3.8 : 3.2)))
-        : activeWp
-        ? Math.max(-1, Math.min(1, navAngleNorm * 3.1))
-        : bestEnemy
-        ? Math.max(-1, Math.min(1, enemyAngleNorm * 2.2))
+      // Asistencia de puntería, orientación de lanzamiento o seguimiento de waypoint A*
+      const throwAngleNorm = s.pendingGrenade
+        ? normalizeAngle(Math.atan2(s.pendingGrenade.targetY - s.y, s.pendingGrenade.targetX - s.x) - s.angle) / Math.PI
         : 0;
-      const aimMix = bestEnemyVisible ? (s.aiming ? 0.85 : 0.7) : activeWp ? 0.76 : 0.25;
+      const desiredAimTurn = s.pendingGrenade
+        ? Math.max(-1, Math.min(1, throwAngleNorm * 4.2))
+        : bestEnemy && bestEnemyVisible
+          ? Math.max(-1, Math.min(1, enemyAngleNorm * (s.aiming ? 3.8 : 3.2)))
+          : activeWp
+            ? Math.max(-1, Math.min(1, navAngleNorm * 3.1))
+            : bestEnemy
+              ? Math.max(-1, Math.min(1, enemyAngleNorm * 2.2))
+              : 0;
+      const aimMix = s.pendingGrenade ? 0.92 : bestEnemyVisible ? (s.aiming ? 0.85 : 0.7) : activeWp ? 0.76 : 0.25;
       let finalTurn = turnCmd * (1 - aimMix) + desiredAimTurn * aimMix;
-      if (obstacleAhead && !bestEnemyVisible && !activeWp) {
+      if (obstacleAhead && !bestEnemyVisible && !activeWp && !s.pendingGrenade) {
         const avoidWeight = frontClear < 0.2 ? 0.72 : 0.48;
         finalTurn = finalTurn * (1 - avoidWeight) + corridorTurnBias * avoidWeight;
       }
@@ -1591,10 +1661,39 @@ export class ArenaPhysicsEngine {
         }
       }
 
-      // Deslizamiento de respaldo si los rayos frontales detectan choque inmediato
+      // Deslizamiento de respaldo y salto dinámico sobre cobertura baja si está en flanqueo/evasión o atascado
       if (frontClear < 0.16 && nextState !== 'hold_angle') {
         desiredMoveX += lx * corridorTurnBias * 0.85 - fx * 0.22;
         desiredMoveY += ly * corridorTurnBias * 0.85 - fy * 0.22;
+      }
+      if (s.stallTicks >= 10) {
+        desiredMoveX += lx * corridorTurnBias * 0.9;
+        desiredMoveY += ly * corridorTurnBias * 0.9;
+      }
+
+      if (
+        !isStunned &&
+        !s.jumping &&
+        s.jumpCd <= 0 &&
+        nearCoverDist < 30 &&
+        (frontClear < 0.18 || s.stallTicks >= 8) &&
+        (nextState === 'flank' || nextState === 'advance' || nextState === 'evade_hazard' || nextState === 'heal_ally')
+      ) {
+        let lowCoverAhead = false;
+        let tallObstacleAhead = false;
+        const probeX = s.x + desiredMoveX * 26;
+        const probeY = s.y + desiredMoveY * 26;
+        for (let o = 0; o < this.map.obstacles.length; o++) {
+          const ob = this.map.obstacles[o];
+          if (ob.destroyed) continue;
+          if (segmentIntersectsRect(s.x, s.y, probeX, probeY, ob) !== null) {
+            if (ob.kind === 'cover' || ob.kind === 'crate') lowCoverAhead = true;
+            else tallObstacleAhead = true;
+          }
+        }
+        if (lowCoverAhead && !tallObstacleAhead) {
+          this.triggerJump(s);
+        }
       }
 
       const dLen = Math.hypot(desiredMoveX, desiredMoveY);
@@ -1707,9 +1806,11 @@ export class ArenaPhysicsEngine {
         }
       }
 
-      // Lanzamiento táctico estricto de granadas con predicción de movimiento y seguridad aliada
+      // Lanzamiento táctico estricto de granadas con fase previa de armado/preparación y seguridad aliada
       if (
         !isStunned &&
+        !s.pendingGrenade &&
+        !s.reloading &&
         s.grenadeCd <= 0 &&
         s.grenadeQueue.length > 0 &&
         bestEnemy &&
@@ -1718,8 +1819,8 @@ export class ArenaPhysicsEngine {
         bestEnemyDist < 345 &&
         utilityCmd > 0.32
       ) {
-        const leadTx = Math.max(30, Math.min(this.map.width - 30, bestEnemy.x + bestEnemy.vx * 0.35));
-        const leadTy = Math.max(30, Math.min(this.map.height - 30, bestEnemy.y + bestEnemy.vy * 0.35));
+        const leadTx = Math.max(30, Math.min(this.map.width - 30, bestEnemy.x + bestEnemy.vx * 0.38));
+        const leadTy = Math.max(30, Math.min(this.map.height - 30, bestEnemy.y + bestEnemy.vy * 0.38));
         const gDist = Math.hypot(leadTx - s.x, leadTy - s.y) || 1;
         const gDirX = (leadTx - s.x) / gDist;
         const gDirY = (leadTy - s.y) / gDist;
@@ -1756,22 +1857,20 @@ export class ArenaPhysicsEngine {
           } else if (!allyTooClose && s.grenadeQueue.includes('frag')) {
             preferredType = 'frag';
           }
-          if (preferredType) {
-            const thrown = this.throwGrenade(s, leadTx, leadTy, preferredType);
-            if (thrown) {
-              s.grenadeCd = s.role === 'cqb' ? 3.8 : 4.8;
-            }
+          if (preferredType && this.startGrenadeWindup(s, leadTx, leadTy, preferredType)) {
+            s.grenadeCd = s.role === 'cqb' ? 3.8 : 4.8;
           }
         }
       }
 
-      // Disparo con arma de fuego si tiene munición, no recarga ni está aturdido
+      // Disparo con arma de fuego si tiene munición, no recarga, no prepara granada ni está aturdido
       const highGround = bestEnemy ? s.groundZ > bestEnemy.groundZ + 10 : false;
       const effectiveRange =
         (s.aiming ? cfg.range * cfg.aimRangeMult : cfg.range) * (highGround ? 1.08 : 1.0);
       if (
         !isStunned &&
         !s.reloading &&
+        !s.pendingGrenade &&
         s.ammo > 0 &&
         bestEnemy &&
         bestEnemyVisible &&
@@ -1903,6 +2002,50 @@ export class ArenaPhysicsEngine {
           p.vx *= wallFriction;
         }
 
+        // Rebote contra bordes verticales (acantilados sin rampa) de plataformas elevadas
+        const zones = this.map.elevationZones;
+        if (zones && zones.length > 0) {
+          for (let zi = 0; zi < zones.length; zi++) {
+            const z = zones[zi];
+            const zoneRoofZ = z.elevation + 2;
+            if (p.z >= zoneRoofZ) continue;
+            const prevInside = p.x >= z.x && p.x <= z.x + z.w && p.y >= z.y && p.y <= z.y + z.h;
+            const nextInside =
+              nextX >= z.x - gRad &&
+              nextX <= z.x + z.w + gRad &&
+              nextY >= z.y - gRad &&
+              nextY <= z.y + z.h + gRad;
+            if (!prevInside && nextInside) {
+              const targetZ = getMapElevationAt(this.map, nextX, nextY) + 3;
+              const prevZ = approxFloorZ;
+              if (targetZ - prevZ > 8 && p.z < targetZ - 1.5) {
+                const penL = Math.abs(nextX - z.x);
+                const penR = Math.abs(z.x + z.w - nextX);
+                const penT = Math.abs(nextY - z.y);
+                const penB = Math.abs(z.y + z.h - nextY);
+                const minEdge = Math.min(penL, penR, penT, penB);
+                if (minEdge === penL && !z.rampSides.includes('w')) {
+                  nextX = z.x - gRad;
+                  p.vx = -Math.abs(p.vx) * restitution;
+                  p.vy *= wallFriction;
+                } else if (minEdge === penR && !z.rampSides.includes('e')) {
+                  nextX = z.x + z.w + gRad;
+                  p.vx = Math.abs(p.vx) * restitution;
+                  p.vy *= wallFriction;
+                } else if (minEdge === penT && !z.rampSides.includes('n')) {
+                  nextY = z.y - gRad;
+                  p.vy = -Math.abs(p.vy) * restitution;
+                  p.vx *= wallFriction;
+                } else if (minEdge === penB && !z.rampSides.includes('s')) {
+                  nextY = z.y + z.h + gRad;
+                  p.vy = Math.abs(p.vy) * restitution;
+                  p.vx *= wallFriction;
+                }
+              }
+            }
+          }
+        }
+
         const floorZ = getMapElevationAt(this.map, nextX, nextY) + 3;
         if (p.z <= floorZ) {
           p.z = floorZ;
@@ -1915,12 +2058,13 @@ export class ArenaPhysicsEngine {
           }
         }
 
-        // Rebote físico por normal contra obstáculos activos; granadas altas cruzan sobre cobertura baja
+        // Rebote físico por normal contra obstáculos activos respetando su elevación real; granadas altas cruzan por encima
         for (let o = 0; o < this.map.obstacles.length; o++) {
           const ob = this.map.obstacles[o];
           if (ob.destroyed) continue;
           const isLowObstacle = ob.kind === 'cover' || ob.kind === 'crate' || ob.kind === 'barrel';
-          if (isLowObstacle && p.z > floorZ + 22) continue;
+          const obTopZ = (ob.elevation ?? 0) + (isLowObstacle ? 22 : 56);
+          if (p.z > obTopZ) continue;
 
           const closestX = Math.max(ob.x, Math.min(nextX, ob.x + ob.w));
           const closestY = Math.max(ob.y, Math.min(nextY, ob.y + ob.h));

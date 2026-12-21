@@ -5,6 +5,8 @@ import {
   Box,
   Gift,
   LogOut,
+  Maximize2,
+  Minimize2,
   PanelRightClose,
   PanelRightOpen,
   Play,
@@ -57,6 +59,7 @@ import {
   PersistentUserProfile,
   syncOrCreateUserProfile,
 } from './lib/firestoreStore.ts';
+import { getWsUrl } from './lib/serverEndpoint.ts';
 import { soundManager } from './lib/soundManager.ts';
 
 type MobileTab = 'bet' | 'leaderboard';
@@ -189,6 +192,33 @@ function EvoRaceApp() {
   });
   const [resolvedQuality, setResolvedQuality] = useState<GraphicsQualityTier>('medium');
   const [screen, setScreen] = useState<'menu' | 'game'>(isAutostart ? 'game' : 'menu');
+  const [isFullscreen, setIsFullscreen] = useState(false);
+  const canFullscreen =
+    typeof document !== 'undefined' && Boolean(document.documentElement?.requestFullscreen);
+  const lastTrainingLaunchAtRef = useRef<number>(0);
+
+  useEffect(() => {
+    if (typeof document === 'undefined') return;
+    const onFsChange = () => {
+      setIsFullscreen(Boolean(document.fullscreenElement));
+    };
+    document.addEventListener('fullscreenchange', onFsChange);
+    return () => document.removeEventListener('fullscreenchange', onFsChange);
+  }, []);
+
+  const toggleFullscreen = useCallback(async () => {
+    if (typeof document === 'undefined') return;
+    soundManager.playUiClick();
+    try {
+      if (document.fullscreenElement) {
+        await document.exitFullscreen();
+      } else if (document.documentElement.requestFullscreen) {
+        await document.documentElement.requestFullscreen();
+      }
+    } catch {
+      // Ignorado en WebViews o navegadores que restringen Fullscreen API
+    }
+  }, []);
 
   const handleChangeQuality = (next: GraphicsQualitySetting) => {
     soundManager.playUiClick();
@@ -200,6 +230,14 @@ function EvoRaceApp() {
 
   const handleLaunchTurboTraining = (rounds = 109) => {
     soundManager.unlock();
+    const now = Date.now();
+    if (now - lastTrainingLaunchAtRef.current < 1200) {
+      setPanelOpen(true);
+      setScreen('game');
+      return;
+    }
+    lastTrainingLaunchAtRef.current = now;
+
     const isPrivateHostNow = Boolean(
       room &&
         !room.isGlobal &&
@@ -317,17 +355,32 @@ function EvoRaceApp() {
     }
   }, []);
 
-  // Conexión WebSocket persistente
+  // Conexión WebSocket persistente con heartbeat y recuperación para Android WebView
   useEffect(() => {
     let closed = false;
     let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+    let lastPongAt = Date.now();
+    let pingTimer: ReturnType<typeof setInterval> | null = null;
+
+    const scheduleReconnect = (delayMs = 1500) => {
+      if (closed || reconnectTimer) return;
+      reconnectTimer = setTimeout(() => {
+        reconnectTimer = null;
+        connect();
+      }, delayMs);
+    };
 
     const connect = () => {
-      const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-      const ws = new WebSocket(`${protocol}//${window.location.host}/ws`);
+      if (closed) return;
+      const existing = wsRef.current;
+      if (existing && (existing.readyState === WebSocket.OPEN || existing.readyState === WebSocket.CONNECTING)) {
+        return;
+      }
+      const ws = new WebSocket(getWsUrl());
       wsRef.current = ws;
 
       ws.onopen = async () => {
+        lastPongAt = Date.now();
         setWsReady(true);
         const u = firebaseUserRef.current;
         if (u) {
@@ -350,9 +403,12 @@ function EvoRaceApp() {
       };
 
       ws.onmessage = async (ev) => {
+        lastPongAt = Date.now();
         try {
           const msg = JSON.parse(ev.data);
           switch (msg.type) {
+            case 'ws:pong':
+              break;
             case 'ws:connected':
               myClientIdRef.current = msg.clientId;
               setMyClientId(msg.clientId);
@@ -697,17 +753,66 @@ function EvoRaceApp() {
       };
 
       ws.onclose = () => {
-        setWsReady(false);
-        if (!closed) {
-          reconnectTimer = setTimeout(connect, 1500);
+        if (wsRef.current === ws) {
+          wsRef.current = null;
         }
+        setWsReady(false);
+        scheduleReconnect(1500);
       };
     };
+
+    const ensureConnectionHealthy = () => {
+      if (closed) return;
+      const ws = wsRef.current;
+      if (!ws || ws.readyState === WebSocket.CLOSED || ws.readyState === WebSocket.CLOSING) {
+        connect();
+        return;
+      }
+      if (ws.readyState === WebSocket.OPEN) {
+        if (Date.now() - lastPongAt > 35000) {
+          try {
+            ws.close();
+          } catch {
+            // Ignorar cierre de socket obsoleto
+          }
+          wsRef.current = null;
+          connect();
+        } else {
+          try {
+            ws.send(JSON.stringify({ type: 'ws:ping' }));
+          } catch {
+            // Ignorar fallo de ping
+          }
+        }
+      }
+    };
+
+    pingTimer = setInterval(() => {
+      if (typeof document !== 'undefined' && document.hidden) return;
+      ensureConnectionHealthy();
+    }, 15000);
+
+    const onResume = () => {
+      if (typeof document !== 'undefined' && document.hidden) return;
+      ensureConnectionHealthy();
+    };
+
+    window.addEventListener('online', onResume);
+    window.addEventListener('pageshow', onResume);
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', onResume);
+    }
 
     connect();
     return () => {
       closed = true;
       if (reconnectTimer) clearTimeout(reconnectTimer);
+      if (pingTimer) clearInterval(pingTimer);
+      window.removeEventListener('online', onResume);
+      window.removeEventListener('pageshow', onResume);
+      if (typeof document !== 'undefined') {
+        document.removeEventListener('visibilitychange', onResume);
+      }
       wsRef.current?.close();
     };
   }, [showToast]);
@@ -972,7 +1077,7 @@ function EvoRaceApp() {
 
   // 3) Pantalla de Juego en Vivo (HUD compacto + Campo de batalla al 100% + Panel plegable opcional)
   return (
-    <div className="min-h-screen lg:h-screen lg:overflow-hidden flex flex-col bg-[#06080D] text-slate-100 overflow-x-hidden">
+    <div className="min-h-[100dvh] lg:h-[100dvh] lg:overflow-hidden flex flex-col bg-[#06080D] text-slate-100 overflow-x-hidden safe-pt safe-pb safe-px">
       {/* HUD Superior Compacto de Partida */}
       <header className="min-h-[54px] border-b border-[#243044] bg-[#0B0F19] px-2.5 sm:px-4 py-1.5 flex flex-wrap items-center justify-between gap-2 shrink-0">
         {/* Izquierda: Volver al Menú + Telemetría en vivo */}
@@ -1143,6 +1248,25 @@ function EvoRaceApp() {
             </label>
           )}
 
+          {viewMode === '3d' && (
+            <label className="flex items-center gap-1 bg-[#090D16] border border-[#243044] rounded-lg px-2 min-h-[38px] text-[11px] text-slate-300">
+              <span className="hidden xl:inline text-slate-400">Calidad:</span>
+              <select
+                aria-label="Nivel gráfico 3D"
+                value={qualitySetting}
+                onChange={(e) => handleChangeQuality(e.target.value as GraphicsQualitySetting)}
+                className={`bg-transparent text-cyan-300 font-mono font-semibold outline-none cursor-pointer ${focusRing}`}
+              >
+                <option value="auto" className="bg-[#0B0F19]">
+                  Auto ({resolvedQuality === 'low' ? 'Bajo' : resolvedQuality === 'medium' ? 'Medio' : 'Alto'})
+                </option>
+                <option value="low" className="bg-[#0B0F19]">Bajo</option>
+                <option value="medium" className="bg-[#0B0F19]">Medio</option>
+                <option value="high" className="bg-[#0B0F19]">Alto</option>
+              </select>
+            </label>
+          )}
+
           <button
             type="button"
             aria-pressed={showAiDebug}
@@ -1232,6 +1356,22 @@ function EvoRaceApp() {
             >
               <Gift className="w-3.5 h-3.5" aria-hidden="true" />
               +500
+            </button>
+          )}
+
+          {canFullscreen && (
+            <button
+              type="button"
+              onClick={toggleFullscreen}
+              aria-label={isFullscreen ? 'Salir de pantalla completa' : 'Pantalla completa'}
+              title={isFullscreen ? 'Salir de pantalla completa' : 'Pantalla completa'}
+              className={`min-h-[38px] px-2 rounded-lg bg-[#090D16] hover:bg-slate-800 border border-[#243044] text-slate-300 hover:text-white flex items-center justify-center ${focusRing}`}
+            >
+              {isFullscreen ? (
+                <Minimize2 className="w-3.5 h-3.5" aria-hidden="true" />
+              ) : (
+                <Maximize2 className="w-3.5 h-3.5" aria-hidden="true" />
+              )}
             </button>
           )}
         </div>
@@ -1389,6 +1529,7 @@ function EvoRaceApp() {
                 history={room.arenaFitnessHistory}
                 generation={generation}
                 canReset={!room.isGlobal && isPrivateHost && room.phase !== 'RACING'}
+                isGlobalRoom={room.isGlobal}
                 onResetEvolution={() => {
                   soundManager.playUiClick();
                   sendWs({ type: 'evo:reset' });

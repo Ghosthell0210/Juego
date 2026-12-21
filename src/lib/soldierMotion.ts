@@ -207,6 +207,7 @@ export interface SoldierMotionState {
   crouch: number;
   coverLean: number;
   throwAnim: number;
+  throwCycle: number;
   speed: number;
   fwdSpeed: number;
   strafeSpeed: number;
@@ -273,6 +274,7 @@ export function createSoldierMotionState(
     crouch: crouching ? 1 : 0,
     coverLean: 0,
     throwAnim: 0,
+    throwCycle: 0,
     speed: 0,
     fwdSpeed: 0,
     strafeSpeed: 0,
@@ -700,9 +702,21 @@ export function updateAliveSoldierPose(
   const coverTarget = s.inCover ? (s.firing || s.aiming ? 0.42 : -0.55) : 0;
   st.coverLean = THREE.MathUtils.damp(st.coverLean, coverTarget, 11, dt);
 
-  // Grenade overhead throw envelope (rises quickly while s.throwing is true, decays smoothly)
+  // Grenade overhead throw choreography: windup (0..0.14s) -> synced release -> follow-through -> cradle recovery
   const throwTarget = s.throwing ? 1 : 0;
-  st.throwAnim = THREE.MathUtils.damp(st.throwAnim, throwTarget, s.throwing ? 18 : 11, dt);
+  st.throwAnim = THREE.MathUtils.damp(st.throwAnim, throwTarget, s.throwing ? 20 : 10, dt);
+  if (s.throwing) {
+    st.throwCycle = Math.min(0.45, st.throwCycle + dt);
+  } else if (st.throwAnim < 0.04) {
+    st.throwCycle = 0;
+  }
+  const throwInRelease = s.throwing && st.throwCycle >= 0.135;
+  const throwWindup = s.throwing && !throwInRelease
+    ? Math.min(1, st.throwCycle / 0.135)
+    : 0;
+  const throwSnap = throwInRelease
+    ? Math.max(0, 1 - (st.throwCycle - 0.135) / 0.28)
+    : Math.max(0, st.throwAnim * 0.45);
 
   const spd = st.speed;
   const fwdDir = st.fwdSpeed >= -0.05 ? 1 : -1;
@@ -722,13 +736,19 @@ export function updateAliveSoldierPose(
 
   const bob = isAirborne ? 0 : Math.abs(Math.sin(st.walkPhase)) * 0.052 * spd * (1 - c * 0.55);
   rig.pelvis.position.y = THREE.MathUtils.lerp(0.9, 0.58, c) + bob + st.landDip * 0.46;
-  // Counter-twist pelvis during running, strafing, and grenade windup
+  // Counter-twist pelvis during running, strafing, and grenade windup/release
   const strafeTwist = THREE.MathUtils.clamp(-st.strafeSpeed * 0.36, -0.34, 0.34);
   const runTwist = Math.sin(st.walkPhase) * 0.15 * spd;
-  const throwTwist = st.throwAnim * (s.throwing ? -0.36 : 0.28);
+  const throwTwist = st.throwAnim * (throwInRelease || !s.throwing ? 0.34 * throwSnap : -0.44 * throwWindup);
   rig.pelvis.rotation.y = THREE.MathUtils.damp(
     rig.pelvis.rotation.y,
-    strafeTwist + runTwist + throwTwist * 0.4,
+    strafeTwist + runTwist + throwTwist * 0.45,
+    13,
+    dt
+  );
+  rig.pelvis.rotation.x = THREE.MathUtils.damp(
+    rig.pelvis.rotation.x,
+    THREE.MathUtils.clamp(st.strafeSpeed * 0.09, -0.09, 0.09),
     12,
     dt
   );
@@ -739,30 +759,35 @@ export function updateAliveSoldierPose(
   (rig.shadowPlane.material as THREE.MeshBasicMaterial).opacity =
     0.58 * Math.max(0.4, 1 - zRel * 0.02);
 
-  // Legs: velocity-matched stride, knee drive, idle athletic stance, heel-strike / toe-off roll
+  // Legs: velocity-matched stride + lateral strafe hip abduction + heel-strike / toe-off roll
   if (isAirborne) {
-    rig.legL.rotation.set(0, 0, 0.52);
-    rig.legR.rotation.set(0, 0, -0.28);
+    rig.legL.rotation.set(-0.04, 0, 0.52);
+    rig.legR.rotation.set(0.04, 0, -0.28);
     rig.kneeL.rotation.set(0, 0, -0.86);
     rig.kneeR.rotation.set(0, 0, -0.58);
     rig.footL.rotation.set(0, 0, -0.28);
     rig.footR.rotation.set(0, 0, -0.36);
   } else {
+    const absFwd = Math.abs(st.fwdSpeed);
+    const absStrafe = Math.abs(st.strafeSpeed);
+    const strafeRatio = absStrafe / (absFwd + absStrafe + 0.05);
     const phase = st.walkPhase * fwdDir;
-    const strideAmp = (0.56 * spd) * (1 - c * 0.46);
+    const strideAmp = 0.56 * spd * (1 - c * 0.46) * (1 - strafeRatio * 0.48);
     const idleSplit = (1 - Math.min(1, spd * 3.5)) * roleStanceWidth;
     const stride = Math.sin(phase) * strideAmp;
+    const latSwing = Math.sin(st.walkPhase) * THREE.MathUtils.clamp(st.strafeSpeed, -1, 1) * 0.34 * (1 - c * 0.5);
+    const latGap = absStrafe * 0.085 * (1 - c * 0.4);
     const liftL = Math.max(0, Math.cos(phase)) * 0.68 * spd;
     const liftR = Math.max(0, -Math.cos(phase)) * 0.68 * spd;
     const landFlex = Math.max(0, -st.landDip) * 2.3;
-    rig.legL.rotation.set(0, 0, stride + idleSplit + c * 0.65 + landFlex * 0.6);
-    rig.legR.rotation.set(0, 0, -stride - idleSplit * 0.8 + c * 0.25 + landFlex * 0.6);
+    rig.legL.rotation.set(-latGap - latSwing, 0, stride + idleSplit + c * 0.65 + landFlex * 0.6);
+    rig.legR.rotation.set(latGap + latSwing * 0.85, 0, -stride - idleSplit * 0.8 + c * 0.25 + landFlex * 0.6);
     rig.kneeL.rotation.set(0, 0, -liftL - idleSplit * 0.7 - c * 1.04 - landFlex);
     rig.kneeR.rotation.set(0, 0, -liftR - idleSplit * 0.5 - c * 0.9 - landFlex);
     const ankleL = Math.sin(phase + 0.5) * 0.28 * spd * (1 - c * 0.7) + c * 0.24;
     const ankleR = -Math.sin(phase + 0.5) * 0.28 * spd * (1 - c * 0.7) + c * 0.12;
-    rig.footL.rotation.set(0, 0, ankleL);
-    rig.footR.rotation.set(0, 0, ankleR);
+    rig.footL.rotation.set(latGap * 0.65 + latSwing * 0.55, 0, ankleL);
+    rig.footR.rotation.set(-latGap * 0.65 - latSwing * 0.5, 0, ankleR);
   }
 
   // Torso: acceleration lean, sprint lean, turn banking, cover peek, stun stagger, hit flinch, melee lunge
@@ -774,12 +799,13 @@ export function updateAliveSoldierPose(
     st.meleePhase = THREE.MathUtils.damp(st.meleePhase, 0, 14, dt);
   }
   const meleeTwist = s.meleeing ? Math.sin(st.meleePhase) * 0.58 : 0;
-  const meleeLunge = s.meleeing ? -Math.max(0, Math.sin(st.meleePhase)) * 0.16 : 0;
+  const meleePunch = s.meleeing ? Math.max(0, Math.sin(st.meleePhase)) : 0;
+  const meleeLunge = -meleePunch * 0.18;
   const healLean = s.healing ? -0.15 : 0;
   const accelLean = THREE.MathUtils.clamp(-st.accelFwd * 0.14, -0.12, 0.12);
   const turnBank = THREE.MathUtils.clamp(-st.turnVel * 0.08, -0.18, 0.18);
   const runLean = roleForwardLean - spd * (fwdDir > 0 ? 0.12 : -0.05) - c * 0.15;
-  const throwTorsoZ = s.throwing ? 0.14 : -st.throwAnim * 0.22;
+  const throwTorsoZ = st.throwAnim * (throwInRelease || !s.throwing ? -0.24 * throwSnap : 0.16 * throwWindup);
 
   rig.torsoPivot.rotation.z =
     runLean +
@@ -793,20 +819,24 @@ export function updateAliveSoldierPose(
   rig.torsoPivot.rotation.y =
     -rig.pelvis.rotation.y * 0.78 +
     meleeTwist +
-    throwTwist * 0.55 +
+    throwTwist * 0.58 +
     (s.aiming && isSniper ? -0.14 : 0);
   rig.torsoPivot.rotation.x =
-    flinch * st.hitDir * 0.18 + stunWobble * 0.8 + turnBank + st.coverLean * 0.22;
+    flinch * st.hitDir * 0.18 +
+    stunWobble * 0.8 +
+    turnBank +
+    st.coverLean * 0.22 -
+    THREE.MathUtils.clamp(st.strafeSpeed * 0.06, -0.06, 0.06);
 
-  // Head: leads turn direction, tucks to optic on ADS, scans when idle/medic, whips on flinch
+  // Head: leads turn direction, tucks to optic on ADS, scans when idle/medic, whips on flinch, tracks grenade target
   const turnLead = THREE.MathUtils.clamp(st.turnVel * 0.12, -0.32, 0.32);
   const headScan =
-    spd < 0.15 && !s.aiming && !s.firing
+    spd < 0.15 && !s.aiming && !s.firing && !s.throwing
       ? Math.sin(now * (isMedic ? 0.0022 : 0.0014) + s.id * 2.3) * (isMedic ? 0.22 : 0.14)
       : 0;
   const adsHeadTilt = s.aiming && !s.reloading ? (isSniper ? -0.11 : -0.05) : 0;
   rig.headGroup.rotation.z = -rig.torsoPivot.rotation.z * 0.82 + flinch * 0.18 + adsHeadTilt;
-  rig.headGroup.rotation.y = headScan + turnLead - meleeTwist * 0.4 + stunWobble;
+  rig.headGroup.rotation.y = headScan + turnLead - meleeTwist * 0.4 - throwTwist * 0.42 + stunWobble;
   rig.headGroup.rotation.x = adsHeadTilt * 0.8;
 
   // Weapon firing recoil + muzzle flash
@@ -850,63 +880,66 @@ export function updateAliveSoldierPose(
   const adsRaise = s.aiming && !s.reloading && !s.throwing ? 1 : 0;
   const readyDip = !s.aiming && !s.firing && !s.throwing && spd > 0.42 ? (isCqb ? -0.09 : -0.17) : 0;
   const stunDroop = s.stunned ? -0.34 : 0;
-  const throwWeaponDip = st.throwAnim * -0.16;
+  const throwCradle = st.throwAnim;
 
+  // Rifle shifts securely into left support hand cradle during grenade windup/throw, and thrusts on melee
   rig.weaponPivot.position.set(
-    0.07 - st.recoil - reloadMagDip * 0.035 + adsRaise * 0.03,
-    0.41 + breath * 0.35 - reloadMagDip * 0.055 + stunDroop * 0.12 + adsRaise * 0.035 + throwWeaponDip * 0.25,
-    0.145 - adsRaise * 0.035
+    0.07 - st.recoil - reloadMagDip * 0.035 + adsRaise * 0.03 - throwCradle * 0.045 + meleePunch * 0.14,
+    0.41 + breath * 0.35 - reloadMagDip * 0.055 + stunDroop * 0.12 + adsRaise * 0.035 - throwCradle * 0.04,
+    0.145 - adsRaise * 0.035 - throwCradle * 0.115
   );
   rig.weaponPivot.rotation.set(
-    reloadTwist * 0.54 + stunWobble * 0.3 + st.throwAnim * 0.38,
-    s.meleeing ? Math.sin(st.meleePhase) * 0.85 : -reloadMagDip * 0.16 + adsRaise * 0.05,
-    st.recoil * 0.85 + readyDip - reloadMagDip * 0.26 + stunDroop + reloadBoltSlap * 0.12 + throwWeaponDip
+    reloadTwist * 0.54 + stunWobble * 0.3 + throwCradle * 0.62,
+    s.meleeing ? Math.sin(st.meleePhase) * 0.85 : -reloadMagDip * 0.16 + adsRaise * 0.05 + throwCradle * 0.48,
+    st.recoil * 0.85 + readyDip - reloadMagDip * 0.26 + stunDroop + reloadBoltSlap * 0.12 - throwCradle * 0.22 + meleePunch * 0.24
   );
 
-  // Arms dynamically match ADS cheek-weld, recoil, 3-step reload, overhead grenade throw, melee & healing!
+  // Arms dynamically match ADS cheek-weld, recoil, 3-step reload, grenade throw windup->release, melee & healing!
   const lReloadPitch = reloadMagDip * 0.75 + reloadBoltSlap * 0.42;
   const lReloadRoll = -reloadMagDip * 0.64 - reloadBoltSlap * 0.22;
   const rArmRecoil = st.recoil * 0.92;
   const armSway = Math.sin(st.walkPhase) * 0.045 * spd;
-  const throwRightPitch = st.throwAnim * (s.throwing ? -1.45 : 0.75);
-  const throwRightRoll = st.throwAnim * (s.throwing ? 1.15 : -0.65);
-  const throwLeftCounter = st.throwAnim * (s.throwing ? -0.42 : 0.15);
+  const throwRightPitch = throwCradle * (throwInRelease || !s.throwing ? 0.72 * throwSnap : -1.52 * throwWindup);
+  const throwRightRoll = throwCradle * (throwInRelease || !s.throwing ? -0.78 * throwSnap : 1.18 * throwWindup);
+  const throwRightElbow = throwCradle * (throwInRelease || !s.throwing ? 0.24 * throwSnap : 0.72 * throwWindup);
+  const throwLeftPitch = throwCradle * -0.42;
+  const throwLeftRoll = throwCradle * 0.28;
 
   rig.armLPivot.rotation.x = THREE.MathUtils.damp(
     rig.armLPivot.rotation.x,
-    lReloadPitch + (s.healing ? -0.25 : 0) + (s.stunned ? -0.28 : 0) + adsRaise * 0.08 + throwLeftCounter,
-    14,
+    lReloadPitch + (s.healing ? -0.25 : 0) + (s.stunned ? -0.28 : 0) + adsRaise * 0.08 + throwLeftPitch,
+    15,
     dt
   );
   rig.armLPivot.rotation.z = THREE.MathUtils.damp(
     rig.armLPivot.rotation.z,
-    lReloadRoll + readyDip * 0.6 + armSway - rArmRecoil * 0.4 + adsRaise * 0.12,
-    14,
+    lReloadRoll + readyDip * 0.6 + armSway - rArmRecoil * 0.4 + adsRaise * 0.12 + throwLeftRoll + meleePunch * 0.42,
+    15,
     dt
   );
   rig.elbowLPivot.rotation.z = THREE.MathUtils.damp(
     rig.elbowLPivot.rotation.z,
-    -reloadMagDip * 0.72 + reloadBoltSlap * 0.32 + (s.healing ? 0.34 : 0),
-    14,
+    -reloadMagDip * 0.72 + reloadBoltSlap * 0.32 + (s.healing ? 0.34 : 0) - throwCradle * 0.28 + meleePunch * 0.25,
+    15,
     dt
   );
 
   rig.armRPivot.rotation.x = THREE.MathUtils.damp(
     rig.armRPivot.rotation.x,
     reloadMagDip * 0.2 + (s.stunned ? 0.24 : 0) + throwRightPitch,
-    16,
+    18,
     dt
   );
   rig.armRPivot.rotation.z = THREE.MathUtils.damp(
     rig.armRPivot.rotation.z,
-    rArmRecoil + readyDip * 0.7 + stunDroop * 0.5 - armSway * 0.6 + throwRightRoll,
-    18,
+    rArmRecoil + readyDip * 0.7 + stunDroop * 0.5 - armSway * 0.6 + throwRightRoll + meleePunch * 0.48,
+    19,
     dt
   );
   rig.elbowRPivot.rotation.z = THREE.MathUtils.damp(
     rig.elbowRPivot.rotation.z,
-    -reloadMagDip * 0.2 + rArmRecoil * 0.5 + st.throwAnim * 0.55,
-    16,
+    -reloadMagDip * 0.2 + rArmRecoil * 0.5 + throwRightElbow + meleePunch * 0.22,
+    18,
     dt
   );
 }

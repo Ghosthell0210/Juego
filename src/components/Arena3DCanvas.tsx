@@ -62,6 +62,7 @@ import {
   stepRagdollRig,
   updateAliveSoldierPose,
 } from '../lib/soldierMotion.ts';
+import { soundManager } from '../lib/soundManager.ts';
 
 interface Arena3DCanvasProps {
   arenaMap: ArenaMapData;
@@ -1004,6 +1005,11 @@ export const Arena3DCanvas: React.FC<Arena3DCanvasProps> = ({
       spinX: number;
       spinY: number;
       spinZ: number;
+      trackedId: number;
+      prevVz: number;
+      prevVx: number;
+      prevVy: number;
+      spinDecay: number;
     }[] = [];
     for (let i = 0; i < 72; i++) {
       const root = new THREE.Group();
@@ -1030,6 +1036,11 @@ export const Arena3DCanvas: React.FC<Arena3DCanvasProps> = ({
         spinX: 0,
         spinY: 0,
         spinZ: 0,
+        trackedId: -1,
+        prevVz: 0,
+        prevVx: 0,
+        prevVy: 0,
+        spinDecay: 1,
       });
     }
 
@@ -1307,7 +1318,8 @@ export const Arena3DCanvas: React.FC<Arena3DCanvasProps> = ({
     let disposed = false;
 
     const tick = () => {
-      if (disposed) return;
+      frameId = 0;
+      if (disposed || document.hidden) return;
       const now = performance.now();
       const dt = Math.min(0.05, Math.max(0.001, (now - lastTime) / 1000));
       lastTime = now;
@@ -1419,6 +1431,7 @@ export const Arena3DCanvas: React.FC<Arena3DCanvasProps> = ({
                 st.z + sinF * muzReach
               );
               sm.mesh.scale.setScalar(s.role === 'sniper' ? 1.35 : 0.9);
+              sm.mat.color.setHex(0x9ca3af);
               sm.mat.opacity = s.role === 'sniper' ? 0.36 : 0.26;
               sm.vx = cosF * (1.2 + Math.random() * 0.8) + (Math.random() - 0.5) * 0.5;
               sm.vy = 0.75 + Math.random() * 0.65;
@@ -1631,6 +1644,7 @@ export const Arena3DCanvas: React.FC<Arena3DCanvasProps> = ({
         if (i >= projs.length) {
           slot.root.visible = false;
           slot.gShadow.visible = false;
+          slot.trackedId = -1;
           continue;
         }
         const p = projs[i];
@@ -1653,9 +1667,44 @@ export const Arena3DCanvas: React.FC<Arena3DCanvasProps> = ({
           slot.smokeGroup.visible = gType === 'smoke';
           slot.root.rotation.set(0, 0, 0);
 
+          const curVz = p.vz ?? 0;
+          if (slot.trackedId !== p.id) {
+            slot.trackedId = p.id;
+            slot.prevVz = curVz;
+            slot.prevVx = p.vx;
+            slot.prevVy = p.vy;
+            slot.spinDecay = 1;
+          } else {
+            const groundBounce = slot.prevVz < -18 && curVz > 10;
+            const wallBounce =
+              slot.prevVx * p.vx + slot.prevVy * p.vy < -1800 &&
+              Math.hypot(p.vx - slot.prevVx, p.vy - slot.prevVy) > 75;
+            if (groundBounce || wallBounce) {
+              slot.spinDecay = Math.max(0.28, slot.spinDecay * 0.72);
+              emitSparks(px, gy, pz, 0, 0, Math.max(2, Math.round(3 * quality.particleScale)));
+              const dust = gunSmokePool[gunSmokeCursor];
+              gunSmokeCursor = (gunSmokeCursor + 1) % gunSmokePool.length;
+              dust.mesh.position.set(px, gy + 0.08, pz);
+              dust.mesh.scale.setScalar(1.05);
+              dust.mat.color.setHex(0xcbd5e1);
+              dust.mat.opacity = 0.28;
+              dust.vx = (Math.random() - 0.5) * 0.7;
+              dust.vy = 0.65;
+              dust.vz = (Math.random() - 0.5) * 0.7;
+              dust.maxLife = 0.36;
+              dust.life = 0.36;
+              dust.mesh.visible = true;
+              const distCam = Math.hypot(camera.position.x - px, camera.position.z - pz);
+              soundManager.playGrenadeBounce(Math.max(0.15, 0.55 * (1 - Math.min(1, distCam / 65))));
+            }
+            slot.prevVz = curVz;
+            slot.prevVx = p.vx;
+            slot.prevVy = p.vy;
+          }
+
           const hSpd = Math.hypot(p.vx, p.vy) * WORLD_SCALE;
-          const vSpd = Math.abs(p.vz ?? 0) * WORLD_SCALE;
-          const spinRate = 1.4 + hSpd * 0.95 + vSpd * 0.45;
+          const vSpd = Math.abs(curVz) * WORLD_SCALE;
+          const spinRate = (0.5 + hSpd * 0.95 + vSpd * 0.45) * slot.spinDecay;
           slot.spinX += dt * spinRate;
           slot.spinY += dt * (spinRate * 0.7);
           slot.spinZ += dt * (spinRate * 0.45);
@@ -1668,6 +1717,7 @@ export const Arena3DCanvas: React.FC<Arena3DCanvasProps> = ({
           slot.gShadow.position.set(px, floorY + 0.025, pz);
           slot.gShadow.scale.setScalar(shScale);
         } else {
+          slot.trackedId = -1;
           slot.grenadeWrap.visible = false;
           slot.gShadow.visible = false;
           slot.core.visible = true;
@@ -1864,6 +1914,35 @@ export const Arena3DCanvas: React.FC<Arena3DCanvasProps> = ({
             if (ev.kind === 'emp') {
               const distC = Math.hypot(camera.position.x - ex, camera.position.z - ez);
               camTrauma = Math.min(1, camTrauma + 0.24 * (1 - Math.min(1, distC / 60)));
+              emitSparks(ex, evFloorY + 0.85, ez, 0, 0, Math.max(5, Math.round(10 * quality.particleScale)));
+              if (expFlashLights.length > 0) {
+                const fl = expFlashLights[expFlashCursor];
+                expFlashCursor = (expFlashCursor + 1) % expFlashLights.length;
+                fl.light.position.set(ex, evFloorY + 1.3, ez);
+                fl.light.intensity = 18;
+                fl.light.visible = true;
+                fl.maxLife = 0.24;
+                fl.life = 0.24;
+              }
+            }
+
+            if (ev.kind === 'smoke') {
+              const smokePuffs = Math.max(3, Math.round(5 * quality.particleScale));
+              for (let k = 0; k < smokePuffs; k++) {
+                const sm = gunSmokePool[gunSmokeCursor];
+                gunSmokeCursor = (gunSmokeCursor + 1) % gunSmokePool.length;
+                const a = (k / smokePuffs) * Math.PI * 2 + Math.random() * 0.5;
+                sm.mesh.position.set(ex + Math.cos(a) * 0.55, evFloorY + 0.35, ez + Math.sin(a) * 0.55);
+                sm.mesh.scale.setScalar(2.6 + Math.random() * 1.4);
+                sm.mat.color.setHex(0xe2e8f0);
+                sm.mat.opacity = 0.42;
+                sm.vx = Math.cos(a) * (1.4 + Math.random() * 1.2);
+                sm.vy = 0.95 + Math.random() * 0.8;
+                sm.vz = Math.sin(a) * (1.4 + Math.random() * 1.2);
+                sm.maxLife = 1.15;
+                sm.life = 1.15;
+                sm.mesh.visible = true;
+              }
             }
 
             if (isExp) {
@@ -1898,6 +1977,7 @@ export const Arena3DCanvas: React.FC<Arena3DCanvasProps> = ({
                 const a = Math.random() * Math.PI * 2;
                 sm.mesh.position.set(ex + Math.cos(a) * 0.4, evFloorY + 0.45, ez + Math.sin(a) * 0.4);
                 sm.mesh.scale.setScalar(2.4 + Math.random() * 1.4);
+                sm.mat.color.setHex(0x64748b);
                 sm.mat.opacity = 0.44;
                 sm.vx = Math.cos(a) * (1.2 + Math.random() * 1.6);
                 sm.vy = 1.4 + Math.random() * 1.4;
@@ -2035,6 +2115,18 @@ export const Arena3DCanvas: React.FC<Arena3DCanvasProps> = ({
           sp.mesh.position.y + sp.vy,
           sp.mesh.position.z + sp.vz
         );
+      }
+
+      for (let i = 0; i < expFlashLights.length; i++) {
+        const fl = expFlashLights[i];
+        if (fl.life <= 0) continue;
+        fl.life -= dt;
+        if (fl.life <= 0) {
+          fl.light.visible = false;
+          fl.light.intensity = 0;
+        } else {
+          fl.light.intensity = 28 * (fl.life / fl.maxLife);
+        }
       }
 
       for (let i = 0; i < expFlashLights.length; i++) {
@@ -2323,25 +2415,46 @@ export const Arena3DCanvas: React.FC<Arena3DCanvasProps> = ({
 
       renderer.render(scene, camera);
 
+      if (!document.hidden && !disposed) {
+        if (isSoftwareGl) {
+          afterSoftwareDraw(renderer, tick, (fn, ms) => {
+            frameId = window.setTimeout(fn, ms);
+          });
+        } else {
+          frameId = requestAnimationFrame(tick);
+        }
+      }
+    };
+
+    const scheduleLoop = () => {
+      if (disposed || document.hidden || frameId !== 0) return;
+      lastTime = performance.now();
       if (isSoftwareGl) {
-        afterSoftwareDraw(renderer, tick, (fn, ms) => {
-          frameId = window.setTimeout(fn, ms);
-        });
+        frameId = window.setTimeout(tick, 16);
       } else {
         frameId = requestAnimationFrame(tick);
       }
     };
 
-    if (isSoftwareGl) {
-      frameId = window.setTimeout(tick, 16);
-    } else {
-      frameId = requestAnimationFrame(tick);
-    }
+    const onVisibilityChange = () => {
+      if (document.hidden) {
+        cancelAnimationFrame(frameId);
+        clearTimeout(frameId);
+        frameId = 0;
+      } else {
+        scheduleLoop();
+      }
+    };
+
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    scheduleLoop();
 
     return () => {
       disposed = true;
       cancelAnimationFrame(frameId);
       clearTimeout(frameId);
+      frameId = 0;
+      document.removeEventListener('visibilitychange', onVisibilityChange);
       resizeObs.disconnect();
       renderer.domElement.removeEventListener('pointerdown', onPointerDown);
       renderer.domElement.removeEventListener('pointerup', onPointerUp);

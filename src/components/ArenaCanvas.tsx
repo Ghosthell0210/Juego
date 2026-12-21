@@ -80,6 +80,7 @@ interface SoldierAnimState {
   walkPhase: number;
   wasFiring: boolean;
   recoil: number;
+  throwElapsed: number;
 }
 
 const WALL_RAY_ANGLES = [-1.0472, -0.349066, 0.349066, 1.0472];
@@ -715,7 +716,17 @@ function drawDetailedSoldier(
 ) {
   const walkPhase = anim?.walkPhase ?? 0;
   const recoil = anim?.recoil ?? (s.firing ? 2.8 : 0);
-  const stride = s.alive && !s.jumping ? Math.sin(walkPhase) * (s.crouching ? 2.6 : 4.5) : 0;
+  const cosA = Math.cos(s.angle);
+  const sinA = Math.sin(s.angle);
+  const svx = s.vx ?? 0;
+  const svy = s.vy ?? 0;
+  const fwdVel = svx * cosA + svy * sinA;
+  const latVel = -svx * sinA + svy * cosA;
+  const fwdDir = fwdVel >= -8 ? 1 : -1;
+  const stride =
+    s.alive && !s.jumping ? Math.sin(walkPhase * fwdDir) * (s.crouching ? 2.6 : 4.5) : 0;
+  const latShift =
+    s.alive && !s.jumping ? Math.max(-2.2, Math.min(2.2, latVel * 0.015)) * Math.cos(walkPhase) : 0;
   const zHeight = s.alive ? Math.max(0, s.z || 0) : 0;
   const jumpScale = 1 + zHeight * 0.012;
   const crouchScale = s.alive && s.crouching && zHeight < 2 ? 0.86 : 1;
@@ -809,19 +820,19 @@ function drawDetailedSoldier(
   const mainColor = s.alive ? squad.color : '#475569';
   const accentColor = s.alive ? squad.accent : '#94A3B8';
 
-  // Botas y piernas articuladas con ciclo de marcha
+  // Botas y piernas articuladas con ciclo de marcha y desplazamiento lateral
   if (s.alive) {
     ctx.fillStyle = '#090D16';
     ctx.strokeStyle = '#1E293B';
     ctx.lineWidth = 1;
     // Pierna izquierda
     ctx.beginPath();
-    ctx.roundRect(-4 + stride, -8.5, 9, 4.4, 2);
+    ctx.roundRect(-4 + stride, -8.5 + latShift, 9, 4.4, 2);
     ctx.fill();
     ctx.stroke();
     // Pierna derecha
     ctx.beginPath();
-    ctx.roundRect(-4 - stride, 4.1, 9, 4.4, 2);
+    ctx.roundRect(-4 - stride, 4.1 - latShift, 9, 4.4, 2);
     ctx.fill();
     ctx.stroke();
   }
@@ -897,9 +908,16 @@ function drawDetailedSoldier(
   ctx.translate(-recoil, 0);
 
   const reloadOffset = s.alive && s.reloading ? Math.sin(performance.now() * 0.015) * 4 : 0;
-  const throwExtend = s.alive && s.throwing ? 9 : 0;
+  const throwEl = anim?.throwElapsed ?? 0;
+  const throwWindup = s.alive && s.throwing && throwEl < 0.14;
+  const throwExtend =
+    s.alive && s.throwing
+      ? throwWindup
+        ? -4.5 * Math.min(1, throwEl / 0.14)
+        : 9.5 * Math.max(0.15, 1 - (throwEl - 0.14) / 0.28)
+      : 0;
 
-  // Brazo izquierdo de apoyo + brazo derecho en empuñadura (o adelantado lanzando granada)
+  // Brazo izquierdo de apoyo + brazo derecho en empuñadura (o preparación/lanzamiento de granada)
   ctx.strokeStyle = mainColor;
   ctx.lineWidth = 4.2;
   ctx.lineCap = 'round';
@@ -917,12 +935,13 @@ function drawDetailedSoldier(
   ctx.arc(7 + throwExtend, 3.6 + throwExtend * 0.35, 2.3, 0, Math.PI * 2);
   ctx.fill();
 
-  if (s.alive && s.throwing) {
+  // Granada visible en mano únicamente durante la preparación previa a soltarla (0..0.14s)
+  if (throwWindup) {
     ctx.fillStyle = '#4D7C0F';
     ctx.strokeStyle = '#EF4444';
     ctx.lineWidth = 1.2;
     ctx.beginPath();
-    ctx.arc(7 + throwExtend + 2.5, 3.6 + throwExtend * 0.35, 3.4, 0, Math.PI * 2);
+    ctx.arc(7 + throwExtend + 2.2, 3.6 + throwExtend * 0.35, 3.4, 0, Math.PI * 2);
     ctx.fill();
     ctx.stroke();
   }
@@ -1118,8 +1137,12 @@ export const ArenaCanvas: React.FC<ArenaCanvasProps> = ({
     if (!ctx) return;
 
     let rafId = 0;
+    let disposed = false;
+    const grenadePrevVz = new Map<number, number>();
 
     const render = () => {
+      rafId = 0;
+      if (disposed || document.hidden) return;
       const parent = canvas.parentElement;
       if (parent) {
         const dpr = Math.min(window.devicePixelRatio || 1, 2);
@@ -1536,7 +1559,14 @@ export const ArenaCanvas: React.FC<ArenaCanvasProps> = ({
         const s = soldiers[i];
         let anim = soldierAnimRef.current.get(s.id);
         if (!anim) {
-          anim = { prevX: s.x, prevY: s.y, walkPhase: 0, wasFiring: false, recoil: 0 };
+          anim = {
+            prevX: s.x,
+            prevY: s.y,
+            walkPhase: 0,
+            wasFiring: false,
+            recoil: 0,
+            throwElapsed: 0,
+          };
           soldierAnimRef.current.set(s.id, anim);
         }
         const moveDist = Math.hypot(s.x - anim.prevX, s.y - anim.prevY);
@@ -1545,6 +1575,7 @@ export const ArenaCanvas: React.FC<ArenaCanvasProps> = ({
         }
         anim.prevX = s.x;
         anim.prevY = s.y;
+        anim.throwElapsed = s.alive && s.throwing ? anim.throwElapsed + 0.016 : 0;
 
         if (s.alive && s.firing && !anim.wasFiring) {
           anim.recoil = 3.2;
@@ -1691,8 +1722,28 @@ export const ArenaCanvas: React.FC<ArenaCanvasProps> = ({
         if (p.kind === 'grenade') {
           const gType = p.grenadeType ?? 'frag';
           const gz = Math.max(0, p.z ?? 12);
+          const curVz = p.vz ?? 0;
+          const prevVz = grenadePrevVz.get(p.id);
+          if (prevVz !== undefined && prevVz < -18 && curVz > 10) {
+            for (let bp = 0; bp < 4; bp++) {
+              const ang = Math.random() * Math.PI * 2;
+              particlesRef.current.push({
+                x: p.x,
+                y: p.y,
+                vx: Math.cos(ang) * (24 + Math.random() * 28),
+                vy: Math.sin(ang) * (24 + Math.random() * 28),
+                life: 0,
+                maxLife: 10,
+                size: 2.1,
+                rgb: '203, 213, 225',
+              });
+            }
+          }
+          grenadePrevVz.set(p.id, curVz);
+
           const gScale = 1 + gz * 0.008;
-          const gSpin = (performance.now() * 0.012 + p.id) % (Math.PI * 2);
+          const spd2d = Math.hypot(p.vx, p.vy);
+          const gSpin = (performance.now() * (0.005 + Math.min(0.015, spd2d * 0.00004)) + p.id) % (Math.PI * 2);
           ctx.save();
           // Sombra en el suelo directamente debajo del arco parabólico
           const shScale = Math.max(0.45, 1 - gz * 0.007);
@@ -1824,12 +1875,40 @@ export const ArenaCanvas: React.FC<ArenaCanvasProps> = ({
         }
       }
 
+      if (grenadePrevVz.size > 48) {
+        grenadePrevVz.clear();
+      }
+
       ctx.restore();
+      if (!document.hidden && !disposed) {
+        rafId = requestAnimationFrame(render);
+      }
+    };
+
+    const scheduleRender = () => {
+      if (disposed || document.hidden || rafId !== 0) return;
       rafId = requestAnimationFrame(render);
     };
 
-    rafId = requestAnimationFrame(render);
-    return () => cancelAnimationFrame(rafId);
+    const onVisibilityChange = () => {
+      if (document.hidden) {
+        if (rafId !== 0) {
+          cancelAnimationFrame(rafId);
+          rafId = 0;
+        }
+      } else {
+        scheduleRender();
+      }
+    };
+
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    scheduleRender();
+    return () => {
+      disposed = true;
+      cancelAnimationFrame(rafId);
+      rafId = 0;
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+    };
   }, [
     arenaMap,
     weather,

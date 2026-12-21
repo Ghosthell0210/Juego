@@ -17,6 +17,7 @@ interface FitnessTrendChartProps {
   history: FitnessHistoryPoint[];
   generation: number;
   canReset?: boolean;
+  isGlobalRoom?: boolean;
   onResetEvolution?: () => void;
   className?: string;
 }
@@ -60,6 +61,7 @@ export const FitnessTrendChart: React.FC<FitnessTrendChartProps> = React.memo(({
   history,
   generation,
   canReset = false,
+  isGlobalRoom = true,
   onResetEvolution,
   className = '',
 }) => {
@@ -215,7 +217,7 @@ export const FitnessTrendChart: React.FC<FitnessTrendChartProps> = React.memo(({
       <div className="flex items-center justify-between gap-2 pt-2 border-t border-[#243044] text-[11px] text-slate-400">
         <span className="inline-flex items-center gap-1.5 text-emerald-300/90">
           <Database className="w-3 h-3 shrink-0" aria-hidden="true" />
-          Evolución guardada automáticamente
+          {isGlobalRoom ? 'Evolución global guardada' : 'Evolución aislada en sala privada'}
         </span>
         {canReset && onResetEvolution && (generation > 1 || history.length > 0) && (
           confirmReset ? (

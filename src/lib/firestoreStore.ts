@@ -2,6 +2,7 @@ import { User } from 'firebase/auth';
 import { doc, getDoc, serverTimestamp, setDoc, updateDoc } from 'firebase/firestore';
 import { PublicMatchSummary, PublicTrackRecordSummary } from '../../shared/types.ts';
 import { db, handleFirestoreError, OperationType } from './firebase.ts';
+import { getApiUrl } from './serverEndpoint.ts';
 
 export interface PersistentUserProfile {
   uid: string;
@@ -90,7 +91,7 @@ export async function syncOrCreateUserProfile(user: User): Promise<PersistentUse
 
   // Obtener economía y estadísticas verificadas desde el servidor (never client-side!)
   const idToken = await user.getIdToken();
-  const res = await fetch('/api/economy/me', {
+  const res = await fetch(getApiUrl('/api/economy/me'), {
     headers: {
       Authorization: `Bearer ${idToken}`,
     },
@@ -136,7 +137,7 @@ export async function fetchVerifiedHistory(user: User | null): Promise<{
 }> {
   if (user) {
     const idToken = await user.getIdToken();
-    const res = await fetch('/api/economy/me', {
+    const res = await fetch(getApiUrl('/api/economy/me'), {
       headers: {
         Authorization: `Bearer ${idToken}`,
       },
@@ -152,7 +153,7 @@ export async function fetchVerifiedHistory(user: User | null): Promise<{
     }
   }
 
-  const pubRes = await fetch('/api/public/summary');
+  const pubRes = await fetch(getApiUrl('/api/public/summary'));
   if (!pubRes.ok) {
     return { matches: [], bets: [], leaderboard: [], trackRecords: [] };
   }

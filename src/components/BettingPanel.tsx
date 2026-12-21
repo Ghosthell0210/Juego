@@ -401,7 +401,7 @@ export const BettingPanel: React.FC<BettingPanelProps> = React.memo(({
                       key={preset}
                       type="button"
                       onClick={() => setTrainingRoundsInput(String(preset))}
-                      className={`min-h-[36px] px-2 rounded-lg text-xs font-mono font-semibold tabular-nums border transition-colors ${focusRing} ${
+                      className={`min-h-[42px] px-2 rounded-lg text-xs font-mono font-semibold tabular-nums border transition-colors ${focusRing} ${
                         parsedRounds === preset
                           ? 'bg-amber-500/20 border-amber-400 text-amber-200'
                           : 'bg-[#0F1420] border-[#243044] text-slate-300 hover:text-white'
@@ -595,7 +595,7 @@ export const BettingPanel: React.FC<BettingPanelProps> = React.memo(({
               type="button"
               disabled={!isHostOrGlobal}
               onClick={() => onConfigRoom({ arenaSubMode: 'rookie' })}
-              className={`min-h-[36px] px-2 rounded text-xs font-semibold transition-colors ${focusRing} ${
+              className={`min-h-[42px] px-2 rounded text-xs font-semibold transition-colors ${focusRing} ${
                 room.arenaSubMode === 'rookie'
                   ? 'bg-emerald-400 text-slate-950 font-bold'
                   : 'text-slate-300 hover:text-white'
@@ -617,7 +617,7 @@ export const BettingPanel: React.FC<BettingPanelProps> = React.memo(({
                   onLaunchTurboTraining(hasValidRounds ? parsedRounds : 109);
                 }
               }}
-              className={`min-h-[36px] px-2 rounded text-xs font-semibold transition-colors ${focusRing} ${
+              className={`min-h-[42px] px-2 rounded text-xs font-semibold transition-colors ${focusRing} ${
                 room.arenaSubMode === 'training'
                   ? 'bg-amber-400 text-slate-950 font-bold'
                   : 'text-amber-300 hover:text-amber-200 hover:bg-amber-500/10'
@@ -652,7 +652,7 @@ export const BettingPanel: React.FC<BettingPanelProps> = React.memo(({
                   }
                   aria-pressed={room.simSpeed === sp}
                   onClick={() => onSetControls({ simSpeed: sp })}
-                  className={`min-h-[36px] px-1 py-1 rounded text-[11px] font-mono font-bold transition-colors ${focusRing} ${
+                  className={`min-h-[42px] px-1 py-1 rounded text-[11px] font-mono font-bold transition-colors ${focusRing} ${
                     room.simSpeed === sp
                       ? 'bg-cyan-400 text-slate-950'
                       : 'text-slate-300 hover:text-white'

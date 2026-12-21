@@ -50,6 +50,7 @@ export interface PersistedEconomyState {
   version: 1;
   updatedAt: string;
   users: Record<string, ServerUserAccount>;
+  guests?: Record<string, ServerGuestAccount>;
   settledMatchIds: string[];
   matches: PublicMatchSummary[];
   bets: ServerBetRecord[];
@@ -60,6 +61,7 @@ const STARTING_CREDITS = 1000;
 const DAILY_BONUS_AMOUNT = 500;
 const DAILY_BONUS_COOLDOWN_MS = 24 * 60 * 60 * 1000;
 const GUEST_BONUS_COOLDOWN_MS = 60 * 60 * 1000;
+const GUEST_SESSION_TTL_MS = 24 * 60 * 60 * 1000;
 const MAX_STORED_MATCHES = 100;
 const MAX_STORED_BETS = 400;
 const MAX_SETTLED_IDS = 1200;
@@ -109,6 +111,23 @@ export class EconomyStore {
         }
       }
 
+      if (parsed.guests && typeof parsed.guests === 'object') {
+        const nowMs = Date.now();
+        for (const [sessionId, g] of Object.entries(parsed.guests)) {
+          if (!g || typeof g !== 'object' || typeof g.credits !== 'number') continue;
+          const updatedAt = Math.max(0, Number(g.updatedAt) || 0);
+          if (updatedAt > 0 && nowMs - updatedAt > GUEST_SESSION_TTL_MS) continue;
+          this.guests.set(sessionId, {
+            sessionId,
+            displayName: String(g.displayName || 'Invitado').slice(0, 24),
+            credits: Math.max(0, Math.min(100000000, Math.round(g.credits))),
+            lastDailyBonusAt: Math.max(0, Number(g.lastDailyBonusAt) || 0),
+            updatedAt: updatedAt || nowMs,
+          });
+        }
+        this.pruneExpiredGuests(nowMs);
+      }
+
       if (Array.isArray(parsed.settledMatchIds)) {
         this.settledMatchIds = parsed.settledMatchIds
           .filter((id): id is string => typeof id === 'string' && id.length > 0)
@@ -136,8 +155,29 @@ export class EconomyStore {
     }
   }
 
+  private pruneExpiredGuests(nowMs = Date.now()): void {
+    for (const [sessionId, g] of this.guests.entries()) {
+      if (nowMs - g.updatedAt > GUEST_SESSION_TTL_MS) {
+        this.guests.delete(sessionId);
+      }
+    }
+    while (this.guests.size > MAX_GUEST_SESSIONS) {
+      let oldestKey: string | null = null;
+      let oldestTs = Infinity;
+      for (const [k, g] of this.guests.entries()) {
+        if (g.updatedAt < oldestTs) {
+          oldestTs = g.updatedAt;
+          oldestKey = k;
+        }
+      }
+      if (!oldestKey) break;
+      this.guests.delete(oldestKey);
+    }
+  }
+
   private save(): void {
     try {
+      this.pruneExpiredGuests();
       const dir = path.dirname(this.storePath);
       if (!fs.existsSync(dir)) {
         fs.mkdirSync(dir, { recursive: true });
@@ -146,6 +186,7 @@ export class EconomyStore {
         version: 1,
         updatedAt: new Date().toISOString(),
         users: Object.fromEntries(this.users.entries()),
+        guests: Object.fromEntries(this.guests.entries()),
         settledMatchIds: this.settledMatchIds.slice(-MAX_SETTLED_IDS),
         matches: this.matches.slice(0, MAX_STORED_MATCHES),
         bets: this.bets.slice(0, MAX_STORED_BETS),
@@ -203,38 +244,33 @@ export class EconomyStore {
   }
 
   public getOrCreateGuest(sessionId: string, displayName: string): ServerGuestAccount {
+    const cleanName = displayName.slice(0, 24) || 'Invitado';
     const existing = this.guests.get(sessionId);
     if (existing) {
-      existing.displayName = displayName.slice(0, 24) || existing.displayName;
+      const nameChanged = existing.displayName !== cleanName;
+      existing.displayName = cleanName;
       existing.updatedAt = Date.now();
+      if (nameChanged) this.save();
       return { ...existing };
     }
 
-    if (this.guests.size >= MAX_GUEST_SESSIONS) {
-      let oldestKey: string | null = null;
-      let oldestTs = Infinity;
-      for (const [k, g] of this.guests.entries()) {
-        if (g.updatedAt < oldestTs) {
-          oldestTs = g.updatedAt;
-          oldestKey = k;
-        }
-      }
-      if (oldestKey) this.guests.delete(oldestKey);
-    }
-
+    this.pruneExpiredGuests();
     const created: ServerGuestAccount = {
       sessionId,
-      displayName: displayName.slice(0, 24) || 'Invitado',
+      displayName: cleanName,
       credits: STARTING_CREDITS,
       lastDailyBonusAt: 0,
       updatedAt: Date.now(),
     };
     this.guests.set(sessionId, created);
+    this.save();
     return { ...created };
   }
 
   public deleteGuest(sessionId: string): void {
-    this.guests.delete(sessionId);
+    if (this.guests.delete(sessionId)) {
+      this.save();
+    }
   }
 
   public getCredits(isGuest: boolean, accountId: string): number {
@@ -263,6 +299,7 @@ export class EconomyStore {
     if (!guest) return 0;
     guest.credits = Math.max(0, Math.min(100000000, guest.credits + cleanDelta));
     guest.updatedAt = Date.now();
+    if (persist) this.save();
     return guest.credits;
   }
 
@@ -304,6 +341,7 @@ export class EconomyStore {
     guest.credits = DAILY_BONUS_AMOUNT;
     guest.lastDailyBonusAt = nowMs;
     guest.updatedAt = nowMs;
+    this.save();
     return { ok: true, credits: guest.credits, claimedAtIso: new Date(nowMs).toISOString() };
   }
 

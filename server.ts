@@ -100,12 +100,36 @@ async function startServer() {
     maxPayload: 32 * 1024,
   });
 
+  const pingSweepHandle = setInterval(() => {
+    for (const rawWs of wss.clients) {
+      const sock = rawWs as WebSocket & { isAlive?: boolean };
+      if (sock.isAlive === false) {
+        sock.terminate();
+        continue;
+      }
+      sock.isAlive = false;
+      try {
+        sock.ping();
+      } catch {
+        // Ignore ping errors on closing socket
+      }
+    }
+  }, 25000);
+  wss.on('close', () => clearInterval(pingSweepHandle));
+
   wss.on('connection', (ws) => {
+    const aliveWs = ws as WebSocket & { isAlive?: boolean };
+    aliveWs.isAlive = true;
+    ws.on('pong', () => {
+      aliveWs.isAlive = true;
+    });
+
     const client = roomManager.registerConnection(ws);
     const rateLimiter = new WsRateLimiter(45, 2000);
     safeWsSend(ws, { type: 'ws:connected', clientId: client.clientId });
 
     ws.on('message', async (raw) => {
+      aliveWs.isAlive = true;
       const rate = rateLimiter.allow();
       if (!rate.allowed) {
         if (rate.shouldWarn) {
@@ -124,6 +148,10 @@ async function startServer() {
         if (!msg || typeof msg !== 'object' || typeof msg.type !== 'string') return;
 
         switch (msg.type) {
+          case 'ws:ping': {
+            safeWsSend(ws, { type: 'ws:pong', ts: Date.now() });
+            break;
+          }
           case 'auth:google': {
             if (typeof msg.idToken !== 'string' || msg.idToken.length < 20) {
               safeWsSend(ws, { type: 'error', message: 'Token de Google ausente.' });

@@ -60,48 +60,51 @@ export const ModeSelectScreen: React.FC<ModeSelectScreenProps> = ({
   const battleInProgress = room?.phase === 'RACING';
 
   return (
-    <div className="min-h-screen flex flex-col bg-[#06080D] text-slate-100">
+    <div className="min-h-[100dvh] flex flex-col bg-[#06080D] text-slate-100 safe-pt safe-pb safe-px">
       {/* Barra superior del Menú Principal */}
-      <header className="min-h-[60px] border-b border-[#243044] bg-[#0B0F19] px-4 sm:px-8 flex items-center justify-between gap-3">
-        <div className="flex items-center gap-3">
-          <div className="w-9 h-9 rounded-lg bg-cyan-500/15 border border-cyan-400/40 flex items-center justify-center text-cyan-300">
+      <header className="min-h-[60px] border-b border-[#243044] bg-[#0B0F19] px-3 sm:px-8 py-2 flex flex-wrap items-center justify-between gap-2 sm:gap-3">
+        <div className="flex items-center gap-2.5 sm:gap-3 min-w-0">
+          <div className="w-9 h-9 rounded-lg bg-cyan-500/15 border border-cyan-400/40 flex items-center justify-center text-cyan-300 shrink-0">
             <Crosshair className="w-5 h-5" aria-hidden="true" />
           </div>
-          <div>
-            <span className="font-display font-bold text-lg tracking-tight text-white block leading-none">
+          <div className="min-w-0">
+            <span className="font-display font-bold text-base sm:text-lg tracking-tight text-white block leading-none truncate">
               EvoRace Bet
             </span>
-            <span className="text-[11px] text-slate-400 font-mono">
+            <span className="text-[11px] text-slate-400 font-mono truncate block">
               Menú Principal · Fuerzas Especiales 3×5
             </span>
           </div>
         </div>
 
-        <div className="flex items-center gap-2 sm:gap-3">
+        <div className="flex items-center gap-1.5 sm:gap-3">
           <button
             type="button"
             onClick={onOpenRooms}
             disabled={!room}
-            className={`min-h-[40px] px-3 rounded-lg bg-[#0F1420] hover:bg-slate-800 border border-[#243044] text-xs font-semibold text-slate-200 flex items-center gap-1.5 disabled:opacity-40 ${focusRing}`}
+            className={`min-h-[42px] px-2.5 sm:px-3 rounded-lg bg-[#0F1420] hover:bg-slate-800 border border-[#243044] text-xs font-semibold text-slate-200 flex items-center gap-1.5 disabled:opacity-40 ${focusRing}`}
           >
-            <Users className="w-4 h-4 text-cyan-400" aria-hidden="true" />
-            <span>Salas {room ? `(${room.roomCode})` : ''}</span>
+            <Users className="w-4 h-4 text-cyan-400 shrink-0" aria-hidden="true" />
+            <span className="truncate max-w-[90px] sm:max-w-none">
+              Salas {room ? `(${room.roomCode})` : ''}
+            </span>
           </button>
 
           <button
             type="button"
             onClick={onOpenHistory}
-            className={`min-h-[40px] px-3 rounded-lg bg-[#0F1420] hover:bg-slate-800 border border-[#243044] text-xs font-semibold text-slate-200 hidden sm:flex items-center gap-1.5 ${focusRing}`}
+            aria-label="Abrir historial, ranking y récords"
+            className={`min-h-[42px] min-w-[42px] px-2.5 sm:px-3 rounded-lg bg-[#0F1420] hover:bg-slate-800 border border-[#243044] text-xs font-semibold text-slate-200 flex items-center justify-center gap-1.5 ${focusRing}`}
           >
-            <BarChart3 className="w-4 h-4 text-amber-300" aria-hidden="true" />
-            <span>Historial</span>
+            <BarChart3 className="w-4 h-4 text-amber-300 shrink-0" aria-hidden="true" />
+            <span className="hidden sm:inline">Historial</span>
           </button>
 
-          <div className="text-right px-2.5 py-1 rounded-lg bg-[#0F1420] border border-[#243044]">
+          <div className="text-right px-2 sm:px-2.5 py-1 rounded-lg bg-[#0F1420] border border-[#243044]">
             <div className="text-xs font-mono font-bold tabular-nums text-amber-300">
               {myCredits.toLocaleString()} pts
             </div>
-            <div className="text-[11px] text-slate-400 truncate max-w-[115px]">{displayName}</div>
+            <div className="text-[11px] text-slate-400 truncate max-w-[85px] sm:max-w-[115px]">{displayName}</div>
           </div>
 
           {myCredits === 0 && (
@@ -180,7 +183,7 @@ export const ModeSelectScreen: React.FC<ModeSelectScreenProps> = ({
                     type="button"
                     disabled={!room || !isHostOrGlobal || battleInProgress}
                     onClick={() => onConfigRoom({ arenaMapKey: opt.key })}
-                    className={`min-h-[42px] px-3 py-2 rounded-xl border text-xs font-semibold transition-colors disabled:opacity-50 ${focusRing} ${
+                    className={`min-h-[44px] px-3 py-2 rounded-xl border text-xs font-semibold transition-colors disabled:opacity-50 ${focusRing} ${
                       active
                         ? 'bg-cyan-400 text-slate-950 border-cyan-300 font-bold'
                         : 'bg-[#090D16] border-[#243044] text-slate-200 hover:border-slate-500'
@@ -194,12 +197,12 @@ export const ModeSelectScreen: React.FC<ModeSelectScreenProps> = ({
 
             <div className="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-[#243044]">
               <span className="text-xs font-semibold text-slate-300">Condición Climática</span>
-              <div className="grid grid-cols-2 gap-2">
+              <div className="grid grid-cols-2 gap-2 w-full sm:w-auto">
                 <button
                   type="button"
                   disabled={!room || !isHostOrGlobal || battleInProgress}
                   onClick={() => onConfigRoom({ weather: 'dry' })}
-                  className={`min-h-[38px] px-3.5 rounded-lg border text-xs font-semibold flex items-center gap-1.5 disabled:opacity-50 ${focusRing} ${
+                  className={`min-h-[44px] px-3.5 rounded-lg border text-xs font-semibold flex items-center justify-center gap-1.5 disabled:opacity-50 ${focusRing} ${
                     activeWeather === 'dry'
                       ? 'bg-amber-400 text-slate-950 border-amber-300 font-bold'
                       : 'bg-[#090D16] border-[#243044] text-slate-300 hover:text-white'
@@ -212,7 +215,7 @@ export const ModeSelectScreen: React.FC<ModeSelectScreenProps> = ({
                   type="button"
                   disabled={!room || !isHostOrGlobal || battleInProgress}
                   onClick={() => onConfigRoom({ weather: 'wet' })}
-                  className={`min-h-[38px] px-3.5 rounded-lg border text-xs font-semibold flex items-center gap-1.5 disabled:opacity-50 ${focusRing} ${
+                  className={`min-h-[44px] px-3.5 rounded-lg border text-xs font-semibold flex items-center justify-center gap-1.5 disabled:opacity-50 ${focusRing} ${
                     activeWeather === 'wet'
                       ? 'bg-cyan-400 text-slate-950 border-cyan-300 font-bold'
                       : 'bg-[#090D16] border-[#243044] text-slate-300 hover:text-white'

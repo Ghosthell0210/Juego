@@ -588,6 +588,21 @@ export function generateArenaMap(key: ArenaMapKey, seed = 4201): ArenaMapData {
       if (overlapsAnySpawn(leftOb, teamSpawns) || overlapsAnySpawn(rightOb, teamSpawns)) {
         continue;
       }
+      const blocksRamp = (ob: RawObstacle) =>
+        elevationZones.some((z) => {
+          const pad = 28;
+          if (ob.x + ob.w < z.x - pad || ob.x > z.x + z.w + pad || ob.y + ob.h < z.y - pad || ob.y > z.y + z.h + pad) {
+            return false;
+          }
+          if (z.rampSides.includes('w') && ob.x < z.x + 36 && ob.x + ob.w > z.x - 28) return true;
+          if (z.rampSides.includes('e') && ob.x < z.x + z.w + 28 && ob.x + ob.w > z.x + z.w - 36) return true;
+          if (z.rampSides.includes('n') && ob.y < z.y + 36 && ob.y + ob.h > z.y - 28) return true;
+          if (z.rampSides.includes('s') && ob.y < z.y + z.h + 28 && ob.y + ob.h > z.y + z.h - 36) return true;
+          return false;
+        });
+      if (blocksRamp(leftOb) || blocksRamp(rightOb)) {
+        continue;
+      }
       if (!hasClearanceFromAll(leftOb, rawObstacles, 58)) {
         continue;
       }

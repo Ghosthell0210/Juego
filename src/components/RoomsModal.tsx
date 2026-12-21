@@ -49,9 +49,9 @@ export const RoomsModal: React.FC<RoomsModalProps> = ({
       role="dialog"
       aria-modal="true"
       aria-labelledby="rooms-modal-title"
-      className="fixed inset-0 z-50 bg-black/85 flex items-center justify-center p-4"
+      className="fixed inset-0 z-50 bg-black/85 flex items-center justify-center p-3 sm:p-4 overflow-y-auto"
     >
-      <div className="bg-[#0F1420] border border-[#243044] rounded-xl max-w-lg w-full p-5 space-y-5">
+      <div className="bg-[#0F1420] border border-[#243044] rounded-xl max-w-lg w-full max-h-[92dvh] overflow-y-auto p-4 sm:p-5 space-y-5 my-auto">
         <div className="flex items-center justify-between border-b border-[#243044] pb-3">
           <h2 id="rooms-modal-title" className="text-lg font-display font-bold text-white">
             Salas Multijugador
@@ -145,7 +145,7 @@ export const RoomsModal: React.FC<RoomsModalProps> = ({
             onChange={(e) => setJoinCode(e.target.value.toUpperCase())}
             maxLength={12}
             placeholder="Código de sala privada (ej. EVO492)"
-            className={`min-h-[44px] flex-1 bg-[#090D16] border border-[#2E3C54] focus:border-cyan-400 rounded-lg px-3 py-2 text-sm font-mono uppercase text-white outline-none ${focusRing}`}
+            className={`min-h-[44px] flex-1 min-w-0 bg-[#090D16] border border-[#2E3C54] focus:border-cyan-400 rounded-lg px-3 py-2 text-sm font-mono uppercase text-white outline-none ${focusRing}`}
           />
           <button
             type="submit"

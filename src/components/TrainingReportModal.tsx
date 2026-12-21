@@ -49,7 +49,7 @@ export const TrainingReportModal: React.FC<TrainingReportModalProps> = ({
       data-testid="training-report-modal"
       className="fixed inset-0 z-50 bg-black/85 flex items-center justify-center p-3 sm:p-4 overflow-y-auto"
     >
-      <div className="bg-[#0F1420] border border-[#243044] rounded-2xl w-full max-w-2xl p-5 space-y-3.5 shadow-2xl my-auto">
+      <div className="bg-[#0F1420] border border-[#243044] rounded-2xl w-full max-w-2xl max-h-[92dvh] overflow-y-auto p-4 sm:p-5 space-y-3.5 shadow-2xl my-auto">
         {/* Cabecera */}
         <div className="flex items-start justify-between gap-4 border-b border-[#243044] pb-3">
           <div className="flex items-start gap-3">

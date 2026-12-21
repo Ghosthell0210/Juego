@@ -49,9 +49,9 @@ export const RaceResultModal: React.FC<RaceResultModalProps> = ({
       role="dialog"
       aria-modal="true"
       aria-labelledby="race-result-title"
-      className="fixed inset-0 z-40 bg-black/80 flex items-center justify-center p-4"
+      className="fixed inset-0 z-40 bg-black/80 flex items-center justify-center p-3 sm:p-4 overflow-y-auto"
     >
-      <div className="bg-[#0F1420] border border-[#243044] rounded-xl max-w-md w-full p-5 space-y-4">
+      <div className="bg-[#0F1420] border border-[#243044] rounded-xl max-w-md w-full max-h-[92dvh] overflow-y-auto p-4 sm:p-5 space-y-4 my-auto">
         <div className="flex items-start justify-between">
           <div className="flex items-center gap-2.5">
             <Trophy className="w-5 h-5 text-amber-400 shrink-0" aria-hidden="true" />
