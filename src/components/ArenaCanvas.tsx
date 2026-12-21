@@ -833,73 +833,52 @@ function drawDetailedSoldier(
   ctx.arc(7, 3.6, 2.3, 0, Math.PI * 2);
   ctx.fill();
 
-  // Arma detallada específica por rol
+  // Arma detallada realista específica por rol (acero pavonado / polímero oscuro)
   ctx.save();
   ctx.translate(0, 2.4);
   if (s.role === 'sniper') {
-    // Rifle largo de precisión con mira telescópica y silenciador
-    ctx.fillStyle = '#090E18';
-    ctx.fillRect(-1, -1.9, 29, 3.8);
-    ctx.fillStyle = '#334155';
-    ctx.fillRect(4, -2.9, 10, 5.8);
-    ctx.fillStyle = accentColor;
-    ctx.fillRect(25, -1.4, 5, 2.8);
-    // Mira óptica
-    ctx.fillStyle = '#38BDF8';
-    ctx.fillRect(7, -3.4, 6, 1.4);
-  } else if (s.role === 'cqb') {
-    // Subfusil pesado + protector de antebrazo
-    ctx.fillStyle = '#090E18';
-    ctx.fillRect(1, -2.3, 18, 4.6);
-    ctx.fillStyle = accentColor;
-    ctx.fillRect(12, -1.5, 5, 3);
-    ctx.fillStyle = '#334155';
-    ctx.fillRect(7, 1.6, 4.5, 3);
-  } else if (s.role === 'medic') {
-    // PDW compacta con acento médico
+    // Rifle largo de precisión con mira telescópica y freno de boca
+    ctx.fillStyle = '#0F141B';
+    ctx.fillRect(-1, -1.9, 30, 3.6);
+    ctx.fillStyle = '#2B333E';
+    ctx.fillRect(4, -2.7, 10, 5.4);
+    ctx.fillStyle = '#64707D';
+    ctx.fillRect(26, -1.5, 4.5, 3);
     ctx.fillStyle = '#1E293B';
+    ctx.fillRect(7, -3.3, 6, 1.4);
+  } else if (s.role === 'cqb') {
+    // Subfusil pesado + supresor mate
+    ctx.fillStyle = '#0F141B';
+    ctx.fillRect(1, -2.2, 18, 4.4);
+    ctx.fillStyle = '#1E2530';
+    ctx.fillRect(12, -1.6, 5.5, 3.2);
+    ctx.fillStyle = '#2E3642';
+    ctx.fillRect(7, 1.5, 4.5, 2.8);
+  } else if (s.role === 'medic') {
+    // PDW compacta FDE/polímero
+    ctx.fillStyle = '#1C222B';
     ctx.fillRect(1, -1.8, 18, 3.6);
-    ctx.fillStyle = '#34D399';
-    ctx.fillRect(8, -1.3, 4.5, 2.6);
+    ctx.fillStyle = '#6E5F47';
+    ctx.fillRect(8, -1.4, 5, 2.8);
   } else {
-    // Carabina de asalto con guardamanos y óptica
-    ctx.fillStyle = '#0F172A';
-    ctx.fillRect(1, -2, 22, 4);
-    ctx.fillStyle = '#334155';
-    ctx.fillRect(5, -2.6, 7, 5.2);
-    ctx.fillStyle = accentColor;
-    ctx.fillRect(11, -1.4, 5.5, 2.8);
+    // Carabina de asalto M4A1 con guardamanos y bocacha
+    ctx.fillStyle = '#11161E';
+    ctx.fillRect(1, -1.9, 23, 3.8);
+    ctx.fillStyle = '#2C3440';
+    ctx.fillRect(5, -2.5, 7, 5.0);
+    ctx.fillStyle = '#4B5563';
+    ctx.fillRect(18, -1.3, 4.5, 2.6);
   }
 
-  // Línea de mira óptica (ADS)
-  if (s.alive && s.aiming && !s.reloading && !s.stunned) {
-    const muzX = s.role === 'sniper' ? 30 : s.role === 'cqb' ? 19 : 23;
-    const sightLen = s.role === 'sniper' ? 280 : s.role === 'assault' ? 175 : 130;
-    const laserGrad = ctx.createLinearGradient(muzX, 0, muzX + sightLen, 0);
-    if (s.role === 'sniper') {
-      laserGrad.addColorStop(0, 'rgba(244, 63, 94, 0.72)');
-      laserGrad.addColorStop(1, 'rgba(244, 63, 94, 0)');
-    } else {
-      laserGrad.addColorStop(0, 'rgba(34, 211, 238, 0.55)');
-      laserGrad.addColorStop(1, 'rgba(34, 211, 238, 0)');
-    }
-    ctx.strokeStyle = laserGrad;
-    ctx.lineWidth = s.role === 'sniper' ? 1.7 : 1.25;
-    ctx.beginPath();
-    ctx.moveTo(muzX, 0);
-    ctx.lineTo(muzX + sightLen, 0);
-    ctx.stroke();
-  }
-
-  // Fogonazo de disparo
+  // Fogonazo de pólvora al disparar
   if (s.alive && s.firing) {
-    const muzX = s.role === 'sniper' ? 31 : s.role === 'cqb' ? 20 : 24;
-    ctx.fillStyle = 'rgba(253, 224, 71, 0.94)';
+    const muzX = s.role === 'sniper' ? 31 : s.role === 'cqb' ? 19.5 : 24;
+    ctx.fillStyle = 'rgba(255, 196, 86, 0.92)';
     ctx.beginPath();
     ctx.moveTo(muzX, 0);
-    ctx.lineTo(muzX + 13, -5);
-    ctx.lineTo(muzX + 9, 0);
-    ctx.lineTo(muzX + 13, 5);
+    ctx.lineTo(muzX + 12, -4.5);
+    ctx.lineTo(muzX + 8.5, 0);
+    ctx.lineTo(muzX + 12, 4.5);
     ctx.closePath();
     ctx.fill();
   }
@@ -1607,12 +1586,10 @@ export const ArenaCanvas: React.FC<ArenaCanvasProps> = ({
         }
       }
 
-      // Dibujar balas, disparos de francotirador y granadas
+      // Dibujar balas FMJ, proyectiles de precisión y granadas
       const projs = projectilesRef.current;
       for (let i = 0; i < projs.length; i++) {
         const p = projs[i];
-        const sq = squadsMeta[p.team];
-        const col = sq?.accent || '#FDE047';
 
         if (p.kind === 'grenade') {
           const gType = p.grenadeType ?? 'frag';
@@ -1639,22 +1616,37 @@ export const ArenaCanvas: React.FC<ArenaCanvasProps> = ({
         }
 
         const spd = Math.hypot(p.vx, p.vy) || 1;
-        const tailLen = p.kind === 'sniper' ? 38 : p.kind === 'drone' ? 24 : 20;
-        const tx = p.x - (p.vx / spd) * tailLen;
-        const ty = p.y - (p.vy / spd) * tailLen;
+        const nx = p.vx / spd;
+        const ny = p.vy / spd;
+        const tailLen = p.kind === 'sniper' ? 34 : p.kind === 'drone' ? 16 : 18;
+        const tx = p.x - nx * tailLen;
+        const ty = p.y - ny * tailLen;
 
-        ctx.strokeStyle =
-          p.kind === 'sniper' ? '#FEF08A' : p.kind === 'drone' ? '#22D3EE' : col;
-        ctx.lineWidth = p.kind === 'sniper' ? 3.2 : p.kind === 'drone' ? 2.5 : 2.1;
+        const wakeGrad = ctx.createLinearGradient(tx, ty, p.x, p.y);
+        wakeGrad.addColorStop(0, 'rgba(203, 213, 225, 0)');
+        wakeGrad.addColorStop(
+          1,
+          p.kind === 'sniper' ? 'rgba(255, 226, 154, 0.56)' : 'rgba(245, 195, 110, 0.42)'
+        );
+        ctx.strokeStyle = wakeGrad;
+        ctx.lineWidth = p.kind === 'sniper' ? 2.1 : 1.4;
         ctx.lineCap = 'round';
         ctx.beginPath();
         ctx.moveTo(tx, ty);
         ctx.lineTo(p.x, p.y);
         ctx.stroke();
 
-        ctx.fillStyle = '#FFFFFF';
+        // Punta balística de cobre/latón FMJ
+        ctx.strokeStyle = '#F59E0B';
+        ctx.lineWidth = p.kind === 'sniper' ? 2.8 : 2.2;
         ctx.beginPath();
-        ctx.arc(p.x, p.y, p.kind === 'sniper' ? 2.5 : p.kind === 'drone' ? 2.1 : 1.8, 0, Math.PI * 2);
+        ctx.moveTo(p.x - nx * (p.kind === 'sniper' ? 6 : 4), p.y - ny * (p.kind === 'sniper' ? 6 : 4));
+        ctx.lineTo(p.x, p.y);
+        ctx.stroke();
+
+        ctx.fillStyle = '#FEF3C7';
+        ctx.beginPath();
+        ctx.arc(p.x, p.y, p.kind === 'sniper' ? 1.7 : 1.3, 0, Math.PI * 2);
         ctx.fill();
       }
 

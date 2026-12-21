@@ -1,11 +1,14 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { onAuthStateChanged, signInWithPopup, signOut, User } from 'firebase/auth';
 import {
+  ArrowLeft,
   Box,
   Gift,
   LogOut,
   PanelRightClose,
   PanelRightOpen,
+  Play,
+  RotateCcw,
   Route,
   Users,
   Volume2,
@@ -154,9 +157,9 @@ function EvoRaceApp() {
 
   const [focusedSoldierId, setFocusedSoldierId] = useState<number>(0);
   const [selectedSquadId, setSelectedSquadId] = useState<number>(0);
-  const [showSensorsLocal, setShowSensorsLocal] = useState(true);
+  const [showSensorsLocal, setShowSensorsLocal] = useState(false);
   const [showAiDebug, setShowAiDebug] = useState(false);
-  const [panelOpen, setPanelOpen] = useState(true);
+  const [panelOpen, setPanelOpen] = useState(false);
   const [mobileTab, setMobileTab] = useState<MobileTab>('bet');
 
   const [audioMuted, setAudioMuted] = useState(false);
@@ -172,15 +175,18 @@ function EvoRaceApp() {
     new URLSearchParams(window.location.search).get('autostart') === '1';
 
   const [viewMode, setViewMode] = useState<'2d' | '3d'>('3d');
-  const [showModeSelect, setShowModeSelect] = useState(!isAutostart);
+  const [screen, setScreen] = useState<'menu' | 'game'>(isAutostart ? 'game' : 'menu');
 
   const handleSelectMode = (arenaSubMode: ArenaSubMode) => {
     soundManager.playUiClick();
     sendWs({ type: 'room:config', arenaSubMode });
     if (arenaSubMode === 'training') {
       sendWs({ type: 'race:controls', simSpeed: 100 });
+      setPanelOpen(true);
+    } else {
+      setPanelOpen(false);
     }
-    setShowModeSelect(false);
+    setScreen('game');
   };
 
   useEffect(() => {
@@ -745,6 +751,7 @@ function EvoRaceApp() {
     setCombatLogVersion((v) => v + 1);
     setLeaderboardSoldiers([]);
     setFinishResult(null);
+    setScreen('menu');
   };
 
   const handleSelectSoldier = useCallback((id: number) => {
@@ -774,155 +781,168 @@ function EvoRaceApp() {
 
   useEffect(() => {
     if (typeof document === 'undefined') return;
-    if (!isAuthenticated || showModeSelect) {
+    if (!isAuthenticated || screen === 'menu') {
       document.body.dataset.state = 'title';
     } else if (finishResult) {
       document.body.dataset.state = 'gameover';
     } else {
       document.body.dataset.state = 'playing';
     }
-  }, [isAuthenticated, showModeSelect, finishResult]);
+  }, [isAuthenticated, screen, finishResult]);
 
+  // 1) Pantalla de Autenticación aislada (sin el juego detrás)
+  if (!isAuthenticated) {
+    return (
+      <div className="min-h-screen bg-[#06080D] text-slate-100 flex items-center justify-center p-4">
+        {!authChecked && (
+          <div className="text-xs font-mono text-slate-400">Verificando sesión...</div>
+        )}
+        <AuthModal
+          open={authChecked && !isAuthenticated}
+          onGoogleLogin={handleGoogleLogin}
+          onGuestLogin={handleGuestLogin}
+          loading={authLoading}
+          error={authError}
+        />
+        {toast && (
+          <div className="fixed bottom-4 left-1/2 -translate-x-1/2 z-50 bg-[#0F1420] border border-cyan-400/60 text-white px-4 py-2.5 rounded-lg text-xs font-semibold shadow-lg">
+            {toast}
+          </div>
+        )}
+      </div>
+    );
+  }
+
+  // 2) Pantalla de Menú Principal independiente (sin arena ni paneles de juego debajo)
+  if (screen === 'menu') {
+    return (
+      <>
+        <ModeSelectScreen
+          room={room}
+          myCredits={myCredits}
+          displayName={activeDisplayName}
+          isHostOrGlobal={isHostOrGlobal}
+          wsReady={wsReady}
+          onSelectMode={handleSelectMode}
+          onConfigRoom={(cfg) => {
+            soundManager.playUiClick();
+            sendWs({ type: 'room:config', ...cfg });
+          }}
+          onOpenRooms={() => {
+            soundManager.playUiClick();
+            setRoomsOpen(true);
+          }}
+          onOpenHistory={() => {
+            soundManager.playUiClick();
+            setHistoryOpen(true);
+          }}
+          onResumeBattle={() => {
+            soundManager.playUiClick();
+            setScreen('game');
+          }}
+          onClaimBonus={() => sendWs({ type: 'user:claim_bonus' })}
+          onLogout={handleLogout}
+        />
+
+        <div aria-live="polite" className="sr-only">
+          {toast || ''}
+        </div>
+        {toast && (
+          <div className="fixed bottom-4 left-1/2 -translate-x-1/2 z-50 bg-[#0F1420] border border-cyan-400/60 text-white px-4 py-2.5 rounded-lg text-xs font-semibold shadow-lg">
+            {toast}
+          </div>
+        )}
+
+        {room && (
+          <RoomsModal
+            open={roomsOpen}
+            onClose={() => setRoomsOpen(false)}
+            room={room}
+            onJoinRoom={(code) => sendWs({ type: 'room:join', roomCode: code })}
+            onCreatePrivateRoom={() => sendWs({ type: 'room:create' })}
+          />
+        )}
+
+        <HistoryModal
+          open={historyOpen}
+          onClose={() => setHistoryOpen(false)}
+          googleUid={firebaseUser?.uid || null}
+        />
+
+        <TrainingReportModal
+          report={trainingReportModal}
+          onClose={() => setTrainingReportModal(null)}
+          onRunAnother={(rounds) => {
+            setTrainingReportModal(null);
+            soundManager.unlock();
+            sendWs({ type: 'arena:start_training', targetRounds: rounds });
+            setPanelOpen(true);
+            setScreen('game');
+          }}
+        />
+      </>
+    );
+  }
+
+  // 3) Pantalla de Juego en Vivo (HUD compacto + Campo de batalla al 100% + Panel plegable opcional)
   return (
     <div className="min-h-screen lg:h-screen lg:overflow-hidden flex flex-col bg-[#06080D] text-slate-100 overflow-x-hidden">
-      {/* Barra Superior (3 Zonas · >=44px táctil) */}
-      <header className="min-h-[56px] border-b border-[#243044] bg-[#0B0F19] px-2.5 sm:px-5 flex items-center justify-between gap-2 sm:gap-4 shrink-0">
-        {/* Zona 1: Wordmark */}
-        <div className="flex items-center shrink-0">
-          <span className="font-display font-bold text-base sm:text-lg tracking-tight text-white whitespace-nowrap">
-            EvoRace Bet
-          </span>
-        </div>
-
-        {/* Zona 2: Navegación */}
-        <nav
-          aria-label="Navegación principal"
-          className="flex items-center gap-1 sm:gap-5 text-xs sm:text-sm font-semibold text-slate-300"
-        >
+      {/* HUD Superior Compacto de Partida */}
+      <header className="min-h-[54px] border-b border-[#243044] bg-[#0B0F19] px-2.5 sm:px-4 py-1.5 flex flex-wrap items-center justify-between gap-2 shrink-0">
+        {/* Izquierda: Volver al Menú + Telemetría en vivo */}
+        <div className="flex flex-wrap items-center gap-2 sm:gap-3 min-w-0">
           <button
             type="button"
             onClick={() => {
+              soundManager.playUiClick();
               setRoomsOpen(false);
               setHistoryOpen(false);
+              setScreen('menu');
             }}
-            className={`min-h-[44px] px-2 sm:px-2.5 hover:text-white transition-colors whitespace-nowrap shrink-0 text-white rounded-lg ${focusRing}`}
+            className={`min-h-[38px] px-2.5 rounded-lg bg-[#0F1420] hover:bg-slate-800 border border-[#243044] text-xs font-semibold text-slate-200 hover:text-white flex items-center gap-1.5 whitespace-nowrap ${focusRing}`}
           >
-            <span className="sm:hidden">Arena</span>
-            <span className="hidden sm:inline">Arena en Vivo</span>
+            <ArrowLeft className="w-3.5 h-3.5 text-cyan-400" aria-hidden="true" />
+            <span>Menú</span>
           </button>
-          <button
-            type="button"
-            onClick={() => setRoomsOpen(true)}
-            disabled={!room}
-            className={`min-h-[44px] px-2 sm:px-2.5 hover:text-white transition-colors whitespace-nowrap shrink-0 disabled:opacity-40 flex items-center gap-1.5 rounded-lg ${focusRing}`}
-          >
-            <Users className="w-4 h-4 text-cyan-400 hidden sm:inline" aria-hidden="true" />
-            Salas {room ? `(${room.roomCode})` : ''}
-          </button>
-          <button
-            type="button"
-            onClick={() => setShowModeSelect(true)}
-            disabled={room?.phase === 'RACING'}
-            title={room?.phase === 'RACING' ? 'Disponible al finalizar la ronda actual' : 'Cambiar submodo de arena'}
-            className={`min-h-[44px] px-2 sm:px-2.5 text-cyan-400 hover:text-cyan-300 disabled:opacity-40 transition-colors whitespace-nowrap shrink-0 rounded-lg ${focusRing}`}
-          >
-            Submodo
-          </button>
-        </nav>
 
-        {/* Zona 3: Saldo + Bono Diario + Cuenta */}
-        <div className="flex items-center gap-2.5 shrink-0">
-          {isAuthenticated && (
-            <>
-              <div className="text-right hidden sm:block">
-                <div className="text-xs font-mono font-bold tabular-nums text-amber-300">
-                  {myCredits.toLocaleString()} pts
-                </div>
-                <div className="text-[11px] text-slate-300 truncate max-w-[130px]">
-                  {activeDisplayName}
-                </div>
-              </div>
-
-              {myCredits === 0 && (
-                <button
-                  type="button"
-                  onClick={() => sendWs({ type: 'user:claim_bonus' })}
-                  className={`min-h-[44px] px-3 py-1.5 bg-emerald-400 hover:bg-emerald-300 text-slate-950 font-bold text-xs rounded-lg flex items-center gap-1.5 whitespace-nowrap shrink-0 ${focusRing}`}
-                >
-                  <Gift className="w-4 h-4" aria-hidden="true" />
-                  Bono +500
-                </button>
-              )}
-
-              <button
-                type="button"
-                onClick={handleLogout}
-                aria-label="Cambiar cuenta o cerrar sesión"
-                title="Cambiar cuenta o salir"
-                className={`min-h-[44px] min-w-[44px] flex items-center justify-center bg-[#0F1420] hover:bg-slate-800 border border-[#243044] rounded-lg text-slate-200 hover:text-white transition-colors shrink-0 ${focusRing}`}
+          {room && (
+            <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 text-xs">
+              <span className="font-display font-bold text-sm text-white">
+                {room.arenaMap.name}
+              </span>
+              <span
+                className={
+                  room.weather === 'wet'
+                    ? 'text-cyan-300 font-semibold hidden sm:inline'
+                    : 'text-amber-300 font-semibold hidden sm:inline'
+                }
               >
-                <LogOut className="w-4 h-4" />
-              </button>
-            </>
-          )}
-        </div>
-      </header>
-
-      {/* Barra de Telemetría Dedicada (Fuera del Mapa, Cero Obstrucción) */}
-      {room && (
-        <div
-          aria-label="Barra de telemetría de escenario y controles de vista"
-          className="border-b border-[#243044] bg-[#0F1420] px-3 sm:px-5 py-1.5 flex flex-wrap items-center justify-between gap-2.5 shrink-0"
-        >
-          <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs">
-            <span className="font-display font-bold text-sm text-white">
-              {room.arenaMap.name}
-            </span>
-            <span className="text-slate-600" aria-hidden="true">·</span>
-            <span className={room.weather === 'wet' ? 'text-cyan-300 font-semibold' : 'text-amber-300 font-semibold'}>
-              {room.weather === 'wet' ? 'Tormenta' : 'Despejado'}
-            </span>
-            <span className="text-slate-600" aria-hidden="true">·</span>
-            <span className="font-mono tabular-nums text-slate-200">
-              Gen {generation}
-            </span>
-            <span className="text-slate-600 hidden sm:inline" aria-hidden="true">·</span>
-            <span className="font-mono tabular-nums text-slate-300 hidden sm:inline">
-              Mut {mutationRate}%
-            </span>
-            <span className="text-slate-600" aria-hidden="true">·</span>
-            <span className="font-mono tabular-nums font-bold text-cyan-300">
-              {formattedTime}s
-            </span>
-            <span className="text-slate-600" aria-hidden="true">·</span>
-
-            <span className="inline-flex items-center gap-2 font-mono tabular-nums font-semibold">
-              {SQUAD_ROSTER.map((sq, idx) => (
-                <span key={sq.index} style={{ color: sq.color }}>
-                  {sq.code} {squadAliveCounts[idx]}/5
-                </span>
-              ))}
-            </span>
-            {room.trainingBatch?.active && (
-              <>
-                <span className="text-slate-600" aria-hidden="true">·</span>
+                {room.weather === 'wet' ? 'Tormenta' : 'Despejado'}
+              </span>
+              <span className="text-slate-600 hidden sm:inline" aria-hidden="true">·</span>
+              <span className="font-mono tabular-nums text-slate-300">Gen {generation}</span>
+              <span className="font-mono tabular-nums font-bold text-cyan-300">
+                {formattedTime}s
+              </span>
+              <span className="inline-flex items-center gap-2 font-mono tabular-nums font-semibold">
+                {SQUAD_ROSTER.map((sq, idx) => (
+                  <span key={sq.index} style={{ color: sq.color }}>
+                    {sq.code} {squadAliveCounts[idx]}/5
+                  </span>
+                ))}
+              </span>
+              {room.trainingBatch?.active && (
                 <span className="font-mono tabular-nums font-bold text-amber-300">
                   Lote {room.trainingBatch.completedRounds}/{room.trainingBatch.targetRounds}
                 </span>
-              </>
-            )}
-            {zoneRadius < 950 && (
-              <>
-                <span className="text-slate-600" aria-hidden="true">·</span>
+              )}
+              {zoneRadius < 950 && (
                 <span className="font-mono tabular-nums font-semibold text-rose-300">
                   Zona {zoneRadius}m
                 </span>
-              </>
-            )}
-            {focusedSoldier && (
-              <>
-                <span className="text-slate-600 hidden md:inline" aria-hidden="true">·</span>
-                <span className="hidden md:inline-flex items-center gap-1.5 font-mono tabular-nums text-slate-200">
+              )}
+              {focusedSoldier && (
+                <span className="hidden xl:inline-flex items-center gap-1.5 font-mono tabular-nums text-slate-200 pl-2 border-l border-[#243044]">
                   <span
                     className="w-2.5 h-2.5 rounded-sm inline-block"
                     style={{ backgroundColor: focusedSquadMeta?.color }}
@@ -936,162 +956,243 @@ function EvoRaceApp() {
                     {focusedSoldier.alive ? `${focusedSoldier.hp} HP` : 'KIA'}
                   </span>
                   {focusedSoldier.alive && (
-                    <>
-                      <span className="text-cyan-300">
-                        {focusedSoldier.reloading
-                          ? 'REC'
-                          : `${focusedSoldier.ammo}/${focusedSoldier.maxAmmo}`}
-                      </span>
-                      <span className="text-slate-400">{focusedSoldier.grenadesLeft}G</span>
-                      {focusedSoldier.stunned ? (
-                        <span className="text-cyan-300 font-bold">PEM</span>
-                      ) : focusedSoldier.jumping ? (
-                        <span className="text-emerald-300 font-bold">SALTO</span>
-                      ) : focusedSoldier.crouching ? (
-                        <span className="text-amber-300 font-bold">AGACHADO</span>
-                      ) : focusedSoldier.aiming ? (
-                        <span className="text-sky-300 font-bold">MIRA</span>
-                      ) : null}
-                    </>
-                  )}
-                  <span className="text-amber-300">{focusedSoldier.kills}B</span>
-                  {focusedSoldier.streak >= 2 && (
-                    <span
-                      className="text-rose-300 font-bold"
-                      title="Racha de bajas activa"
-                    >
-                      R{focusedSoldier.streak}
+                    <span className="text-cyan-300">
+                      {focusedSoldier.reloading
+                        ? 'REC'
+                        : `${focusedSoldier.ammo}/${focusedSoldier.maxAmmo}`}
                     </span>
                   )}
                 </span>
-              </>
-            )}
-          </div>
-
-          {/* Controles rápidos de Vista 2D/3D, Audio y Expansión de Mapa */}
-          <div className="flex items-center gap-2 shrink-0">
-            <div
-              role="group"
-              aria-label="Modo de visualización 2D o 3D"
-              className="flex items-center gap-0.5 bg-[#090D16] border border-[#243044] rounded-lg p-0.5"
-            >
-              <button
-                type="button"
-                aria-pressed={viewMode === '2d'}
-                onClick={() => {
-                  soundManager.playUiClick();
-                  setViewMode('2d');
-                }}
-                title="Mapa táctico 2D (tecla V)"
-                className={`min-h-[36px] px-2.5 rounded-md text-xs font-mono font-bold transition-colors ${focusRing} ${
-                  viewMode === '2d'
-                    ? 'bg-cyan-400 text-slate-950'
-                    : 'text-slate-300 hover:text-white'
-                }`}
-              >
-                2D
-              </button>
-              <button
-                type="button"
-                aria-pressed={viewMode === '3d'}
-                onClick={() => {
-                  soundManager.playUiClick();
-                  setViewMode('3d');
-                }}
-                title="Modelado 3D interactivo (tecla V)"
-                className={`min-h-[36px] px-2.5 rounded-md text-xs font-mono font-bold flex items-center gap-1 transition-colors ${focusRing} ${
-                  viewMode === '3d'
-                    ? 'bg-cyan-400 text-slate-950'
-                    : 'text-slate-300 hover:text-white'
-                }`}
-              >
-                <Box className="w-3.5 h-3.5" aria-hidden="true" />
-                3D
-              </button>
+              )}
             </div>
+          )}
+        </div>
 
+        {/* Derecha: Acción de Ronda, Vista 2D/3D, IA, Audio, Panel Táctico y Créditos */}
+        <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
+          {room?.phase === 'LOBBY' && isHostOrGlobal && !room.trainingBatch?.active && (
             <button
               type="button"
-              aria-pressed={showAiDebug}
+              onClick={() => {
+                soundManager.unlock();
+                sendWs({ type: 'race:start' });
+              }}
+              className={`min-h-[38px] px-3 rounded-lg bg-cyan-400 hover:bg-cyan-300 text-slate-950 font-display font-bold text-xs flex items-center gap-1.5 whitespace-nowrap ${focusRing}`}
+            >
+              <Play className="w-3.5 h-3.5 fill-current" aria-hidden="true" />
+              <span>Iniciar Combate</span>
+            </button>
+          )}
+
+          {room?.phase === 'FINISHED' && isHostOrGlobal && (
+            <button
+              type="button"
               onClick={() => {
                 soundManager.playUiClick();
-                setShowAiDebug((v) => !v);
+                sendWs({ type: 'race:next_round' });
               }}
-              title="Mostrar rutas A* y estado táctico de la IA"
-              className={`min-h-[36px] px-2.5 rounded-lg border text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap transition-colors ${focusRing} ${
-                showAiDebug
-                  ? 'bg-amber-400 text-slate-950 border-amber-300 font-bold'
-                  : 'bg-[#090D16] border-[#243044] text-slate-200 hover:text-white'
-              }`}
+              className={`min-h-[38px] px-3 rounded-lg bg-emerald-400 hover:bg-emerald-300 text-slate-950 font-display font-bold text-xs flex items-center gap-1.5 whitespace-nowrap ${focusRing}`}
             >
-              <Route className="w-3.5 h-3.5" aria-hidden="true" />
-              <span className="hidden sm:inline">Rutas e IA</span>
+              <RotateCcw className="w-3.5 h-3.5" aria-hidden="true" />
+              <span>Siguiente Ronda</span>
             </button>
+          )}
 
-            <div className="flex items-center gap-1.5 bg-[#090D16] border border-[#243044] rounded-lg px-1.5">
-              <button
-                type="button"
-                onClick={toggleMute}
-                aria-pressed={!audioMuted}
-                aria-label={audioMuted ? 'Activar audio procedural (tecla M)' : 'Silenciar audio procedural (tecla M)'}
-                title="Audio procedural (tecla M)"
-                className={`min-h-[40px] px-2 flex items-center gap-1.5 text-xs font-semibold rounded-md ${
-                  audioMuted ? 'text-slate-400' : 'text-cyan-300'
-                } ${focusRing}`}
-              >
-                {audioMuted ? (
-                  <VolumeX className="w-4 h-4" aria-hidden="true" />
-                ) : (
-                  <Volume2 className="w-4 h-4" aria-hidden="true" />
-                )}
-                <span className="hidden sm:inline">{audioMuted ? 'Silencio' : 'Audio'}</span>
-              </button>
-              <label htmlFor="audio-volume-slider" className="sr-only">
-                Volumen del simulador
-              </label>
-              <input
-                id="audio-volume-slider"
-                type="range"
-                min={0}
-                max={1}
-                step={0.05}
-                value={audioMuted ? 0 : audioVolume}
-                onChange={(e) => handleVolumeChange(Number(e.target.value))}
-                className={`w-16 accent-cyan-400 cursor-pointer hidden sm:block ${focusRing}`}
-              />
-            </div>
-
+          <div
+            role="group"
+            aria-label="Modo de visualización 2D o 3D"
+            className="flex items-center gap-0.5 bg-[#090D16] border border-[#243044] rounded-lg p-0.5"
+          >
             <button
               type="button"
-              onClick={() => setPanelOpen((v) => !v)}
-              aria-expanded={panelOpen}
-              aria-label={panelOpen ? 'Ocultar panel lateral para ampliar mapa (tecla P)' : 'Mostrar panel de apuestas y telemetría (tecla P)'}
-              title="Ampliar o contraer mapa (tecla P)"
-              className={`hidden lg:inline-flex min-h-[40px] px-3 py-1.5 bg-[#090D16] hover:bg-slate-800 border border-[#243044] rounded-lg text-xs font-semibold text-slate-200 items-center gap-1.5 whitespace-nowrap ${focusRing}`}
+              aria-pressed={viewMode === '2d'}
+              onClick={() => {
+                soundManager.playUiClick();
+                setViewMode('2d');
+              }}
+              title="Mapa táctico 2D (tecla V)"
+              className={`min-h-[34px] px-2 rounded-md text-xs font-mono font-bold transition-colors ${focusRing} ${
+                viewMode === '2d'
+                  ? 'bg-cyan-400 text-slate-950'
+                  : 'text-slate-300 hover:text-white'
+              }`}
             >
-              {panelOpen ? (
-                <>
-                  <PanelRightClose className="w-4 h-4 text-cyan-400" aria-hidden="true" />
-                  Ampliar mapa
-                </>
-              ) : (
-                <>
-                  <PanelRightOpen className="w-4 h-4 text-cyan-400" aria-hidden="true" />
-                  Mostrar panel
-                </>
-              )}
+              2D
+            </button>
+            <button
+              type="button"
+              aria-pressed={viewMode === '3d'}
+              onClick={() => {
+                soundManager.playUiClick();
+                setViewMode('3d');
+              }}
+              title="Modelado 3D interactivo (tecla V)"
+              className={`min-h-[34px] px-2 rounded-md text-xs font-mono font-bold flex items-center gap-1 transition-colors ${focusRing} ${
+                viewMode === '3d'
+                  ? 'bg-cyan-400 text-slate-950'
+                  : 'text-slate-300 hover:text-white'
+              }`}
+            >
+              <Box className="w-3.5 h-3.5" aria-hidden="true" />
+              3D
             </button>
           </div>
-        </div>
-      )}
 
-      {/* Escenario Principal (Mapa Grande sin Obstrucciones + Panel Plegable) */}
-      <main className="flex-1 min-h-0 flex flex-col lg:flex-row gap-3 p-2.5 sm:p-3.5 w-full lg:overflow-hidden">
+          <button
+            type="button"
+            aria-pressed={showAiDebug}
+            onClick={() => {
+              soundManager.playUiClick();
+              setShowAiDebug((v) => !v);
+            }}
+            title="Mostrar rutas A* y estado táctico de la IA"
+            className={`min-h-[38px] px-2.5 rounded-lg border text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap transition-colors ${focusRing} ${
+              showAiDebug
+                ? 'bg-amber-400 text-slate-950 border-amber-300 font-bold'
+                : 'bg-[#090D16] border-[#243044] text-slate-200 hover:text-white'
+            }`}
+          >
+            <Route className="w-3.5 h-3.5" aria-hidden="true" />
+            <span className="hidden md:inline">IA</span>
+          </button>
+
+          <div className="flex items-center gap-1 bg-[#090D16] border border-[#243044] rounded-lg px-1.5">
+            <button
+              type="button"
+              onClick={toggleMute}
+              aria-pressed={!audioMuted}
+              aria-label={audioMuted ? 'Activar audio procedural (tecla M)' : 'Silenciar audio procedural (tecla M)'}
+              title="Audio procedural (tecla M)"
+              className={`min-h-[36px] px-1.5 flex items-center gap-1 text-xs font-semibold rounded-md ${
+                audioMuted ? 'text-slate-400' : 'text-cyan-300'
+              } ${focusRing}`}
+            >
+              {audioMuted ? (
+                <VolumeX className="w-4 h-4" aria-hidden="true" />
+              ) : (
+                <Volume2 className="w-4 h-4" aria-hidden="true" />
+              )}
+            </button>
+            <label htmlFor="audio-volume-slider" className="sr-only">
+              Volumen del simulador
+            </label>
+            <input
+              id="audio-volume-slider"
+              type="range"
+              min={0}
+              max={1}
+              step={0.05}
+              value={audioMuted ? 0 : audioVolume}
+              onChange={(e) => handleVolumeChange(Number(e.target.value))}
+              className={`w-14 accent-cyan-400 cursor-pointer hidden md:block ${focusRing}`}
+            />
+          </div>
+
+          <button
+            type="button"
+            onClick={() => setPanelOpen((v) => !v)}
+            aria-expanded={panelOpen}
+            aria-label={panelOpen ? 'Ocultar panel de apuestas (tecla P)' : 'Mostrar panel de apuestas y telemetría (tecla P)'}
+            title="Panel de apuestas y estadísticas (tecla P)"
+            className={`min-h-[38px] px-2.5 rounded-lg border text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap ${focusRing} ${
+              panelOpen
+                ? 'bg-cyan-500/20 border-cyan-400 text-cyan-200'
+                : 'bg-[#090D16] hover:bg-slate-800 border-[#243044] text-slate-200'
+            }`}
+          >
+            {panelOpen ? (
+              <PanelRightClose className="w-4 h-4 text-cyan-400" aria-hidden="true" />
+            ) : (
+              <PanelRightOpen className="w-4 h-4 text-cyan-400" aria-hidden="true" />
+            )}
+            <span className="hidden sm:inline">Apuestas</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setRoomsOpen(true)}
+            disabled={!room}
+            title="Salas multijugador"
+            className={`min-h-[38px] px-2.5 rounded-lg bg-[#090D16] hover:bg-slate-800 border border-[#243044] text-xs font-mono font-bold tabular-nums text-amber-300 hidden sm:flex items-center gap-1.5 ${focusRing}`}
+          >
+            <Users className="w-3.5 h-3.5 text-cyan-400" aria-hidden="true" />
+            <span>{myCredits.toLocaleString()} pts</span>
+          </button>
+
+          {myCredits === 0 && (
+            <button
+              type="button"
+              onClick={() => sendWs({ type: 'user:claim_bonus' })}
+              className={`min-h-[38px] px-2.5 bg-emerald-400 hover:bg-emerald-300 text-slate-950 font-bold text-xs rounded-lg flex items-center gap-1 whitespace-nowrap ${focusRing}`}
+            >
+              <Gift className="w-3.5 h-3.5" aria-hidden="true" />
+              +500
+            </button>
+          )}
+        </div>
+      </header>
+
+      {/* Escenario Principal (Campo de Batalla al 100% + Panel Plegable Opcional) */}
+      <main className="flex-1 min-h-0 flex flex-col lg:flex-row gap-3 p-2 sm:p-3 w-full lg:overflow-hidden relative">
         {/* Escenario Canvas 2D / 3D */}
         <section
           aria-label={`Arena táctica de combate ${viewMode.toUpperCase()}`}
-          className="flex-1 min-h-[360px] sm:min-h-[460px] lg:min-h-0 lg:h-full flex flex-col"
+          className="flex-1 min-h-[380px] sm:min-h-[500px] lg:min-h-0 lg:h-full flex flex-col relative"
         >
+          {/* Barra compacta de apuesta rápida antes de iniciar combate cuando el panel lateral está cerrado */}
+          {room?.phase === 'LOBBY' && !panelOpen && !room.trainingBatch?.active && (
+            <div className="absolute top-3 left-1/2 -translate-x-1/2 z-10 bg-[#0B0F19]/95 border border-[#243044] rounded-xl px-3 py-1.5 flex flex-wrap items-center justify-center gap-2 shadow-lg max-w-[96%]">
+              <span className="text-[11px] font-semibold text-slate-300 hidden sm:inline">
+                Apuesta rápida:
+              </span>
+              <div className="flex items-center gap-1">
+                {SQUAD_ROSTER.map((sq) => {
+                  const sel = selectedSquadId === sq.index;
+                  return (
+                    <button
+                      key={sq.index}
+                      type="button"
+                      onClick={() => handleSelectSquad(sq.index)}
+                      className={`min-h-[30px] px-2 rounded-md text-[11px] font-mono font-bold border transition-colors ${focusRing} ${
+                        sel
+                          ? 'bg-slate-800 border-cyan-400 text-white'
+                          : 'bg-[#090D16] border-[#243044] text-slate-300 hover:text-white'
+                      }`}
+                    >
+                      <span
+                        className="inline-block w-2 h-2 rounded-full mr-1"
+                        style={{ backgroundColor: sq.color }}
+                        aria-hidden="true"
+                      />
+                      {sq.code}
+                    </button>
+                  );
+                })}
+              </div>
+              <div className="flex items-center gap-1">
+                {[50, 100, 250].map((amt) => (
+                  <button
+                    key={amt}
+                    type="button"
+                    disabled={myCredits + (myBet?.amount || 0) < amt}
+                    onClick={() => {
+                      soundManager.playBetConfirm();
+                      sendWs({ type: 'bet:place', carIndex: selectedSquadId, amount: amt });
+                    }}
+                    className={`min-h-[30px] px-2 rounded-md bg-amber-400/15 hover:bg-amber-400/25 border border-amber-400/40 text-amber-300 text-[11px] font-mono font-bold disabled:opacity-40 ${focusRing}`}
+                  >
+                    {amt}
+                  </button>
+                ))}
+              </div>
+              {myBet && (
+                <span className="text-[11px] font-mono font-bold text-amber-300">
+                  {SQUAD_ROSTER[myBet.carIndex]?.code}: {myBet.amount}
+                </span>
+              )}
+            </div>
+          )}
+
           {room ? (
             viewMode === '3d' ? (
               <Arena3DCanvas
@@ -1140,13 +1241,11 @@ function EvoRaceApp() {
           )}
         </section>
 
-        {/* Columna Lateral Plegable (Apuestas + Telemetría) */}
-        {room && (
+        {/* Columna Lateral Plegable (Apuestas + Telemetría, oculta por defecto en combate) */}
+        {room && panelOpen && (
           <aside
             aria-label="Apuestas y clasificación"
-            className={`w-full lg:w-[380px] shrink-0 flex flex-col gap-3 lg:h-full lg:overflow-y-auto lg:pr-1 transition-opacity duration-200 ${
-              panelOpen ? 'flex' : 'flex lg:hidden'
-            }`}
+            className="w-full lg:w-[380px] shrink-0 flex flex-col gap-3 lg:h-full lg:overflow-y-auto lg:pr-1"
           >
             {/* Selector táctil móvil vertical */}
             <div
@@ -1327,10 +1426,6 @@ function EvoRaceApp() {
           sendWs({ type: 'arena:start_training', targetRounds: rounds });
         }}
       />
-
-      {showModeSelect && isAuthenticated && (
-        <ModeSelectScreen onSelectMode={handleSelectMode} />
-      )}
     </div>
   );
 }

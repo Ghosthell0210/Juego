@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import * as THREE from 'three';
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
 import { Clapperboard, Compass, Eye, FlipHorizontal2, RotateCcw, Video } from 'lucide-react';
@@ -252,9 +252,22 @@ export const Arena3DCanvas: React.FC<Arena3DCanvasProps> = ({
     return () => window.removeEventListener('keydown', onKeyDown);
   }, []);
 
+  const arenaMapRef = useRef(arenaMap);
+  arenaMapRef.current = arenaMap;
+  const squadsMetaRef = useRef(squadsMeta);
+  squadsMetaRef.current = squadsMeta;
+
+  const sceneVersionKey = useMemo(() => {
+    const obsKey = arenaMap.obstacles.map((o) => `${o.id},${o.x},${o.y},${o.w},${o.h}`).join(';');
+    const sqKey = squadsMeta.map((s) => `${s.index}:${s.color}`).join(',');
+    return `${arenaMap.key}|${arenaMap.seed}|${arenaMap.width}x${arenaMap.height}|${weather}|${obsKey}|${sqKey}`;
+  }, [arenaMap, weather, squadsMeta]);
+
   useEffect(() => {
     const container = mountRef.current;
     if (!container) return;
+    const arenaMap = arenaMapRef.current;
+    const squadsMeta = squadsMetaRef.current;
 
     const isSoftwareGl = detectSoftwareWebGL();
     const { renderer, envRT, envTex } = createStudioRenderer(container, isSoftwareGl);
@@ -630,16 +643,46 @@ export const Arena3DCanvas: React.FC<Arena3DCanvasProps> = ({
     scene.add(aiPathLines);
     const squadColors3D = squadsMeta.map((sq) => new THREE.Color(sq.color));
 
-    // Projectile Mesh Pool
+    // Realistic Ballistic Projectile Pool (FMJ Copper Bullet Core + Subtle Aerodynamic Tracer Wake)
     const projGroup = new THREE.Group();
     scene.add(projGroup);
-    const bulletGeo = new THREE.BoxGeometry(0.6, 0.08, 0.08);
-    const sniperGeo = new THREE.BoxGeometry(1.4, 0.1, 0.1);
-    const droneBoltGeo = new THREE.BoxGeometry(0.75, 0.1, 0.1);
+    const bulletSlugGeo = new THREE.LatheGeometry(
+      [
+        new THREE.Vector2(0.0, 0.0),
+        new THREE.Vector2(0.022, 0.015),
+        new THREE.Vector2(0.024, 0.075),
+        new THREE.Vector2(0.016, 0.125),
+        new THREE.Vector2(0.0, 0.165),
+      ],
+      8
+    );
+    bulletSlugGeo.rotateZ(-Math.PI / 2);
+    const tracerWakeGeo = new THREE.CylinderGeometry(0.004, 0.018, 1.0, 6);
+    tracerWakeGeo.rotateZ(-Math.PI / 2);
+    tracerWakeGeo.translate(-0.52, 0, 0);
     const grenadeGeo = new THREE.SphereGeometry(0.24, 10, 8);
-    const bulletMat = new THREE.MeshBasicMaterial({ color: 0xfde047 });
-    const sniperMat = new THREE.MeshBasicMaterial({ color: 0xfef9c3 });
-    const droneBoltMat = new THREE.MeshBasicMaterial({ color: 0x22d3ee });
+
+    const copperBulletMat = new THREE.MeshStandardMaterial({
+      color: 0xe0913c,
+      emissive: 0x6b3a0c,
+      emissiveIntensity: 0.35,
+      metalness: 0.88,
+      roughness: 0.24,
+    });
+    const wakeBulletMat = new THREE.MeshBasicMaterial({
+      color: 0xffd28a,
+      transparent: true,
+      opacity: 0.34,
+      depthWrite: false,
+      blending: THREE.AdditiveBlending,
+    });
+    const wakeSniperMat = new THREE.MeshBasicMaterial({
+      color: 0xffe9b5,
+      transparent: true,
+      opacity: 0.46,
+      depthWrite: false,
+      blending: THREE.AdditiveBlending,
+    });
     const fragGrenadeMat = new THREE.MeshStandardMaterial({
       color: 0x3f6212,
       emissive: 0xef4444,
@@ -656,13 +699,42 @@ export const Arena3DCanvas: React.FC<Arena3DCanvasProps> = ({
       emissiveIntensity: 0.65,
     });
 
-    const projPool: THREE.Mesh[] = [];
+    const projPool: { root: THREE.Group; core: THREE.Mesh; wake: THREE.Mesh }[] = [];
     for (let i = 0; i < 72; i++) {
-      const m = new THREE.Mesh(bulletGeo, bulletMat);
-      m.visible = false;
-      projGroup.add(m);
-      projPool.push(m);
+      const root = new THREE.Group();
+      const core = new THREE.Mesh(bulletSlugGeo, copperBulletMat);
+      const wake = new THREE.Mesh(tracerWakeGeo, wakeBulletMat);
+      root.add(core, wake);
+      root.visible = false;
+      projGroup.add(root);
+      projPool.push({ root, core, wake });
     }
+
+    // Pooled gunpowder muzzle smoke puffs (non-laser firearm firing smoke)
+    const gunSmokeGeo = new THREE.SphereGeometry(0.14, 8, 6);
+    const gunSmokePool: {
+      mesh: THREE.Mesh;
+      mat: THREE.MeshBasicMaterial;
+      vx: number;
+      vy: number;
+      vz: number;
+      life: number;
+      maxLife: number;
+    }[] = [];
+    for (let i = 0; i < 42; i++) {
+      const mat = new THREE.MeshBasicMaterial({
+        color: 0x9ca3af,
+        transparent: true,
+        opacity: 0.3,
+        depthWrite: false,
+      });
+      const mesh = new THREE.Mesh(gunSmokeGeo, mat);
+      mesh.visible = false;
+      scene.add(mesh);
+      gunSmokePool.push({ mesh, mat, vx: 0, vy: 0, vz: 0, life: 0, maxLife: 0.55 });
+    }
+    let gunSmokeCursor = 0;
+    const lastSmokeAt = new Float64Array(15);
 
     // 3D Killstreak Drones Pool
     const dronePool: DroneRig3D[] = [];
@@ -894,6 +966,8 @@ export const Arena3DCanvas: React.FC<Arena3DCanvasProps> = ({
     let lastDestroyedTail = -1;
     const destroyedLookup = new Set<number>();
     let lastResetSeen = resetCamTriggerRef.current;
+    let prevCamMode: ArenaCameraView3D | null = null;
+    let prevFollowTargetId = -1;
     let lastTime = performance.now();
     let frameId = 0;
     let disposed = false;
@@ -972,7 +1046,6 @@ export const Arena3DCanvas: React.FC<Arena3DCanvasProps> = ({
           const jumpY = zVal * WORLD_SCALE * 1.4;
           const c = st.crouch;
 
-          rig.opticBeam.visible = s.aiming && !s.reloading && !s.stunned;
           rig.reloadRing.visible = s.reloading;
           if (s.reloading) {
             rig.reloadRing.rotation.z = now * 0.008;
@@ -981,6 +1054,32 @@ export const Arena3DCanvas: React.FC<Arena3DCanvasProps> = ({
           rig.stunRing.visible = s.stunned;
           if (s.stunned) {
             rig.stunRing.scale.setScalar(0.92 + Math.sin(now * 0.02) * 0.14);
+          }
+
+          if (s.firing) {
+            rig.muzzleFlash.rotation.x = Math.random() * Math.PI * 2;
+            if (now - lastSmokeAt[s.id] > 85) {
+              lastSmokeAt[s.id] = now;
+              const cosF = Math.cos(st.angle);
+              const sinF = Math.sin(st.angle);
+              const muzReach = s.role === 'sniper' ? 1.18 : s.role === 'assault' ? 0.96 : 0.84;
+              const smY = jumpY + THREE.MathUtils.lerp(1.36, 1.0, c);
+              const sm = gunSmokePool[gunSmokeCursor];
+              gunSmokeCursor = (gunSmokeCursor + 1) % gunSmokePool.length;
+              sm.mesh.position.set(
+                st.x + cosF * muzReach,
+                smY,
+                st.z + sinF * muzReach
+              );
+              sm.mesh.scale.setScalar(s.role === 'sniper' ? 1.35 : 0.9);
+              sm.mat.opacity = s.role === 'sniper' ? 0.36 : 0.26;
+              sm.vx = cosF * (1.2 + Math.random() * 0.8) + (Math.random() - 0.5) * 0.5;
+              sm.vy = 0.75 + Math.random() * 0.65;
+              sm.vz = sinF * (1.2 + Math.random() * 0.8) + (Math.random() - 0.5) * 0.5;
+              sm.maxLife = s.role === 'sniper' ? 0.7 : 0.5;
+              sm.life = sm.maxLife;
+              sm.mesh.visible = true;
+            }
           }
 
           // Eject spinning brass shell casings when firing
@@ -1011,19 +1110,19 @@ export const Arena3DCanvas: React.FC<Arena3DCanvasProps> = ({
           rig.healRing.visible = s.healing;
           if (rig.flashlightCone) rig.flashlightCone.visible = true;
           const camDist = camera.position.distanceTo(rig.root.position);
-          const hideNearFollow = camModeRef.current === 'follow' && camDist < 3.9;
+          const hideNearFollow =
+            camModeRef.current === 'follow' &&
+            (s.id === focusedIdRef.current || camDist < 7.0);
           rig.hpBarGroup.visible = !hideNearFollow;
           if (!hideNearFollow) {
             rig.hpBarGroup.position.y = jumpY + THREE.MathUtils.lerp(2.18, 1.78, c);
             const tagScale = camModeRef.current === 'follow'
-              ? Math.max(0.85, Math.min(1.5, camDist / 12))
-              : Math.max(1.15, Math.min(2.15, camDist / 22));
+              ? Math.max(0.45, Math.min(1.15, camDist / 18))
+              : Math.max(1.05, Math.min(2.05, camDist / 22));
             rig.hpBarGroup.scale.setScalar(tagScale);
             const hpPct = Math.max(0.02, Math.min(1, s.hp / Math.max(1, s.maxHp)));
             rig.hpFill.scale.x = hpPct;
             rig.hpFill.position.x = -(1 - hpPct) * 0.29;
-            // Align HP bar strictly parallel to screen (compensating parent root yaw)
-            rig.hpBarGroup.quaternion.copy(rig.root.quaternion).invert().multiply(camera.quaternion);
           }
 
           if (st.lastAliveTint !== true) {
@@ -1090,7 +1189,6 @@ export const Arena3DCanvas: React.FC<Arena3DCanvasProps> = ({
           stepRagdollRig(rig, st, dt, obstacleBoxes3D, destroyedLookup, arenaHalfW, arenaHalfH);
 
           rig.muzzleFlash.visible = false;
-          rig.opticBeam.visible = false;
           rig.reloadRing.visible = false;
           rig.stunRing.visible = false;
           rig.focusRing.visible = false;
@@ -1179,42 +1277,43 @@ export const Arena3DCanvas: React.FC<Arena3DCanvasProps> = ({
         }
       }
 
-      // Projectiles
+      // Realistic Ballistic Projectiles (FMJ Copper Bullets + Subtle Air-Wake + Grenades)
       const projs = projectilesRef.current;
       for (let i = 0; i < projPool.length; i++) {
-        const m = projPool[i];
+        const slot = projPool[i];
         if (i >= projs.length) {
-          m.visible = false;
+          slot.root.visible = false;
           continue;
         }
         const p = projs[i];
-        m.visible = true;
+        slot.root.visible = true;
         const px = to3DX(p.x, arenaMap.width);
         const pz = to3DZ(p.y, arenaMap.height);
-        m.position.set(px, p.kind === 'grenade' ? 0.55 : p.kind === 'drone' ? 1.85 : 0.96, pz);
+        slot.root.position.set(px, p.kind === 'grenade' ? 0.55 : p.kind === 'drone' ? 1.85 : 1.04, pz);
 
         if (p.kind === 'grenade') {
-          if (m.geometry !== grenadeGeo) m.geometry = grenadeGeo;
+          if (slot.core.geometry !== grenadeGeo) slot.core.geometry = grenadeGeo;
           const gMat =
             p.grenadeType === 'emp'
               ? empGrenadeMat
               : p.grenadeType === 'smoke'
               ? smokeGrenadeMat
               : fragGrenadeMat;
-          if (m.material !== gMat) m.material = gMat;
-          m.rotation.set(now * 0.01, now * 0.015, 0);
-        } else if (p.kind === 'sniper') {
-          if (m.geometry !== sniperGeo) m.geometry = sniperGeo;
-          if (m.material !== sniperMat) m.material = sniperMat;
-          m.rotation.set(0, -Math.atan2(p.vy, p.vx), 0);
-        } else if (p.kind === 'drone') {
-          if (m.geometry !== droneBoltGeo) m.geometry = droneBoltGeo;
-          if (m.material !== droneBoltMat) m.material = droneBoltMat;
-          m.rotation.set(0, -Math.atan2(p.vy, p.vx), 0);
+          if (slot.core.material !== gMat) slot.core.material = gMat;
+          slot.core.scale.setScalar(1);
+          slot.wake.visible = false;
+          slot.root.rotation.set(now * 0.01, now * 0.015, 0);
         } else {
-          if (m.geometry !== bulletGeo) m.geometry = bulletGeo;
-          if (m.material !== bulletMat) m.material = bulletMat;
-          m.rotation.set(0, -Math.atan2(p.vy, p.vx), 0);
+          if (slot.core.geometry !== bulletSlugGeo) slot.core.geometry = bulletSlugGeo;
+          if (slot.core.material !== copperBulletMat) slot.core.material = copperBulletMat;
+          const isSniper = p.kind === 'sniper';
+          const isDrone = p.kind === 'drone';
+          slot.core.scale.setScalar(isSniper ? 1.45 : isDrone ? 0.95 : 1.1);
+          slot.wake.visible = true;
+          const targetWakeMat = isSniper ? wakeSniperMat : wakeBulletMat;
+          if (slot.wake.material !== targetWakeMat) slot.wake.material = targetWakeMat;
+          slot.wake.scale.set(isSniper ? 1.25 : isDrone ? 0.5 : 0.62, isSniper ? 1.15 : 0.8, isSniper ? 1.15 : 0.8);
+          slot.root.rotation.set(0, -Math.atan2(p.vy, p.vx), 0);
         }
       }
 
@@ -1485,6 +1584,25 @@ export const Arena3DCanvas: React.FC<Arena3DCanvasProps> = ({
         cs.mesh.rotation.z += cs.wz * dt;
       }
 
+      // Update drifting gunpowder muzzle smoke puffs
+      for (let i = 0; i < gunSmokePool.length; i++) {
+        const sm = gunSmokePool[i];
+        if (sm.life <= 0) continue;
+        sm.life -= dt;
+        if (sm.life <= 0) {
+          sm.mesh.visible = false;
+          continue;
+        }
+        const prog = 1 - sm.life / sm.maxLife;
+        sm.mesh.position.x += sm.vx * dt;
+        sm.mesh.position.y += sm.vy * dt;
+        sm.mesh.position.z += sm.vz * dt;
+        sm.vx *= Math.exp(-3.2 * dt);
+        sm.vz *= Math.exp(-3.2 * dt);
+        sm.mesh.scale.setScalar(0.85 + prog * 2.1);
+        sm.mat.opacity = Math.max(0, (1 - prog) * 0.28);
+      }
+
       // Update impact sparks
       for (let i = 0; i < sparkPool.length; i++) {
         const sp = sparkPool[i];
@@ -1569,6 +1687,8 @@ export const Arena3DCanvas: React.FC<Arena3DCanvasProps> = ({
       // Tactical Multi-Mode Camera System + Spring-Arm Obstacle Avoidance + Trauma Shake
       camTrauma = Math.max(0, camTrauma - dt * 1.85);
       const mode = camModeRef.current;
+      const modeChanged = mode !== prevCamMode;
+      prevCamMode = mode;
       let targetFov = 50;
 
       if (mode === 'follow') {
@@ -1614,7 +1734,7 @@ export const Arena3DCanvas: React.FC<Arena3DCanvasProps> = ({
             0.4
           );
           const armRate = clearT < armFraction ? 22 : 4.8;
-          armFraction = THREE.MathUtils.damp(armFraction, clearT, armRate, dt);
+          armFraction = modeChanged ? clearT : THREE.MathUtils.damp(armFraction, clearT, armRate, dt);
           _camGoal.lerpVectors(_pivotPos, _camGoal, armFraction);
           if (_camGoal.y < 0.72) _camGoal.y = 0.72;
 
@@ -1624,20 +1744,28 @@ export const Arena3DCanvas: React.FC<Arena3DCanvasProps> = ({
             cz + sinA * (isAim ? 5.6 : 4.1) + cosA * (sideOff * 0.14)
           );
 
-          const posRate = clearT < 0.95 ? 16 : 8.5;
-          camera.position.x = THREE.MathUtils.damp(camera.position.x, _camGoal.x, posRate, dt);
-          camera.position.y = THREE.MathUtils.damp(camera.position.y, _camGoal.y, posRate, dt);
-          camera.position.z = THREE.MathUtils.damp(camera.position.z, _camGoal.z, posRate, dt);
+          const followTargetChanged = target.id !== prevFollowTargetId;
+          prevFollowTargetId = target.id;
+          if (modeChanged || followTargetChanged || camera.position.distanceTo(_camGoal) > 14) {
+            camera.position.copy(_camGoal);
+            controls.target.copy(_targetGoal);
+          } else {
+            const posRate = clearT < 0.95 ? 16 : 8.5;
+            camera.position.x = THREE.MathUtils.damp(camera.position.x, _camGoal.x, posRate, dt);
+            camera.position.y = THREE.MathUtils.damp(camera.position.y, _camGoal.y, posRate, dt);
+            camera.position.z = THREE.MathUtils.damp(camera.position.z, _camGoal.z, posRate, dt);
 
-          controls.target.x = THREE.MathUtils.damp(controls.target.x, _targetGoal.x, 10, dt);
-          controls.target.y = THREE.MathUtils.damp(controls.target.y, _targetGoal.y, 10, dt);
-          controls.target.z = THREE.MathUtils.damp(controls.target.z, _targetGoal.z, 10, dt);
+            controls.target.x = THREE.MathUtils.damp(controls.target.x, _targetGoal.x, 10, dt);
+            controls.target.y = THREE.MathUtils.damp(controls.target.y, _targetGoal.y, 10, dt);
+            controls.target.z = THREE.MathUtils.damp(controls.target.z, _targetGoal.z, 10, dt);
+          }
 
           targetFov = isAim ? (target.role === 'sniper' ? 32 : 39) : 50;
           controls.enabled = false;
           camera.lookAt(controls.target);
         }
       } else if (mode === 'action') {
+        prevFollowTargetId = -1;
         // Smart broadcast director camera: tracks blasts, kills, or hottest active firefight
         let focusX = actionFocusX;
         let focusZ = actionFocusZ;
@@ -1706,6 +1834,7 @@ export const Arena3DCanvas: React.FC<Arena3DCanvasProps> = ({
         controls.enabled = false;
         camera.lookAt(controls.target);
       } else if (mode === 'tactical') {
+        prevFollowTargetId = -1;
         // Elevated angled broadcast overview drifting gently toward squad center of mass
         let sumX = 0;
         let sumZ = 0;
@@ -1732,7 +1861,12 @@ export const Arena3DCanvas: React.FC<Arena3DCanvasProps> = ({
         controls.enabled = false;
         camera.lookAt(controls.target);
       } else {
+        prevFollowTargetId = -1;
         armFraction = 1.0;
+        if (modeChanged) {
+          camera.position.set(0, 44, 48);
+          controls.target.set(0, 0.8, 0);
+        }
         controls.enabled = true;
         controls.update();
       }
@@ -1752,6 +1886,14 @@ export const Arena3DCanvas: React.FC<Arena3DCanvasProps> = ({
         camera.rotation.x += Math.sin(now * 0.047) * amp * shake;
         camera.rotation.y += Math.cos(now * 0.053) * amp * shake;
         camera.rotation.z += Math.sin(now * 0.061) * amp * 0.65 * shake;
+      }
+
+      // Align visible HP bars strictly parallel to screen after camera moves
+      for (let i = 0; i < soldierRigs.length; i++) {
+        const rig = soldierRigs[i];
+        if (rig.hpBarGroup.visible) {
+          rig.hpBarGroup.quaternion.copy(rig.root.quaternion).invert().multiply(camera.quaternion);
+        }
       }
 
       renderer.render(scene, camera);
@@ -1785,6 +1927,10 @@ export const Arena3DCanvas: React.FC<Arena3DCanvasProps> = ({
         scene.remove(p.mesh);
         p.mat.dispose();
       }
+      for (const sm of gunSmokePool) {
+        scene.remove(sm.mesh);
+        sm.mat.dispose();
+      }
       disposeThreeHierarchy(scene);
       soldierShared.dispose();
       soldierPBR.dispose();
@@ -1805,18 +1951,18 @@ export const Arena3DCanvas: React.FC<Arena3DCanvasProps> = ({
       casingMat.dispose();
       sparkGeo.dispose();
       sparkMat.dispose();
+      gunSmokeGeo.dispose();
       aiPathGeo.dispose();
       expGeo.dispose();
       ringPulseGeo.dispose();
       airstrikeLaneGeo.dispose();
       smokeCloudGeo.dispose();
-      bulletGeo.dispose();
-      sniperGeo.dispose();
-      droneBoltGeo.dispose();
+      bulletSlugGeo.dispose();
+      tracerWakeGeo.dispose();
       grenadeGeo.dispose();
-      bulletMat.dispose();
-      sniperMat.dispose();
-      droneBoltMat.dispose();
+      copperBulletMat.dispose();
+      wakeBulletMat.dispose();
+      wakeSniperMat.dispose();
       fragGrenadeMat.dispose();
       empGrenadeMat.dispose();
       smokeGrenadeMat.dispose();
@@ -1826,7 +1972,7 @@ export const Arena3DCanvas: React.FC<Arena3DCanvasProps> = ({
         container.removeChild(renderer.domElement);
       }
     };
-  }, [arenaMap, weather, squadsMeta, soldiersRef, projectilesRef, smokeCloudsRef, dronesRef, airstrikesRef, destroyedObstaclesRef, arenaEventsRef, zoneRadiusRef]);
+  }, [sceneVersionKey, soldiersRef, projectilesRef, smokeCloudsRef, dronesRef, airstrikesRef, destroyedObstaclesRef, arenaEventsRef, zoneRadiusRef]);
 
   return (
     <div className="relative flex-1 w-full min-h-[360px] bg-[#06080D] rounded-xl border border-[#243044] overflow-hidden select-none">
