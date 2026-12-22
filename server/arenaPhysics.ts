@@ -2016,7 +2016,9 @@ export class ArenaPhysicsEngine {
               nextY >= z.y - gRad &&
               nextY <= z.y + z.h + gRad;
             if (!prevInside && nextInside) {
-              const targetZ = getMapElevationAt(this.map, nextX, nextY) + 3;
+              const sampleX = Math.max(z.x + 1, Math.min(z.x + z.w - 1, nextX));
+              const sampleY = Math.max(z.y + 1, Math.min(z.y + z.h - 1, nextY));
+              const targetZ = getMapElevationAt(this.map, sampleX, sampleY) + 3;
               const prevZ = approxFloorZ;
               if (targetZ - prevZ > 8 && p.z < targetZ - 1.5) {
                 const penL = Math.abs(nextX - z.x);

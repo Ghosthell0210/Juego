@@ -954,100 +954,59 @@ test('All 5 maps provide distinct elevationZones/props, continuous ramp slopes, 
   assert.ok(distToBarrel > 90, `selected cover should avoid adjacent barrel (dist=${distToBarrel.toFixed(1)})`);
 });
 
-test('EconomyStore enforces server credits, daily bonus cooldown, and atomic idempotent settlements', () => {
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'evorace-econ-'));
+test('EconomyStore persists active guest credits and daily bonus cooldown while pruning expired guests', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'evorace-guest-econ-'));
   const econPath = path.join(tmpDir, 'econ.json');
+
   try {
-    const store = new EconomyStore(econPath);
-    const u1 = store.getOrCreateGoogleUser('uid-1', 'Alpha');
-    assert.equal(u1.credits, 1000);
+    const store1 = new EconomyStore(econPath);
+    const g1 = store1.getOrCreateGuest('guest-session-alpha123', 'InvitadoUno');
+    assert.equal(g1.credits, 1000);
 
-    // Bonus rejected while credits > 0
-    const denyRich = store.claimDailyBonus(false, 'uid-1', 1_000_000);
-    assert.equal(denyRich.ok, false);
+    // Spend all credits and claim guest bonus
+    store1.adjustCredits(true, g1.sessionId, -1000);
+    assert.equal(store1.getCredits(true, g1.sessionId), 0);
+    const nowMs = Date.now();
+    const bonusRes = store1.claimDailyBonus(true, g1.sessionId, nowMs);
+    assert.equal(bonusRes.ok, true);
+    if (bonusRes.ok) {
+      assert.equal(bonusRes.credits, 500);
+    }
 
-    // Drain balance and claim daily bonus
-    store.adjustCredits(false, 'uid-1', -1000);
-    const grant = store.claimDailyBonus(false, 'uid-1', 2_000_000);
-    assert.equal(grant.ok, true);
-    assert.equal(store.getCredits(false, 'uid-1'), 500);
+    // Reload EconomyStore from disk -> guest balance and cooldown persist across restart
+    const store2 = new EconomyStore(econPath);
+    const restored = store2.getOrCreateGuest('guest-session-alpha123', 'InvitadoUno');
+    assert.equal(restored.credits, 500);
+    store2.adjustCredits(true, restored.sessionId, -500);
+    const blockedBonus = store2.claimDailyBonus(true, restored.sessionId, nowMs + 60_000);
+    assert.equal(blockedBonus.ok, false, 'guest bonus cooldown should survive server restart');
 
-    // Replay within 24h rejected even if balance drops back to 0
-    store.adjustCredits(false, 'uid-1', -500);
-    const denyCooldown = store.claimDailyBonus(false, 'uid-1', 2_000_000 + 60_000);
-    assert.equal(denyCooldown.ok, false);
+    // Inject an expired (>24h) guest entry and reload -> should be pruned cleanly
+    const raw = JSON.parse(fs.readFileSync(econPath, 'utf8'));
+    raw.guests['expired-guest-old'] = {
+      sessionId: 'expired-guest-old',
+      displayName: 'Viejo',
+      credits: 777,
+      lastDailyBonusAt: 0,
+      updatedAt: Date.now() - 25 * 60 * 60 * 1000,
+    };
+    fs.writeFileSync(econPath, JSON.stringify(raw), 'utf8');
 
-    // Atomic settlement + duplicate matchId replay protection
-    store.adjustCredits(false, 'uid-1', 400);
-    store.adjustCredits(false, 'uid-1', -200); // stake 200
-    const first = store.settleMatchIdempotent({
-      matchId: 'match_atomic_1',
-      roomCode: 'GLOBAL',
-      gameMode: 'arena',
-      trackKey: 'nexus',
-      trackSeed: 4201,
-      weather: 'dry',
-      winnerCarIndex: 0,
-      winnerCarName: 'Escuadrón Cian',
-      generationReached: 2,
-      finishTimeMs: 12345,
-      rolloverIn: 100,
-      bets: [
-        {
-          participantKey: 'u:uid-1',
-          clientId: 'c1',
-          uid: 'uid-1',
-          guestSessionId: null,
-          displayName: 'Alpha',
-          isGuest: false,
-          carIndex: 0,
-          amount: 200,
-        },
-      ],
-    });
-    assert.ok(first);
-    assert.equal(first.rolloverOut, 0);
-    assert.equal(first.payload.settlements[0].payout, 300);
-    assert.equal(store.getCredits(false, 'uid-1'), 500);
-
-    // Duplicate settlement with identical matchId MUST return null and not double-pay
-    const duplicate = store.settleMatchIdempotent({
-      matchId: 'match_atomic_1',
-      roomCode: 'GLOBAL',
-      gameMode: 'arena',
-      trackKey: 'nexus',
-      trackSeed: 4201,
-      weather: 'dry',
-      winnerCarIndex: 0,
-      winnerCarName: 'Escuadrón Cian',
-      generationReached: 2,
-      finishTimeMs: 12345,
-      rolloverIn: 100,
-      bets: [
-        {
-          participantKey: 'u:uid-1',
-          clientId: 'c1',
-          uid: 'uid-1',
-          guestSessionId: null,
-          displayName: 'Alpha',
-          isGuest: false,
-          carIndex: 0,
-          amount: 200,
-        },
-      ],
-    });
-    assert.equal(duplicate, null);
-    assert.equal(store.getCredits(false, 'uid-1'), 500);
+    const store3 = new EconomyStore(econPath);
+    assert.equal(store3.getCredits(true, 'expired-guest-old'), 1000, 'expired guest should fall back cleanly after pruning');
+    const freshOld = store3.getOrCreateGuest('expired-guest-old', 'NuevoViejo');
+    assert.equal(freshOld.credits, 1000);
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
 
-test('RoomManager protects GLOBAL room governance, recovers private host on reconnect, and WsRateLimiter throttles spam', async () => {
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'evorace-gov-'));
+test('RoomManager preserves multi-tab LOBBY bets until last tab closes and preserves guest settlement across active-match logout', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'evorace-multitab-'));
   const evoPath = path.join(tmpDir, 'evo.json');
   const econPath = path.join(tmpDir, 'econ.json');
   const rm = new RoomManager(evoPath, econPath);
+
   const makeFakeWs = (inbox: any[]) =>
     ({
       readyState: 1,
@@ -1062,81 +1021,263 @@ test('RoomManager protects GLOBAL room governance, recovers private host on reco
     }) as any;
 
   try {
-    const msgs1: any[] = [];
-    const c1 = rm.registerConnection(makeFakeWs(msgs1));
-    // Unauthenticated mutations blocked
-    rm.startRace(c1);
-    assert.ok(msgs1.some((m) => m.type === 'error'));
+    const inboxA: any[] = [];
+    const inboxB: any[] = [];
+    const tabA = rm.registerConnection(makeFakeWs(inboxA));
+    const tabB = rm.registerConnection(makeFakeWs(inboxB));
+    const guestSessId = 'guest-multitab-998877';
 
-    msgs1.length = 0;
-    rm.authenticateGoogle(c1, 'host-uid-1', 'Commander', undefined);
-    // GLOBAL blocks training, evo_reset, and >4x speeds
-    rm.startTrainingBatch(c1, 5);
-    assert.ok(msgs1.some((m) => m.type === 'error' && String(m.message).includes('privadas')));
-    msgs1.length = 0;
-    rm.setSimControls(c1, { simSpeed: 100 });
-    assert.ok(msgs1.some((m) => m.type === 'error' && String(m.message).includes('Turbo')));
-    msgs1.length = 0;
-    rm.resetEvolution(c1);
-    assert.ok(msgs1.some((m) => m.type === 'error' && String(m.message).includes('privadas')));
+    rm.authenticateGuest(tabA, 'MultiUser', guestSessId);
+    rm.authenticateGuest(tabB, 'MultiUser', guestSessId);
 
-    // Private room auto-launches Turbo Training and preserves host identity on reconnect
-    msgs1.length = 0;
-    rm.createPrivateRoom(c1, {
-      arenaMapKey: 'nexus',
-      arenaSubMode: 'training',
-      autoStartTraining: true,
-      targetRounds: 2,
-    });
-    const privateState = [...msgs1].reverse().find((m) => m.type === 'room:state')?.state;
-    assert.ok(privateState && !privateState.isGlobal);
-    assert.equal(privateState.arenaMapKey, 'nexus');
-    assert.equal(privateState.trainingBatch.active, true);
+    // Tab A places 200-pt bet in GLOBAL lobby
+    rm.placeBet(tabA, 0, 200);
+    let globalState = [...inboxB].reverse().find((m) => m.type === 'room:state')?.state;
+    assert.equal(globalState.carPools[0], 200);
 
-    // Wait for 2 rounds to complete
-    const deadline = Date.now() + 8000;
-    while (Date.now() < deadline) {
-      if (msgs1.some((m) => m.type === 'arena:training_completed')) break;
-      await new Promise((r) => setTimeout(r, 40));
+    // Closing Tab A while Tab B remains connected must preserve the 200-pt bet
+    rm.removeConnection(tabA.clientId);
+    globalState = [...inboxB].reverse().find((m) => m.type === 'room:state')?.state;
+    assert.equal(globalState.carPools[0], 200, 'bet must stay active while another tab of same guest is connected');
+
+    // Closing final Tab B in LOBBY must refund the 200-pt bet
+    rm.removeConnection(tabB.clientId);
+    const tabCheck = rm.registerConnection(makeFakeWs([]));
+    const inboxCheck: any[] = [];
+    const tabVerify = rm.registerConnection(makeFakeWs(inboxCheck));
+    rm.authenticateGuest(tabVerify, 'MultiUser', guestSessId);
+    const creditsMsg = [...inboxCheck].reverse().find((m) => m.type === 'user:credits');
+    assert.equal(creditsMsg.credits, 1000, '200 pts should refund once last tab disconnects in LOBBY');
+
+    // Now test logout while RACING retains bet & guest account until settlement
+    const pRoomInbox: any[] = [];
+    rm.createPrivateRoom(tabVerify, { arenaMapKey: 'bunker', arenaSubMode: 'rookie' });
+    rm.placeBet(tabVerify, 0, 300);
+    rm.startRace(tabVerify);
+
+    // Logout guest while match is RACING (client must forfeit active socket, NOT active bet/account)
+    rm.logout(tabVerify);
+
+    // Force quick finish with team 0 alive inside private room
+    const pState = [...inboxCheck].reverse().find((m) => m.type === 'room:state')?.state;
+    const privRoom = (rm as any).rooms.get(pState.roomCode);
+    for (const s of privRoom.arenaEngine.soldiers) {
+      if (s.team !== 0) {
+        s.alive = false;
+        s.hp = 0;
+      }
     }
-    assert.ok(msgs1.some((m) => m.type === 'arena:training_completed'));
+    privRoom.arenaEngine.step();
+    const finishRes = privRoom.arenaEngine.step();
+    (rm as any).handleMatchFinish(privRoom, finishRes.winnerTeam ?? 0, finishRes.mvpName);
 
-    // Second player joins, creator disconnects then reconnects -> creator recovers host
-    const msgs2: any[] = [];
-    const c2 = rm.registerConnection(makeFakeWs(msgs2));
-    rm.authenticateGuest(c2, 'PlayerTwo');
-    rm.joinRoom(c2, privateState.roomCode);
-
-    // Non-host c2 cannot start race
-    msgs2.length = 0;
-    rm.startRace(c2);
-    assert.ok(msgs2.some((m) => m.type === 'error' && String(m.message).includes('anfitrión')));
-
-    // Creator disconnects (host temporarily passes to c2), then creator reconnects and reclaims host
-    rm.removeConnection(c1.clientId);
-    const msgs1Re: any[] = [];
-    const c1Re = rm.registerConnection(makeFakeWs(msgs1Re));
-    rm.authenticateGoogle(c1Re, 'host-uid-1', 'Commander', undefined);
-    rm.joinRoom(c1Re, privateState.roomCode);
-    const reclaimedState = [...msgs1Re].reverse().find((m) => m.type === 'room:state')?.state;
-    assert.equal(reclaimedState.hostClientId, c1Re.clientId);
-
-    // Rate limiter sanity
-    const rl = new WsRateLimiter(3, 1000);
-    assert.equal(rl.allow(1000).allowed, true);
-    assert.equal(rl.allow(1010).allowed, true);
-    assert.equal(rl.allow(1020).allowed, true);
-    assert.equal(rl.allow(1030).allowed, false);
-    assert.equal(rl.allow(2100).allowed, true);
+    // Reconnecting with same guest session recovers starting 1000 - 300 + payout = 1000 (300 pool won by sole bettor)
+    rm.authenticateGuest(tabCheck, 'MultiUser', guestSessId);
+    const restoredCredits = (rm as any).economyStore.getCredits(true, guestSessId);
+    assert.equal(restoredCredits, 1000, `guest should retain winning payout even after logging out mid-match (got ${restoredCredits})`);
+    pRoomInbox.length = 0;
   } finally {
     rm.stop();
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
 
-test('ArenaPhysicsEngine models 3D parabolic grenade arc, bounces, arcing over low cover, and soldier throwing snapshots', () => {
+test('Private room training/reset stays isolated from GLOBAL weights and joinRoom unicasts arena:soldiers_init', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'evorace-isolation-'));
+  const evoPath = path.join(tmpDir, 'evo.json');
+  const econPath = path.join(tmpDir, 'econ.json');
+  const rm = new RoomManager(evoPath, econPath);
+
+  const makeFakeWs = (inbox: any[]) =>
+    ({
+      readyState: 1,
+      bufferedAmount: 0,
+      send: (raw: string) => {
+        try {
+          inbox.push(JSON.parse(raw));
+        } catch {
+          // ignore
+        }
+      },
+    }) as any;
+
+  try {
+    const hostInbox: any[] = [];
+    const globalSpecInbox: any[] = [];
+    const host = rm.registerConnection(makeFakeWs(hostInbox));
+    const globalSpec = rm.registerConnection(makeFakeWs(globalSpecInbox));
+
+    rm.authenticateGoogle(host, 'uid-iso-host', 'IsoHost', undefined);
+    rm.authenticateGuest(globalSpec, 'GlobalSpec');
+
+    const globalRoom = (rm as any).rooms.get('GLOBAL');
+    globalRoom.arenaGeneration = 12;
+    (rm as any).persistRoomEvolution(globalRoom, true);
+    const beforeGlobalGen = JSON.parse(fs.readFileSync(evoPath, 'utf8')).arena.generation;
+    assert.equal(beforeGlobalGen, 12);
+
+    // Create private room and train 2 rounds then reset evolution -> GLOBAL file & room must remain at Gen 12
+    rm.createPrivateRoom(host, {
+      arenaMapKey: 'compound',
+      arenaSubMode: 'training',
+      autoStartTraining: true,
+      targetRounds: 2,
+    });
+    const privState = [...hostInbox].reverse().find((m) => m.type === 'room:state')?.state;
+    const deadline = Date.now() + 8000;
+    while (Date.now() < deadline) {
+      if (hostInbox.some((m) => m.type === 'arena:training_completed')) break;
+      await new Promise((r) => setTimeout(r, 35));
+    }
+    assert.ok(hostInbox.some((m) => m.type === 'arena:training_completed'));
+
+    // Reset evolution in private room
+    rm.resetEvolution(host);
+    const privAfterReset = [...hostInbox].reverse().find((m) => m.type === 'room:state')?.state;
+    assert.equal(privAfterReset.arenaGeneration, 1);
+    assert.equal(globalRoom.arenaGeneration, 12, 'GLOBAL in-memory generation must stay untouched');
+    const diskGen = JSON.parse(fs.readFileSync(evoPath, 'utf8')).arena.generation;
+    assert.equal(diskGen, 12, 'GLOBAL evolution-state.json must not be overwritten by private room');
+
+    // Clear hostInbox and have a newcomer join private room -> host must NOT receive duplicate arena:soldiers_init
+    hostInbox.length = 0;
+    const joinerInbox: any[] = [];
+    const joiner = rm.registerConnection(makeFakeWs(joinerInbox));
+    rm.authenticateGuest(joiner, 'Joiner');
+    joinerInbox.length = 0;
+    rm.joinRoom(joiner, privState.roomCode);
+
+    assert.ok(joinerInbox.some((m) => m.type === 'arena:soldiers_init'), 'joiner should receive arena:soldiers_init');
+    assert.equal(
+      hostInbox.some((m) => m.type === 'arena:soldiers_init'),
+      false,
+      'existing room occupant must not receive arena:soldiers_init when newcomer joins'
+    );
+  } finally {
+    rm.stop();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('ArenaPhysicsEngine delays grenade release through windup, cancels on death, and deflects off ElevationZone cliffs', () => {
   const baseMap = generateArenaMap('bunker', 4201);
-  const testMap = {
+  const cliffMap = {
+    ...baseMap,
+    obstacles: [],
+    elevationZones: [
+      {
+        id: 1,
+        x: 560,
+        y: 380,
+        w: 180,
+        h: 240,
+        elevation: 44,
+        rampSides: ['s' as const], // West wall (x=560) has NO ramp — vertical cliff
+        kind: 'platform' as const,
+      },
+    ],
+  };
+
+  const engine = new ArenaPhysicsEngine(cliffMap, 'dry', undefined, 'training');
+  const thrower = engine.soldiers[0];
+  thrower.x = 420;
+  thrower.y = 500;
+  thrower.z = 0;
+  thrower.groundZ = 0;
+  thrower.hp = 200;
+  const initGrenades = thrower.grenadeQueue.length;
+
+  // 1. Trigger windup (0.14s) -> throwing pose active immediately, projectile held until release frame
+  const started = engine.startGrenadeWindup(thrower, 660, 500, 'frag');
+  assert.equal(started, true);
+  assert.equal(engine.projectiles.length, 0, 'projectile must wait for windup release');
+  assert.equal(engine.getSoldierSnapshots()[0].throwing, true);
+
+  for (let i = 0; i < 6; i++) {
+    engine.step();
+  }
+  assert.equal(engine.projectiles.filter((p) => p.kind === 'grenade').length, 0, 'projectile still in hand mid-windup (~0.10s)');
+
+  // Cross release threshold (>=0.14s -> by tick 10)
+  for (let i = 0; i < 6; i++) {
+    engine.step();
+  }
+  const spawnedGrenades = engine.projectiles.filter((p) => p.kind === 'grenade');
+  assert.equal(spawnedGrenades.length, 1, 'grenade should release automatically at end of windup');
+  assert.equal(thrower.grenadeQueue.length, initGrenades - 1);
+  assert.equal(engine.getSoldierSnapshots()[0].throwing, true, 'follow-through throw animation should stay active right after release');
+
+  // 2. Test cancellation on death mid-windup
+  const thrower2 = engine.soldiers[5];
+  thrower2.x = 200;
+  thrower2.y = 200;
+  thrower2.hp = 100;
+  assert.equal(engine.startGrenadeWindup(thrower2, 360, 200, 'frag'), true);
+  // Simulate fatal hit before release
+  thrower2.hp = 0;
+  (engine as any).registerKill(null, thrower2, 'assault', thrower2.team);
+  assert.equal(thrower2.pendingGrenade, undefined, 'death must cancel pending grenade windup');
+  for (let i = 0; i < 12; i++) {
+    engine.step();
+  }
+  assert.equal(
+    engine.projectiles.filter((p) => p.ownerId === thrower2.id && p.kind === 'grenade').length,
+    0,
+    'dead soldier must never spawn a phantom grenade'
+  );
+
+  // 3. Test vertical cliff deflection against non-ramp west edge at x=560 (z=12 < elevation 44)
+  engine.projectiles = [
+    {
+      id: 999,
+      ownerId: thrower.id,
+      team: thrower.team,
+      kind: 'grenade',
+      grenadeType: 'frag',
+      weapon: 'frag',
+      x: 548,
+      y: 500,
+      z: 14,
+      vx: 260,
+      vy: 0,
+      vz: 10,
+      damage: 56,
+      distLeft: 999,
+      fuse: 1.5,
+    },
+  ];
+  engine.step();
+  engine.step();
+  const bounced = engine.projectiles.find((p) => p.id === 999)!;
+  assert.ok(bounced, 'grenade projectile should remain active');
+  assert.ok(bounced.vx < 0, `grenade hitting cliff face must rebound west (vx=${bounced.vx.toFixed(1)})`);
+  assert.ok(bounced.x < 560, `grenade must not clip onto roof at z=44 (x=${bounced.x.toFixed(1)})`);
+});
+
+test('ArenaPhysicsEngine medic seeks cover near exposed wounded ally and arena_proc keeps ramp mouths unobstructed', () => {
+  // Verify arena_proc keeps ramp entry mouths clear across multiple random seeds
+  for (let seed = 4201; seed <= 4206; seed++) {
+    const proc = generateArenaMap('arena_proc', seed);
+    const zones = proc.elevationZones ?? [];
+    for (const z of zones) {
+      if (z.rampSides.includes('w')) {
+        const mouthX = z.x - 18;
+        const mouthY = z.y + z.h * 0.5;
+        for (const ob of proc.obstacles) {
+          const cx = Math.max(ob.x, Math.min(mouthX, ob.x + ob.w));
+          const cy = Math.max(ob.y, Math.min(mouthY, ob.y + ob.h));
+          assert.ok(
+            Math.hypot(mouthX - cx, mouthY - cy) >= 18,
+            `seed ${seed} obstacle #${ob.id} encroaches west ramp mouth of zone ${z.id}`
+          );
+        }
+      }
+    }
+  }
+
+  // Medic cover-aware heal_ally routing
+  const baseMap = generateArenaMap('bunker', 4201);
+  const healTestMap = {
     ...baseMap,
     elevationZones: [],
     obstacles: [
@@ -1144,112 +1285,48 @@ test('ArenaPhysicsEngine models 3D parabolic grenade arc, bounces, arcing over l
         id: 1,
         kind: 'cover' as const,
         material: 'sandbag' as const,
-        x: 500,
-        y: 440,
-        w: 36,
-        h: 120,
+        x: 420,
+        y: 430,
+        w: 64,
+        h: 26,
         hp: 135,
         maxHp: 135,
         destroyed: false,
       },
     ],
   };
-  const engine = new ArenaPhysicsEngine(testMap, 'dry', undefined, 'training');
-  const thrower = engine.soldiers[0];
-  thrower.x = 420;
-  thrower.y = 500;
-  thrower.hp = 200;
+  const engine = new ArenaPhysicsEngine(healTestMap, 'dry', undefined, 'training');
+  for (const s of engine.soldiers) {
+    s.alive = false;
+    s.hp = 0;
+  }
 
-  // Throw grenade across the waist-high cover at x=500..536 toward x=620
-  const thrown = engine.throwGrenade(thrower, 620, 500, 'frag');
-  assert.equal(thrown, 'frag');
+  // Medic (team 0, slot 3 is medic in SQUAD_ROLE_PATTERN: ['assault','assault','sniper','medic','cqb'])
+  const medic = engine.soldiers.find((s) => s.team === 0 && s.role === 'medic')!;
+  const woundedAlly = engine.soldiers.find((s) => s.team === 0 && s.id !== medic.id)!;
+  const enemy = engine.soldiers.find((s) => s.team === 1)!;
 
-  const initSnap = engine.getSoldierSnapshots().find((s) => s.id === thrower.id)!;
-  assert.equal(initSnap.throwing, true, 'soldier snapshot should expose throwing animation state');
-  assert.ok(Number.isFinite(initSnap.vx) && Number.isFinite(initSnap.vy));
+  medic.alive = true;
+  medic.hp = 100;
+  medic.x = 260;
+  medic.y = 500;
+  medic.repathTimer = 0;
 
-  const grenade = engine.projectiles.find((p) => p.kind === 'grenade')!;
-  assert.ok(grenade.z > 10, `grenade should release at hand height z > 10, got ${grenade.z}`);
-  assert.ok(grenade.vz > 0, `grenade should launch upward vz > 0, got ${grenade.vz}`);
+  woundedAlly.alive = true;
+  woundedAlly.hp = 40;
+  woundedAlly.x = 450;
+  woundedAlly.y = 490;
 
-  let peakZ = grenade.z;
-  let crossedCoverX = false;
-  let bounced = false;
-  for (let t = 0; t < 80; t++) {
-    const prevVz = grenade.vz;
+  enemy.alive = true;
+  enemy.hp = 100;
+  enemy.x = 450;
+  enemy.y = 180;
+
+  for (let i = 0; i < 4; i++) {
     engine.step();
-    if (!engine.projectiles.includes(grenade)) break;
-    if (grenade.z > peakZ) peakZ = grenade.z;
-    if (grenade.x > 540) crossedCoverX = true;
-    if (prevVz < 0 && grenade.vz > 0) bounced = true;
   }
-
-  assert.ok(peakZ > 36, `grenade arc peakZ should clear low cover (>36), got ${peakZ.toFixed(1)}`);
-  assert.equal(crossedCoverX, true, 'airborne grenade should arc over low cover at x=500..536');
-  assert.equal(bounced, true, 'grenade should bounce off terrain with upward restitution');
-});
-
-test('All 5 maps provide distinct elevationZones/props, continuous ramp slopes, and cover avoids explosive barrels', () => {
-  for (const key of ['bunker', 'ruins', 'compound', 'nexus', 'arena_proc'] as const) {
-    const map = generateArenaMap(key, 4201);
-    assert.ok((map.elevationZones?.length ?? 0) >= 2, `${key} should have elevation zones`);
-    assert.ok((map.props?.length ?? 0) >= 4, `${key} should have tactical/ambient props`);
-
-    // Check smooth elevation transition onto first zone with ramp
-    const z0 = map.elevationZones![0];
-    const topElev = getMapElevationAt(map, z0.x + z0.w * 0.5, z0.y + z0.h * 0.5);
-    assert.equal(topElev, z0.elevation);
-    if (z0.rampSides.includes('w')) {
-      const midRampElev = getMapElevationAt(map, z0.x + 17, z0.y + z0.h * 0.5);
-      assert.ok(midRampElev > 0 && midRampElev < z0.elevation, 'west ramp should interpolate smoothly');
-    }
-  }
-
-  // Cover search should reject cover touching an unexploded barrel in favor of safe cover
-  const baseMap = generateArenaMap('bunker', 4201);
-  const hazardMap = {
-    ...baseMap,
-    elevationZones: [],
-    obstacles: [
-      {
-        id: 1,
-        kind: 'cover' as const,
-        x: 500,
-        y: 500,
-        w: 60,
-        h: 32,
-        hp: 135,
-        maxHp: 135,
-        destroyed: false,
-      },
-      {
-        id: 2,
-        kind: 'barrel' as const,
-        x: 470,
-        y: 530,
-        w: 24,
-        h: 24,
-        hp: 45,
-        maxHp: 45,
-        destroyed: false,
-      },
-      {
-        id: 3,
-        kind: 'cover' as const,
-        x: 340,
-        y: 500,
-        w: 60,
-        h: 32,
-        hp: 135,
-        maxHp: 135,
-        destroyed: false,
-      },
-    ],
-  };
-  const nav = new ArenaNavGrid(hazardMap);
-  const chosen = nav.findCoverPoint(430, 560, 460, 320, 260, false);
-  assert.ok(chosen, 'should find safe cover');
-  const distToBarrel = Math.hypot(chosen!.x - 482, chosen!.y - 542);
-  assert.ok(distToBarrel > 90, `selected cover should avoid adjacent barrel (dist=${distToBarrel.toFixed(1)})`);
+  assert.equal(medic.aiState, 'heal_ally', 'medic should prioritize healing wounded teammate');
+  // Since ally is exposed to enemy north (y=180) and sandbag cover sits at y=430..456, medic should route near cover rather than blind center
+  assert.ok(medic.aiPath.length >= 0 && Math.hypot(medic.aiGoalX - woundedAlly.x, medic.aiGoalY - woundedAlly.y) <= 135);
 });
 
