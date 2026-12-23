@@ -25,7 +25,7 @@ import { EconomyStore } from './economyStore';
 import { RoomManager } from './rooms';
 import { WsRateLimiter } from '../server';
 import { AI_STATE_LABELS, SQUAD_ROLE_PATTERN } from '../shared/types';
-import { extractNewEvents } from '../src/lib/soundManager';
+import { AUDIO_MANIFEST, SoundManager, extractNewEvents } from '../src/lib/soundManager';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -1460,4 +1460,71 @@ test('extractNewEvents recovers cleanly when arena event sequence resets across 
   assert.equal(res2.nextSeq, 2);
 });
 
+test('AUDIO_MANIFEST files exist in public/audio, have valid WAV/MP3 headers, and are documented in LICENSES.md', () => {
+  const publicDir = path.resolve(process.cwd(), 'public');
+  const audioRoot = path.join(publicDir, 'audio');
+  const licensesPath = path.join(audioRoot, 'LICENSES.md');
+  assert.equal(fs.existsSync(licensesPath), true, 'public/audio/LICENSES.md must exist');
+  const licensesDoc = fs.readFileSync(licensesPath, 'utf8');
 
+  const manifestRelPaths = new Set<string>();
+  for (const [key, spec] of Object.entries(AUDIO_MANIFEST)) {
+    assert.ok(spec.urls.length > 0, `AUDIO_MANIFEST.${key} must declare at least one URL`);
+    assert.ok(spec.baseGain > 0 && spec.baseGain <= 1, `AUDIO_MANIFEST.${key} baseGain must be in (0, 1]`);
+    for (const url of spec.urls) {
+      assert.ok(url.startsWith('/audio/'), `Audio URL must live under /audio/: ${url}`);
+      const relFromAudio = url.slice('/audio/'.length);
+      manifestRelPaths.add(relFromAudio);
+      const diskPath = path.join(publicDir, url.slice(1));
+      assert.equal(fs.existsSync(diskPath), true, `Missing audio file on disk: ${diskPath}`);
+      const buf = fs.readFileSync(diskPath);
+      assert.ok(buf.length > 512, `Audio file too small / corrupt: ${url}`);
+      if (url.endsWith('.wav')) {
+        assert.equal(buf.subarray(0, 4).toString('ascii'), 'RIFF', `Invalid WAV header for ${url}`);
+      } else if (url.endsWith('.mp3')) {
+        const isId3 = buf.subarray(0, 3).toString('ascii') === 'ID3';
+        const isFrameSync = buf[0] === 0xff && (buf[1] & 0xe0) === 0xe0;
+        assert.ok(isId3 || isFrameSync, `Invalid MP3 header for ${url}`);
+      }
+      assert.ok(
+        licensesDoc.includes(relFromAudio),
+        `LICENSES.md must document ${relFromAudio}`
+      );
+    }
+  }
+
+  // Ensure no orphaned unreferenced audio files remain in public/audio
+  const walk = (dir: string): string[] => {
+    const out: string[] = [];
+    for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
+      const full = path.join(dir, ent.name);
+      if (ent.isDirectory()) out.push(...walk(full));
+      else if (ent.name !== 'LICENSES.md') out.push(path.relative(audioRoot, full).replace(/\\/g, '/'));
+    }
+    return out;
+  };
+  const diskFiles = walk(audioRoot);
+  assert.ok(diskFiles.length >= 25, 'Expected full curated library in public/audio');
+  for (const rel of diskFiles) {
+    assert.ok(manifestRelPaths.has(rel), `Orphaned audio file not referenced in AUDIO_MANIFEST: ${rel}`);
+  }
+});
+
+test('SoundManager handles headless environments and volume/mute state safely without throwing', () => {
+  const sm = new SoundManager();
+  assert.equal(sm.unlock(), false);
+  assert.equal(sm.needsResume(), true);
+  sm.setVolume(0.42);
+  assert.equal(sm.getVolume(), 0.42);
+  sm.setMuted(true);
+  assert.equal(sm.isMuted(), true);
+  sm.playUiClick();
+  sm.playBetConfirm();
+  sm.playRoundStart();
+  sm.playVictoryFanfare(true);
+  sm.playGrenadeBounce(0.5);
+  sm.updateFromArenaSnapshots([], [], 0, 'RACING', 'wet', 960, [], 1);
+  sm.resetArenaTracking();
+  sm.dispose();
+  assert.equal(sm.isInitialized(), false);
+});

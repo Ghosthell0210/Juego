@@ -8,14 +8,196 @@ import {
 } from '../../shared/types.ts';
 
 /**
- * EvoRace Bet — Gestor de Audio Procedural Integral (Web Audio API)
- * Sintetiza sin archivos externos:
- * - Compresor maestro anti-saturación para ráfagas en 2x/4x.
- * - Ambiente climático dinámico (lluvia/tormenta o brisa de arena).
- * - Arena Táctica: Armas por rol con mezcla espacial, impactos en blindaje,
- *   lanzamiento y detonación de granadas, cuerpo a cuerpo, curación, bajas y alerta de zona.
- * - Interfaz y flujo: Clics táctiles, confirmación de apuestas, inicio de ronda y victoria.
+ * EvoRace Bet — Gestor de Audio Híbrido (Muestras Reales + Respaldo Procedural Web Audio)
+ * - Precarga asíncrona y caché de muestras grabadas (CC0 / CC-BY 3.0, ver public/audio/LICENSES.md).
+ * - Recorte automático de latencia de arranque al decodificar + variación orgánica de tono.
+ * - Compresor maestro y saturador balístico para ráfagas en 2x/4x.
+ * - Respaldo procedural instantáneo si algún buffer aún se está descargando o falla la red.
  */
+
+export type AudioAssetKey =
+  | 'assault'
+  | 'sniper'
+  | 'cqb'
+  | 'medic'
+  | 'drone_shot'
+  | 'reload_rifle'
+  | 'reload_pistol'
+  | 'explosion'
+  | 'grenade_throw'
+  | 'grenade_bounce'
+  | 'armor_hit'
+  | 'melee_hit'
+  | 'structure_destroy'
+  | 'smoke_hiss'
+  | 'emp_shock'
+  | 'drone_deploy'
+  | 'storm_rain'
+  | 'ui_click'
+  | 'bet_confirm'
+  | 'round_start'
+  | 'heal_chime'
+  | 'kill_stinger'
+  | 'victory_fanfare';
+
+export interface AudioAssetSpec {
+  urls: readonly string[];
+  baseGain: number;
+  pitchJitter: number;
+  saturate?: boolean;
+  priority: 'ui' | 'combat' | 'ambient';
+}
+
+export const AUDIO_MANIFEST: Record<AudioAssetKey, AudioAssetSpec> = {
+  assault: {
+    urls: [
+      '/audio/weapons/assault_01.mp3',
+      '/audio/weapons/assault_02.mp3',
+      '/audio/weapons/assault_03.mp3',
+    ],
+    baseGain: 0.72,
+    pitchJitter: 0.06,
+    saturate: true,
+    priority: 'combat',
+  },
+  sniper: {
+    urls: ['/audio/weapons/sniper_01.mp3', '/audio/weapons/sniper_02.mp3'],
+    baseGain: 0.92,
+    pitchJitter: 0.04,
+    saturate: true,
+    priority: 'combat',
+  },
+  cqb: {
+    urls: ['/audio/weapons/cqb_01.mp3', '/audio/weapons/cqb_02.mp3'],
+    baseGain: 0.78,
+    pitchJitter: 0.05,
+    saturate: true,
+    priority: 'combat',
+  },
+  medic: {
+    urls: ['/audio/weapons/medic_01.mp3'],
+    baseGain: 0.54,
+    pitchJitter: 0.06,
+    saturate: true,
+    priority: 'combat',
+  },
+  drone_shot: {
+    urls: ['/audio/weapons/drone_01.mp3'],
+    baseGain: 0.44,
+    pitchJitter: 0.07,
+    saturate: true,
+    priority: 'combat',
+  },
+  reload_rifle: {
+    urls: ['/audio/weapons/reload_01.mp3'],
+    baseGain: 0.48,
+    pitchJitter: 0.03,
+    priority: 'combat',
+  },
+  reload_pistol: {
+    urls: ['/audio/weapons/reload_pistol.mp3'],
+    baseGain: 0.48,
+    pitchJitter: 0.03,
+    priority: 'combat',
+  },
+  explosion: {
+    urls: ['/audio/combat/explosion_01.mp3'],
+    baseGain: 0.88,
+    pitchJitter: 0.08,
+    saturate: true,
+    priority: 'combat',
+  },
+  grenade_throw: {
+    urls: ['/audio/combat/grenade_throw.mp3'],
+    baseGain: 0.46,
+    pitchJitter: 0.06,
+    priority: 'combat',
+  },
+  grenade_bounce: {
+    urls: ['/audio/combat/grenade_bounce_01.mp3', '/audio/combat/grenade_bounce_02.mp3'],
+    baseGain: 0.34,
+    pitchJitter: 0.09,
+    priority: 'combat',
+  },
+  armor_hit: {
+    urls: ['/audio/combat/armor_hit_01.mp3', '/audio/combat/armor_hit_02.mp3'],
+    baseGain: 0.36,
+    pitchJitter: 0.08,
+    priority: 'combat',
+  },
+  melee_hit: {
+    urls: ['/audio/combat/melee_hit.mp3'],
+    baseGain: 0.52,
+    pitchJitter: 0.07,
+    priority: 'combat',
+  },
+  structure_destroy: {
+    urls: ['/audio/combat/structure_destroy.mp3'],
+    baseGain: 0.58,
+    pitchJitter: 0.07,
+    priority: 'combat',
+  },
+  smoke_hiss: {
+    urls: ['/audio/combat/smoke_hiss.mp3'],
+    baseGain: 0.38,
+    pitchJitter: 0.05,
+    priority: 'combat',
+  },
+  emp_shock: {
+    urls: ['/audio/combat/emp_shock.mp3'],
+    baseGain: 0.46,
+    pitchJitter: 0.05,
+    priority: 'combat',
+  },
+  drone_deploy: {
+    urls: ['/audio/combat/drone_deploy.mp3'],
+    baseGain: 0.42,
+    pitchJitter: 0.04,
+    priority: 'combat',
+  },
+  storm_rain: {
+    urls: ['/audio/ambient/storm_rain_loop.wav'],
+    baseGain: 0.14,
+    pitchJitter: 0,
+    priority: 'ambient',
+  },
+  ui_click: {
+    urls: ['/audio/ui/ui_click.wav'],
+    baseGain: 0.34,
+    pitchJitter: 0.03,
+    priority: 'ui',
+  },
+  bet_confirm: {
+    urls: ['/audio/ui/bet_confirm.mp3'],
+    baseGain: 0.42,
+    pitchJitter: 0,
+    priority: 'ui',
+  },
+  round_start: {
+    urls: ['/audio/ui/round_start.mp3'],
+    baseGain: 0.48,
+    pitchJitter: 0,
+    priority: 'ui',
+  },
+  heal_chime: {
+    urls: ['/audio/ui/heal_chime.mp3'],
+    baseGain: 0.34,
+    pitchJitter: 0.03,
+    priority: 'combat',
+  },
+  kill_stinger: {
+    urls: ['/audio/ui/kill_stinger.mp3'],
+    baseGain: 0.44,
+    pitchJitter: 0.04,
+    priority: 'combat',
+  },
+  victory_fanfare: {
+    urls: ['/audio/ui/victory_fanfare.mp3'],
+    baseGain: 0.52,
+    pitchJitter: 0,
+    priority: 'ui',
+  },
+};
 
 export function extractNewEvents(
   events: ArenaEventSnapshot[],
@@ -36,19 +218,46 @@ export function extractNewEvents(
   return { newEvents, nextSeq: seqCursor };
 }
 
+interface DecodedAudioEntry {
+  buffer: AudioBuffer;
+  onsetSec: number;
+}
+
+function detectOnsetSeconds(buffer: AudioBuffer): number {
+  try {
+    const ch = buffer.getChannelData(0);
+    const maxScan = Math.min(ch.length, Math.floor(buffer.sampleRate * 0.06));
+    for (let i = 0; i < maxScan; i++) {
+      if (Math.abs(ch[i]) >= 0.008) {
+        return i / buffer.sampleRate;
+      }
+    }
+  } catch {
+    return 0;
+  }
+  return 0;
+}
+
 export class SoundManager {
   private ctx: AudioContext | null = null;
   private compressor: DynamicsCompressorNode | null = null;
   private masterGain: GainNode | null = null;
 
-  // Ambiente climático continuo (Tormenta / Aire de arena)
+  // Ambiente climático continuo (Lluvia grabada + brisa procedural)
   private ambientSource: AudioBufferSourceNode | null = null;
   private ambientFilter: BiquadFilterNode | null = null;
   private ambientGain: GainNode | null = null;
+  private rainSource: AudioBufferSourceNode | null = null;
+  private rainGain: GainNode | null = null;
 
   private noiseBuffer: AudioBuffer | null = null;
   private crackBuffer: AudioBuffer | null = null;
   private gunSaturator: WaveShaperNode | null = null;
+
+  private decodedBuffers = new Map<string, DecodedAudioEntry>();
+  private loadingUrls = new Map<string, Promise<void>>();
+  private lastVariantIdx = new Map<AudioAssetKey, number>();
+  private preloadStarted = false;
 
   private muted = false;
   private volume = 0.65;
@@ -75,18 +284,24 @@ export class SoundManager {
     if (!this.ctx) return;
     if (typeof document !== 'undefined' && document.hidden) {
       if (this.ctx.state === 'running') {
-        void this.ctx.suspend().catch(() => {});
+        void this.ctx.suspend().catch((err) => {
+          console.warn('[SoundManager] suspend on hide failed:', err);
+        });
       }
       return;
     }
     if (!this.muted && this.initialized && this.ctx.state === 'suspended') {
-      void this.ctx.resume().catch(() => {});
+      void this.ctx.resume().catch((err) => {
+        console.warn('[SoundManager] resume on visible failed:', err);
+      });
     }
   };
 
   private handlePageHide = (): void => {
     if (this.ctx && this.ctx.state === 'running') {
-      void this.ctx.suspend().catch(() => {});
+      void this.ctx.suspend().catch((err) => {
+        console.warn('[SoundManager] suspend on pagehide failed:', err);
+      });
     }
   };
 
@@ -128,12 +343,148 @@ export class SoundManager {
       this.ctx = new AudioCtx();
       this.setupGraph(this.ctx);
       this.initialized = true;
+      this.preloadAssets();
     }
 
     if (this.ctx.state === 'suspended' && (typeof document === 'undefined' || !document.hidden)) {
-      void this.ctx.resume().catch(() => {});
+      void this.ctx.resume().catch((err) => {
+        console.warn('[SoundManager] AudioContext resume failed:', err);
+      });
     }
     this.applyMasterGain();
+    return true;
+  }
+
+  private preloadAssets(): void {
+    if (this.preloadStarted || !this.ctx || typeof fetch === 'undefined') return;
+    this.preloadStarted = true;
+
+    const ctx = this.ctx;
+    const uiKeys: AudioAssetKey[] = [];
+    const combatKeys: AudioAssetKey[] = [];
+    const ambientKeys: AudioAssetKey[] = [];
+
+    (Object.keys(AUDIO_MANIFEST) as AudioAssetKey[]).forEach((key) => {
+      const spec = AUDIO_MANIFEST[key];
+      if (spec.priority === 'ui') uiKeys.push(key);
+      else if (spec.priority === 'ambient') ambientKeys.push(key);
+      else combatKeys.push(key);
+    });
+
+    const loadUrl = (url: string): Promise<void> => {
+      if (this.decodedBuffers.has(url)) return Promise.resolve();
+      const existing = this.loadingUrls.get(url);
+      if (existing) return existing;
+
+      const task = fetch(url)
+        .then((res) => {
+          if (!res.ok) {
+            throw new Error(`HTTP ${res.status}`);
+          }
+          return res.arrayBuffer();
+        })
+        .then((raw) => ctx.decodeAudioData(raw))
+        .then((buffer) => {
+          if (this.ctx !== ctx) return;
+          this.decodedBuffers.set(url, {
+            buffer,
+            onsetSec: url.endsWith('.wav') ? 0 : detectOnsetSeconds(buffer),
+          });
+          if (url === AUDIO_MANIFEST.storm_rain.urls[0]) {
+            this.attachRainLoopBuffer(ctx, buffer);
+          }
+        })
+        .catch((err) => {
+          console.warn(`[SoundManager] Audio fallback active for ${url}:`, err);
+        })
+        .finally(() => {
+          this.loadingUrls.delete(url);
+        });
+
+      this.loadingUrls.set(url, task);
+      return task;
+    };
+
+    const loadGroup = (keys: AudioAssetKey[]) =>
+      Promise.allSettled(keys.flatMap((k) => AUDIO_MANIFEST[k].urls.map((u) => loadUrl(u))));
+
+    // Cargar UI primero (baja latencia), luego combate y lluvia ambiente
+    void loadGroup(uiKeys).then(() => {
+      if (this.ctx !== ctx) return;
+      void loadGroup(combatKeys);
+      void loadGroup(ambientKeys);
+    });
+  }
+
+  private attachRainLoopBuffer(ctx: AudioContext, buffer: AudioBuffer): void {
+    if (this.ctx !== ctx || !this.compressor || this.rainSource) return;
+    const rainGain = ctx.createGain();
+    rainGain.gain.value = 0;
+    rainGain.connect(this.compressor);
+
+    const src = ctx.createBufferSource();
+    src.buffer = buffer;
+    src.loop = true;
+    src.connect(rainGain);
+    src.start();
+
+    this.rainGain = rainGain;
+    this.rainSource = src;
+  }
+
+  private playSampled(
+    key: AudioAssetKey,
+    options?: {
+      intensity?: number;
+      delaySec?: number;
+      playbackRate?: number;
+      maxDurationSec?: number;
+    }
+  ): boolean {
+    if (!this.ctx || !this.compressor || this.muted) return false;
+    const spec = AUDIO_MANIFEST[key];
+    const readyEntries: DecodedAudioEntry[] = [];
+    for (const url of spec.urls) {
+      const entry = this.decodedBuffers.get(url);
+      if (entry) readyEntries.push(entry);
+    }
+    if (readyEntries.length === 0) return false;
+
+    let pickIdx = 0;
+    if (readyEntries.length > 1) {
+      const prevIdx = this.lastVariantIdx.get(key) ?? -1;
+      pickIdx = Math.floor(Math.random() * readyEntries.length);
+      if (pickIdx === prevIdx) {
+        pickIdx = (pickIdx + 1) % readyEntries.length;
+      }
+      this.lastVariantIdx.set(key, pickIdx);
+    }
+
+    const picked = readyEntries[pickIdx];
+    const ctx = this.ctx;
+    const when = ctx.currentTime + (options?.delaySec ?? 0);
+    const amp = Math.max(0.08, Math.min(1.2, options?.intensity ?? 1));
+    const jitter = spec.pitchJitter > 0 ? 1 + (Math.random() * 2 - 1) * spec.pitchJitter : 1;
+    const rate = (options?.playbackRate ?? 1) * jitter;
+
+    const src = ctx.createBufferSource();
+    src.buffer = picked.buffer;
+    src.playbackRate.setValueAtTime(Math.max(0.45, Math.min(1.85, rate)), when);
+
+    const gainNode = ctx.createGain();
+    gainNode.gain.setValueAtTime(spec.baseGain * amp, when);
+
+    const dest = spec.saturate && this.gunSaturator ? this.gunSaturator : this.compressor;
+    src.connect(gainNode);
+    gainNode.connect(dest);
+
+    const offset = Math.min(picked.onsetSec, Math.max(0, picked.buffer.duration - 0.02));
+    if (options?.maxDurationSec && options.maxDurationSec > 0.04) {
+      const playDur = Math.min(options.maxDurationSec, Math.max(0.02, picked.buffer.duration - offset));
+      src.start(when, offset, playDur);
+    } else {
+      src.start(when, offset);
+    }
     return true;
   }
 
@@ -156,7 +507,9 @@ export class SoundManager {
             fn(ctx);
           }
         })
-        .catch(() => {});
+        .catch((err) => {
+          console.warn('[SoundManager] resume before playback failed:', err);
+        });
     }
   }
 
@@ -176,11 +529,11 @@ export class SoundManager {
     this.compressor = comp;
     this.masterGain = master;
 
-    // Saturador no-lineal tanh para golpe balístico realista de armas reales
+    // Saturador suave para cuerpo balístico sin distorsionar muestras ya masterizadas
     const sat = ctx.createWaveShaper();
     const nSamples = 1024;
     const curve = new Float32Array(nSamples);
-    const k = 3.6;
+    const k = 2.1;
     for (let i = 0; i < nSamples; i++) {
       const x = (i * 2) / nSamples - 1;
       curve[i] = Math.tanh(k * x) / Math.tanh(k);
@@ -190,7 +543,7 @@ export class SoundManager {
     sat.connect(comp);
     this.gunSaturator = sat;
 
-    // 1. Buffer de ruido rosa/marrón para viento, lluvia y retumbo
+    // 1. Buffer de ruido rosa/marrón para brisa de arena y respaldo de lluvia
     const bufferLen = ctx.sampleRate * 2;
     const buf = ctx.createBuffer(1, bufferLen, ctx.sampleRate);
     const data = buf.getChannelData(0);
@@ -202,7 +555,7 @@ export class SoundManager {
     }
     this.noiseBuffer = buf;
 
-    // 2. Buffer de ruido blanco seco con transitorio de onda de choque para disparos reales
+    // 2. Buffer de ruido blanco seco para respaldo procedural instantáneo
     const crackLen = Math.floor(ctx.sampleRate * 1.5);
     const cBuf = ctx.createBuffer(1, crackLen, ctx.sampleRate);
     const cData = cBuf.getChannelData(0);
@@ -211,7 +564,7 @@ export class SoundManager {
     }
     this.crackBuffer = cBuf;
 
-    // 3. Ambiente continuo (viento / lluvia en tormenta)
+    // 3. Ambiente continuo base (brisa de arena o respaldo hasta que decodifique storm_rain_loop.wav)
     const ambSrc = ctx.createBufferSource();
     ambSrc.buffer = buf;
     ambSrc.loop = true;
@@ -267,14 +620,27 @@ export class SoundManager {
     const now = this.ctx.currentTime;
     if (this.muted || phase !== 'RACING' || isTurbo) {
       this.ambientGain.gain.setTargetAtTime(0, now, 0.18);
+      if (this.rainGain) {
+        this.rainGain.gain.setTargetAtTime(0, now, 0.18);
+      }
       return;
     }
 
     if (weather === 'wet') {
-      this.ambientFilter.frequency.setTargetAtTime(920, now, 0.25);
-      this.ambientFilter.Q.setTargetAtTime(0.65, now, 0.25);
-      this.ambientGain.gain.setTargetAtTime(0.055, now, 0.25);
+      if (this.rainGain) {
+        this.rainGain.gain.setTargetAtTime(AUDIO_MANIFEST.storm_rain.baseGain, now, 0.3);
+        this.ambientFilter.frequency.setTargetAtTime(360, now, 0.25);
+        this.ambientFilter.Q.setTargetAtTime(0.7, now, 0.25);
+        this.ambientGain.gain.setTargetAtTime(0.012, now, 0.25);
+      } else {
+        this.ambientFilter.frequency.setTargetAtTime(920, now, 0.25);
+        this.ambientFilter.Q.setTargetAtTime(0.65, now, 0.25);
+        this.ambientGain.gain.setTargetAtTime(0.055, now, 0.25);
+      }
     } else {
+      if (this.rainGain) {
+        this.rainGain.gain.setTargetAtTime(0, now, 0.25);
+      }
       this.ambientFilter.frequency.setTargetAtTime(260, now, 0.25);
       this.ambientFilter.Q.setTargetAtTime(0.9, now, 0.25);
       this.ambientGain.gain.setTargetAtTime(0.018, now, 0.25);
@@ -383,7 +749,9 @@ export class SoundManager {
           this.triggerExplosion(
             ev.weapon === 'airstrike' || ev.weapon === 'barrel'
               ? Math.max(0.75, atten)
-              : Math.max(0.45, atten)
+              : Math.max(0.45, atten),
+            130,
+            ev.weapon === 'airstrike' || ev.weapon === 'barrel'
           );
           break;
         case 'grenade':
@@ -403,7 +771,8 @@ export class SoundManager {
           break;
         case 'reload':
           if (ev.actorId === focusedSoldierId) {
-            this.triggerReloadClick(0.8);
+            const actor = soldiers.find((s) => s.id === ev.actorId);
+            this.triggerReloadClick(0.8, actor?.role);
           }
           break;
         case 'emp':
@@ -447,9 +816,20 @@ export class SoundManager {
     if (delayOffsetSec === 0 && nowMs - this.lastShotAt < minCooldown) return;
     this.lastShotAt = nowMs;
 
+    const amp = Math.max(0.18, Math.min(1, intensity));
+    const sampleKey: AudioAssetKey =
+      role === 'sniper' ? 'sniper' : role === 'cqb' ? 'cqb' : role === 'medic' ? 'medic' : 'assault';
+    if (
+      this.playSampled(sampleKey, {
+        intensity: amp,
+        delaySec: delayOffsetSec,
+      })
+    ) {
+      return;
+    }
+
     const ctx = this.ctx;
     const now = ctx.currentTime + delayOffsetSec;
-    const amp = Math.max(0.18, Math.min(1, intensity));
     const jitter = 0.93 + Math.random() * 0.14;
     const satTarget = this.gunSaturator || this.compressor;
     const randOffset = Math.random() * 0.8;
@@ -552,9 +932,11 @@ export class SoundManager {
     if (nowMs - this.lastHitAt < (highPriority ? 35 : 65)) return;
     this.lastHitAt = nowMs;
 
+    const amp = Math.max(0.15, Math.min(1, intensity));
+    if (this.playSampled('armor_hit', { intensity: amp })) return;
+
     const ctx = this.ctx;
     const now = ctx.currentTime;
-    const amp = Math.max(0.15, Math.min(1, intensity));
     const buf = this.crackBuffer || this.noiseBuffer;
     if (!buf) return;
 
@@ -580,8 +962,10 @@ export class SoundManager {
     if (nowMs - this.lastGrenadeThrowAt < 180) return;
     this.lastGrenadeThrowAt = nowMs;
 
-    const now = this.ctx.currentTime;
     const amp = Math.max(0.2, Math.min(1, intensity));
+    if (this.playSampled('grenade_throw', { intensity: amp })) return;
+
+    const now = this.ctx.currentTime;
 
     // Clic mecánico de espoleta + ráfaga de lanzamiento
     const buf = this.crackBuffer || this.noiseBuffer;
@@ -620,15 +1004,24 @@ export class SoundManager {
     }
   }
 
-  private triggerExplosion(intensity = 0.85, minCooldownMs = 130): void {
+  private triggerExplosion(intensity = 0.85, minCooldownMs = 130, heavyBlast = false): void {
     if (!this.ctx || !this.compressor || this.muted) return;
     const nowMs = performance.now();
     if (nowMs - this.lastExplosionAt < minCooldownMs) return;
     this.lastExplosionAt = nowMs;
 
+    const amp = Math.max(0.25, Math.min(1, intensity));
+    if (
+      this.playSampled('explosion', {
+        intensity: heavyBlast ? Math.min(1.15, amp * 1.12) : amp,
+        playbackRate: heavyBlast ? 0.86 : 1.0,
+      })
+    ) {
+      return;
+    }
+
     const ctx = this.ctx;
     const now = ctx.currentTime;
-    const amp = Math.max(0.25, Math.min(1, intensity));
     const satTarget = this.gunSaturator || this.compressor;
 
     // Detonación real sin onda sinusoidal descendente caricaturesca:
@@ -676,9 +1069,11 @@ export class SoundManager {
     if (nowMs - this.lastMeleeAt < 110) return;
     this.lastMeleeAt = nowMs;
 
+    const amp = Math.max(0.2, Math.min(1, intensity));
+    if (this.playSampled('melee_hit', { intensity: amp })) return;
+
     const ctx = this.ctx;
     const now = ctx.currentTime;
-    const amp = Math.max(0.2, Math.min(1, intensity));
 
     // Golpe seco grave en cuerpo/equipo
     const osc = ctx.createOscillator();
@@ -718,9 +1113,11 @@ export class SoundManager {
     if (nowMs - this.lastDestroyAt < 120) return;
     this.lastDestroyAt = nowMs;
 
+    const amp = Math.max(0.2, Math.min(1, intensity));
+    if (this.playSampled('structure_destroy', { intensity: amp })) return;
+
     const ctx = this.ctx;
     const now = ctx.currentTime;
-    const amp = Math.max(0.2, Math.min(1, intensity));
     const buf = this.crackBuffer || this.noiseBuffer;
     if (buf) {
       const shatter = ctx.createBufferSource();
@@ -761,6 +1158,8 @@ export class SoundManager {
     if (nowMs - this.lastHealAt < 340) return;
     this.lastHealAt = nowMs;
 
+    if (this.playSampled('heal_chime', { intensity })) return;
+
     const now = this.ctx.currentTime;
     const freqs = [523.25, 659.25, 783.99];
     freqs.forEach((f, idx) => {
@@ -784,6 +1183,8 @@ export class SoundManager {
     const nowMs = performance.now();
     if (nowMs - this.lastKillAt < minCooldownMs) return;
     this.lastKillAt = nowMs;
+
+    if (this.playSampled('kill_stinger', { intensity })) return;
 
     const now = this.ctx.currentTime;
     const notes = [880, 587.33];
@@ -819,13 +1220,17 @@ export class SoundManager {
     osc.stop(now + 0.25);
   }
 
-  private triggerReloadClick(intensity = 0.7): void {
+  private triggerReloadClick(intensity = 0.7, role?: SoldierRole): void {
     if (!this.ctx || !this.compressor || this.muted) return;
+    const amp = Math.max(0.2, Math.min(1, intensity));
+    const key: AudioAssetKey =
+      role === 'medic' || role === 'cqb' ? 'reload_pistol' : 'reload_rifle';
+    if (this.playSampled(key, { intensity: amp })) return;
+
     const buf = this.crackBuffer || this.noiseBuffer;
     if (!buf) return;
     const ctx = this.ctx;
     const now = ctx.currentTime;
-    const amp = Math.max(0.2, Math.min(1, intensity));
 
     // Secuencia mecánica realista en 3 pasos: soltar cargador -> encajar nuevo -> montar cerrojo
     const stages: { delay: number; freq: number; q: number; dur: number; gain: number }[] = [
@@ -854,9 +1259,11 @@ export class SoundManager {
 
   private triggerEmpShock(intensity = 0.8): void {
     if (!this.ctx || !this.compressor || this.muted) return;
+    const amp = Math.max(0.2, Math.min(1, intensity));
+    if (this.playSampled('emp_shock', { intensity: amp })) return;
+
     const ctx = this.ctx;
     const now = ctx.currentTime;
-    const amp = Math.max(0.2, Math.min(1, intensity));
 
     const osc = ctx.createOscillator();
     const g = ctx.createGain();
@@ -888,7 +1295,10 @@ export class SoundManager {
   }
 
   private triggerSmokeHiss(intensity = 0.7): void {
-    if (!this.ctx || !this.compressor || this.muted || !this.noiseBuffer) return;
+    if (!this.ctx || !this.compressor || this.muted) return;
+    if (this.playSampled('smoke_hiss', { intensity })) return;
+    if (!this.noiseBuffer) return;
+
     const now = this.ctx.currentTime;
     const src = this.ctx.createBufferSource();
     src.buffer = this.noiseBuffer;
@@ -907,6 +1317,8 @@ export class SoundManager {
 
   private triggerDroneDeploy(intensity = 0.75): void {
     if (!this.ctx || !this.compressor || this.muted) return;
+    if (this.playSampled('drone_deploy', { intensity })) return;
+
     const now = this.ctx.currentTime;
     const osc = this.ctx.createOscillator();
     const g = this.ctx.createGain();
@@ -927,12 +1339,14 @@ export class SoundManager {
     if (nowMs - this.lastDroneShotAt < 58) return;
     this.lastDroneShotAt = nowMs;
 
+    const amp = Math.max(0.2, Math.min(1, intensity));
+    if (this.playSampled('drone_shot', { intensity: amp })) return;
+
     const ctx = this.ctx;
     const now = ctx.currentTime;
-    const amp = Math.max(0.2, Math.min(1, intensity));
     const satTarget = this.gunSaturator || this.compressor;
 
-    // Estampido balístico corto de torreta ligera (cero láser sine 1320->420Hz)
+    // Estampido balístico corto de torreta ligera (respaldo procedural)
     const src = ctx.createBufferSource();
     src.buffer = this.crackBuffer;
     const bp = ctx.createBiquadFilter();
@@ -990,6 +1404,7 @@ export class SoundManager {
   public playUiClick(): void {
     this.runWithUnlockedContext((ctx) => {
       if (!this.compressor) return;
+      if (this.playSampled('ui_click', { intensity: 1 })) return;
       const now = ctx.currentTime;
       const osc = ctx.createOscillator();
       const g = ctx.createGain();
@@ -1008,6 +1423,7 @@ export class SoundManager {
   public playBetConfirm(): void {
     this.runWithUnlockedContext((ctx) => {
       if (!this.compressor) return;
+      if (this.playSampled('bet_confirm', { intensity: 1 })) return;
       const now = ctx.currentTime;
       [587.33, 880].forEach((f, idx) => {
         if (!this.compressor) return;
@@ -1029,6 +1445,7 @@ export class SoundManager {
   public playRoundStart(): void {
     this.runWithUnlockedContext((ctx) => {
       if (!this.compressor) return;
+      if (this.playSampled('round_start', { intensity: 1 })) return;
       const now = ctx.currentTime;
       [440, 554.37, 659.25].forEach((f, idx) => {
         if (!this.compressor) return;
@@ -1050,6 +1467,14 @@ export class SoundManager {
   public playVictoryFanfare(wonBet: boolean): void {
     this.runWithUnlockedContext((ctx) => {
       if (!this.compressor) return;
+      if (
+        this.playSampled('victory_fanfare', {
+          intensity: wonBet ? 1.0 : 0.78,
+          playbackRate: wonBet ? 1.04 : 0.9,
+        })
+      ) {
+        return;
+      }
       const now = ctx.currentTime;
       const notes = wonBet ? [523.25, 659.25, 783.99, 1046.5, 1318.51] : [523.25, 659.25, 783.99, 1046.5];
       notes.forEach((f, idx) => {
@@ -1076,9 +1501,11 @@ export class SoundManager {
     if (nowMs - this.lastGrenadeBounceAt < 85) return;
     this.lastGrenadeBounceAt = nowMs;
 
+    const amp = Math.max(0.12, Math.min(0.85, intensity));
+    if (this.playSampled('grenade_bounce', { intensity: amp })) return;
+
     const ctx = this.ctx;
     const now = ctx.currentTime;
-    const amp = Math.max(0.12, Math.min(0.85, intensity));
 
     // Metallic clink of grenade body off concrete/stone + short damped surface thud
     const osc = ctx.createOscillator();
@@ -1119,10 +1546,17 @@ export class SoundManager {
     }
     try {
       this.ambientSource?.stop();
+      this.rainSource?.stop();
       void this.ctx?.close();
-    } catch {
-      // ignore cleanup error
+    } catch (err) {
+      console.warn('[SoundManager] dispose cleanup warning:', err);
     }
+    this.decodedBuffers.clear();
+    this.loadingUrls.clear();
+    this.rainSource = null;
+    this.rainGain = null;
+    this.ambientSource = null;
+    this.preloadStarted = false;
     this.ctx = null;
     this.initialized = false;
   }
