@@ -24,7 +24,13 @@ import { ArenaPhysicsEngine, hasLineOfSight } from './arenaPhysics';
 import { EconomyStore } from './economyStore';
 import { RoomManager } from './rooms';
 import { WsRateLimiter } from '../server';
-import { AI_STATE_LABELS, SQUAD_ROLE_PATTERN } from '../shared/types';
+import {
+  AI_STATE_LABELS,
+  AMMO_CATALOG,
+  ROLE_WEAPONS,
+  SQUAD_ROLE_PATTERN,
+  WEAPON_CATALOG,
+} from '../shared/types';
 import { AUDIO_MANIFEST, SoundManager, extractNewEvents } from '../src/lib/soundManager';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -1528,3 +1534,491 @@ test('SoundManager handles headless environments and volume/mute state safely wi
   sm.dispose();
   assert.equal(sm.isInitialized(), false);
 });
+
+test('WEAPON_CATALOG, AMMO_CATALOG, and m870 multi-pellet shotgun discharge behave as configured', () => {
+  const weaponIds = Object.keys(WEAPON_CATALOG);
+  assert.equal(weaponIds.length, 12, 'expected 12 tactical firearms in WEAPON_CATALOG');
+  assert.deepEqual(Object.keys(AMMO_CATALOG).sort(), ['ap', 'fmj', 'jhp']);
+  for (const role of ['assault', 'sniper', 'medic', 'cqb'] as const) {
+    assert.ok(ROLE_WEAPONS[role].length >= 2, `role ${role} should have multiple weapon options`);
+    for (const wid of ROLE_WEAPONS[role]) {
+      assert.ok(WEAPON_CATALOG[wid], `missing weapon spec for ${wid}`);
+    }
+  }
+
+  const baseMap = generateArenaMap('bunker', 4201);
+  const openMap = { ...baseMap, elevationZones: [], obstacles: [] };
+  const engine = new ArenaPhysicsEngine(openMap, 'dry', undefined, 'training');
+  for (const s of engine.soldiers) {
+    s.alive = false;
+    s.hp = 0;
+  }
+
+  const shooter = engine.soldiers.find((s) => s.team === 0 && s.role === 'cqb')!;
+  const target = engine.soldiers.find((s) => s.team === 1)!;
+  shooter.alive = true;
+  shooter.hp = 120;
+  shooter.weaponId = 'm870';
+  shooter.ammoType = 'jhp';
+  shooter.ammo = 6;
+  shooter.maxAmmo = 6;
+  shooter.fireCd = 0;
+  shooter.stunTimer = 0;
+  shooter.flashedTimer = 0;
+  shooter.reloading = false;
+  shooter.x = 300;
+  shooter.y = 400;
+  shooter.angle = 0;
+
+  target.alive = true;
+  target.hp = 120;
+  target.x = 410;
+  target.y = 400;
+
+  engine.step();
+  const pellets = engine.projectiles.filter((p) => p.ownerId === shooter.id && p.weaponId === 'm870');
+  assert.equal(pellets.length, WEAPON_CATALOG.m870.pellets, 'm870 should fire 6 pellets per shell');
+  assert.equal(pellets[0].ammoType, 'jhp');
+});
+
+test('Localized wounds apply reload/jump penalties and cover bandaging stops hemorrhage', () => {
+  const baseMap = generateArenaMap('bunker', 4201);
+  const map = { ...baseMap, elevationZones: [], obstacles: [] };
+  const engine = new ArenaPhysicsEngine(map, 'dry', undefined, 'training');
+  for (const s of engine.soldiers) {
+    s.alive = false;
+    s.hp = 0;
+  }
+
+  const sol = engine.soldiers[0];
+  sol.alive = true;
+  sol.hp = 90;
+  sol.ammo = 4;
+  sol.maxAmmo = 30;
+  sol.stunTimer = 0;
+  sol.flashedTimer = 0;
+  sol.reloading = false;
+  sol.wounds.arms = true;
+  sol.wounds.legs = true;
+  sol.jumpCd = 0;
+  sol.stamina = 100;
+
+  const spec = WEAPON_CATALOG[sol.weaponId];
+  assert.equal(engine.triggerJump(sol), false, 'leg wound must disable jumping');
+  assert.equal(engine.startReload(sol), true, 'should start reload with arm wound');
+  assert.ok(
+    Math.abs(sol.reloadTimer - spec.reloadTime * 1.35) < 0.02,
+    'arm wound should increase reload duration by 1.35x'
+  );
+
+  // Clear reload and test self-bandaging when bleeding with no visible enemy
+  sol.reloading = false;
+  sol.reloadTimer = 0;
+  sol.ammo = sol.maxAmmo;
+  sol.wounds.torso = true;
+  sol.bleedRate = 2.4;
+  sol.inCover = true;
+  sol.bandageTimer = 0;
+
+  const enemy = engine.soldiers[5];
+  enemy.alive = true;
+  enemy.hp = 100;
+  enemy.x = 1100;
+  enemy.y = 850;
+  sol.x = 200;
+  sol.y = 200;
+
+  // Step ~90 frames (1.5s) -> self-bandage should complete at 1.35s
+  for (let i = 0; i < 95; i++) {
+    engine.step();
+  }
+  const evs = engine.drainEvents();
+  assert.equal(sol.bleedRate, 0, 'self-bandage should stop arterial bleeding');
+  assert.equal(sol.wounds.torso, false, 'self-bandage should clear torso wound');
+  assert.ok(evs.some((e) => e.kind === 'bandage' && e.actorId === sol.id), 'should emit bandage event');
+});
+
+test('Downed incapacitation triggers Medic revive_ally and restores downed operator', () => {
+  const baseMap = generateArenaMap('bunker', 4201);
+  const map = { ...baseMap, elevationZones: [], obstacles: [] };
+  const engine = new ArenaPhysicsEngine(map, 'dry', undefined, 'training');
+  for (const s of engine.soldiers) {
+    s.alive = false;
+    s.hp = 0;
+  }
+
+  const medic = engine.soldiers.find((s) => s.team === 0 && s.role === 'medic')!;
+  const ally = engine.soldiers.find((s) => s.team === 0 && s.id !== medic.id)!;
+  const enemy = engine.soldiers.find((s) => s.team === 1)!;
+
+  medic.alive = true;
+  medic.hp = 100;
+  medic.x = 280;
+  medic.y = 400;
+
+  ally.alive = true;
+  ally.hp = 12;
+  ally.armor = 0;
+  ally.helmet = 0;
+  ally.x = 310;
+  ally.y = 400;
+
+  enemy.alive = true;
+  enemy.hp = 100;
+  enemy.x = 900;
+  enemy.y = 700;
+
+  // Non-overkill damage (hp -> -2) should put ally into downed state rather than instant kill
+  ally.hp = -2;
+  (engine as any).handleDefeatOrDowned(enemy, ally, 'rifle', enemy.team, false);
+  assert.equal(ally.downed, true, 'soldier with standing teammate should enter downed state');
+  assert.equal(ally.alive, true, 'downed soldier remains alive awaiting revive');
+
+  const downedEvs = engine.drainEvents();
+  assert.ok(downedEvs.some((e) => e.kind === 'downed' && e.targetId === ally.id));
+
+  // Medic approaches and revives within ~1.4s
+  for (let i = 0; i < 110; i++) {
+    engine.step();
+    if (!ally.downed) break;
+  }
+  const reviveEvs = engine.drainEvents();
+  assert.equal(ally.downed, false, 'medic should revive downed teammate');
+  assert.ok(ally.hp > 0, 'revived teammate should regain positive HP');
+  assert.ok(reviveEvs.some((e) => e.kind === 'revive' && e.actorId === medic.id && e.targetId === ally.id));
+});
+
+test('Near-miss suppression, obstacle ballistic penetration, and shallow-angle ricochet work accurately', () => {
+  const baseMap = generateArenaMap('bunker', 4201);
+  const testMap = {
+    ...baseMap,
+    elevationZones: [],
+    obstacles: [
+      {
+        id: 101,
+        kind: 'cover' as const,
+        material: 'sandbag' as const,
+        x: 400,
+        y: 260,
+        w: 22,
+        h: 120,
+        hp: 200,
+        maxHp: 200,
+        destroyed: false,
+      },
+      {
+        id: 102,
+        kind: 'wall' as const,
+        material: 'metal' as const,
+        x: 400,
+        y: 560,
+        w: 260,
+        h: 80,
+        hp: 800,
+        maxHp: 800,
+        destroyed: false,
+      },
+    ],
+  };
+  const engine = new ArenaPhysicsEngine(testMap, 'dry', undefined, 'training');
+  for (const s of engine.soldiers) {
+    s.alive = false;
+    s.hp = 0;
+  }
+
+  const target = engine.soldiers.find((s) => s.team === 1)!;
+  target.alive = true;
+  target.hp = 100;
+  target.suppression = 0;
+  target.x = 640;
+  target.y = 320;
+
+  // 1) Near-miss sniper bullet (22px above target) triggers suppression
+  engine.projectiles.push({
+    id: 9001,
+    ownerId: 0,
+    team: 0,
+    kind: 'sniper',
+    ammoType: 'fmj',
+    weaponId: 'awm',
+    weapon: 'sniper',
+    penetration: 0.95,
+    bleedChance: 0.55,
+    ricocheted: false,
+    penetrated: false,
+    x: 620,
+    y: 298,
+    z: 18,
+    vx: 1320,
+    vy: 0,
+    vz: 0,
+    damage: 78,
+    distLeft: 400,
+    fuse: 0,
+  });
+  engine.step();
+  assert.ok(target.suppression >= 20, `near-miss round must raise suppression (got ${target.suppression})`);
+
+  // 2) AWM AP round penetrates 22px sandbag cover
+  engine.projectiles.push({
+    id: 9002,
+    ownerId: 0,
+    team: 0,
+    kind: 'sniper',
+    ammoType: 'ap',
+    weaponId: 'awm',
+    weapon: 'sniper',
+    penetration: 0.95,
+    bleedChance: 0.55,
+    ricocheted: false,
+    penetrated: false,
+    x: 392,
+    y: 320,
+    z: 18,
+    vx: 1320,
+    vy: 0,
+    vz: 0,
+    damage: 85,
+    distLeft: 500,
+    fuse: 0,
+  });
+  engine.step();
+  const penProj = engine.projectiles.find((p) => p.id === 9002);
+  assert.ok(penProj && penProj.penetrated === true, 'AWM AP round should penetrate thin sandbag cover');
+
+  // 3) Shallow-angle bullets against metal wall produce at least one ricochet event
+  for (let k = 0; k < 12; k++) {
+    engine.projectiles.push({
+      id: 9100 + k,
+      ownerId: 0,
+      team: 0,
+      kind: 'bullet',
+      ammoType: 'ap',
+      weaponId: 'mk18',
+      weapon: 'rifle',
+      penetration: 0.56,
+      bleedChance: 0.25,
+      ricocheted: false,
+      penetrated: false,
+      x: 450,
+      y: 559,
+      z: 18,
+      vx: 850,
+      vy: 140, // shallow ~9 deg incidence crossing y=560 metal wall on first tick
+      vz: 0,
+      damage: 24,
+      distLeft: 400,
+      fuse: 0,
+    });
+  }
+  engine.step();
+  const evs = engine.drainEvents();
+  assert.ok(evs.some((e) => e.kind === 'penetration'), 'should emit penetration event');
+  assert.ok(evs.some((e) => e.kind === 'ricochet'), 'shallow-angle metal wall hits should emit ricochet event');
+});
+
+test('Flashbang blinds exposed enemy while tall walls block flash effect', () => {
+  const baseMap = generateArenaMap('bunker', 4201);
+  const map = {
+    ...baseMap,
+    elevationZones: [],
+    obstacles: [
+      {
+        id: 201,
+        kind: 'wall' as const,
+        material: 'concrete' as const,
+        x: 460,
+        y: 300,
+        w: 32,
+        h: 200,
+        hp: 900,
+        maxHp: 900,
+        destroyed: false,
+      },
+    ],
+  };
+  const engine = new ArenaPhysicsEngine(map, 'dry', undefined, 'training');
+  for (const s of engine.soldiers) {
+    s.alive = false;
+    s.hp = 0;
+  }
+
+  const exposed = engine.soldiers[5];
+  exposed.alive = true;
+  exposed.hp = 100;
+  exposed.x = 380;
+  exposed.y = 400;
+  exposed.angle = 0; // looking toward flash at x=430
+
+  const shielded = engine.soldiers[6];
+  shielded.alive = true;
+  shielded.hp = 100;
+  shielded.x = 520; // behind concrete wall x=460..492
+  shielded.y = 400;
+
+  engine.projectiles.push({
+    id: 9201,
+    ownerId: 0,
+    team: 0,
+    kind: 'grenade',
+    grenadeType: 'flashbang',
+    ammoType: 'fmj',
+    weapon: 'flashbang',
+    penetration: 0,
+    bleedChance: 0,
+    ricocheted: false,
+    penetrated: false,
+    x: 430,
+    y: 400,
+    z: 4,
+    vx: 0,
+    vy: 0,
+    vz: 0,
+    damage: 0,
+    distLeft: 999,
+    fuse: 0.01,
+  });
+
+  engine.step();
+  const evs = engine.drainEvents();
+  assert.ok(evs.some((e) => e.kind === 'flash'), 'flashbang must emit flash event');
+  assert.ok(exposed.flashedTimer >= 2.0, 'exposed enemy looking at flashbang must be blinded');
+  assert.equal(exposed.suppression, 100, 'flashbang must spike suppression to 100');
+  assert.equal(shielded.flashedTimer, 0, 'tall concrete wall must block flashbang effect');
+});
+
+test('Killstreaks 5..7 deploy sentry_turret, supply_drop, and emp_jammer with full tactical interaction', () => {
+  const baseMap = generateArenaMap('bunker', 4201);
+  const map = { ...baseMap, elevationZones: [], obstacles: [] };
+  const engine = new ArenaPhysicsEngine(map, 'dry', undefined, 'training');
+  for (const s of engine.soldiers) {
+    s.alive = false;
+    s.hp = 0;
+  }
+
+  const hero = engine.soldiers[0];
+  hero.alive = true;
+  hero.hp = 115;
+  hero.x = 300;
+  hero.y = 400;
+  hero.angle = 0;
+
+  const injuredAlly = engine.soldiers[1];
+  injuredAlly.alive = true;
+  injuredAlly.hp = 45;
+  injuredAlly.armor = 5;
+  injuredAlly.helmet = 5;
+  injuredAlly.ammo = 2;
+  injuredAlly.fireCd = 2.0;
+  injuredAlly.bleedRate = 2.0;
+  injuredAlly.wounds.torso = true;
+  injuredAlly.x = 305;
+  injuredAlly.y = 425;
+
+  const enemy = engine.soldiers[5];
+  enemy.alive = true;
+  enemy.hp = 100;
+  enemy.x = 500;
+  enemy.y = 400;
+
+  // Trigger streak 5 (sentry_turret) and 6 (supply_drop)
+  hero.streak = 5;
+  assert.equal(engine.maybeTriggerKillstreak(hero), 'sentry_turret');
+  hero.streak = 6;
+  assert.equal(engine.maybeTriggerKillstreak(hero), 'supply_drop');
+
+  // Step 25 ticks: sentry fires at enemy, supply_drop resupplies injuredAlly
+  for (let i = 0; i < 25; i++) {
+    engine.step();
+  }
+  const evs1 = engine.drainEvents();
+  assert.ok(evs1.some((e) => e.kind === 'streak_sentry'));
+  assert.ok(evs1.some((e) => e.kind === 'streak_supply'));
+  assert.ok(injuredAlly.armor > 30, 'supply drop should replenish armor plates');
+  assert.equal(injuredAlly.bleedRate, 0, 'supply drop should stop bleeding');
+  assert.equal(injuredAlly.ammo, injuredAlly.maxAmmo, 'supply drop should refill magazine');
+
+  // Enemy deploys emp_jammer within 220px of hero's sentry_turret
+  hero.streak = 7;
+  assert.equal(engine.maybeTriggerKillstreak(hero), 'emp_jammer');
+  const enemyJammerHero = engine.soldiers[6];
+  enemyJammerHero.alive = true;
+  enemyJammerHero.hp = 100;
+  enemyJammerHero.x = 340;
+  enemyJammerHero.y = 400;
+  engine.triggerKillstreak(enemyJammerHero, 'emp_jammer');
+  engine.step();
+
+  const sentry = engine.deployables.find((d) => d.kind === 'sentry_turret' && d.team === hero.team);
+  assert.ok(sentry && sentry.stunTimer > 0, 'enemy emp_jammer must disable sentry turret');
+
+  const soldierSnaps = engine.getSoldierSnapshots();
+  const deploySnaps = engine.getDeployableSnapshots();
+  assert.equal(soldierSnaps.length, 15);
+  assert.ok(soldierSnaps[0].weaponId && soldierSnaps[0].weaponId in WEAPON_CATALOG);
+  assert.ok(deploySnaps.some((d) => d.kind === 'emp_jammer'));
+});
+
+test('Exiting Turbo Training or switching to rookie mode resets simSpeed to 1x and stops active training', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'evorace-turbo-exit-'));
+  const sentMessages: any[] = [];
+  const rm = new RoomManager(
+    path.join(tmpDir, 'evo.json'),
+    path.join(tmpDir, 'econ.json')
+  );
+  try {
+    const fakeWs = {
+      readyState: 1,
+      bufferedAmount: 0,
+      send: (raw: string) => {
+        try {
+          sentMessages.push(JSON.parse(raw));
+        } catch {
+          // ignore
+        }
+      },
+    } as any;
+    const session = rm.registerConnection(fakeWs);
+    rm.authenticateGuest(session, 'TurboTester');
+
+    // 1. Enter Turbo Training -> simSpeed = 100, training active
+    rm.createPrivateRoom(session, {
+      arenaSubMode: 'training',
+      autoStartTraining: true,
+      targetRounds: 20,
+    });
+    const getLastState = () => [...sentMessages].reverse().find((m) => m.type === 'room:state')?.state;
+    assert.equal(getLastState().simSpeed, 100);
+    assert.equal(getLastState().trainingBatch.active, true);
+    assert.equal(getLastState().phase, 'RACING');
+
+    // 2. Stopping training resets simSpeed back to 1x
+    rm.stopTrainingBatch(session);
+    assert.equal(getLastState().trainingBatch.active, false);
+    assert.equal(getLastState().phase, 'LOBBY');
+    assert.equal(getLastState().simSpeed, 1);
+
+    // 3. Re-enter Turbo Training, then switch straight to rookie mode -> stops training & resets simSpeed = 1
+    rm.startTrainingBatch(session, 20);
+    assert.equal(getLastState().simSpeed, 100);
+    assert.equal(getLastState().trainingBatch.active, true);
+
+    rm.configureRoom(session, { arenaSubMode: 'rookie' });
+    const afterRookie = getLastState();
+    assert.equal(afterRookie.trainingBatch.active, false);
+    assert.equal(afterRookie.arenaSubMode, 'rookie');
+    assert.equal(afterRookie.phase, 'LOBBY');
+    assert.equal(afterRookie.simSpeed, 1);
+
+    // 4. Manual 100x in rookie mode -> switching/reconfiguring rookie resets simSpeed = 1
+    rm.setSimControls(session, { simSpeed: 100 });
+    assert.equal(getLastState().simSpeed, 100);
+    rm.configureRoom(session, { arenaSubMode: 'rookie' });
+    assert.equal(getLastState().simSpeed, 1);
+  } finally {
+    rm.stop();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+

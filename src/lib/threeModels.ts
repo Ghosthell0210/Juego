@@ -2223,11 +2223,141 @@ export function disposeThreeHierarchy(obj: THREE.Object3D): void {
   });
 }
 
+export interface DeployableRig3D {
+  root: THREE.Group;
+  turretGroup: THREE.Group;
+  turretHead: THREE.Group;
+  muzzleFlash: THREE.Mesh;
+  supplyGroup: THREE.Group;
+  jammerGroup: THREE.Group;
+  pulseRing: THREE.Mesh;
+  teamMat: THREE.MeshStandardMaterial;
+  coreMat: THREE.MeshStandardMaterial;
+  hpBarGroup: THREE.Group;
+  hpFill: THREE.Mesh;
+}
+
+export function createDeployable3D(): DeployableRig3D {
+  const root = new THREE.Group();
+  const frameMat = new THREE.MeshStandardMaterial({ color: 0x334155, roughness: 0.45, metalness: 0.72 });
+  const steelMat = new THREE.MeshStandardMaterial({ color: 0x475569, roughness: 0.35, metalness: 0.85 });
+  const oliveCrateMat = new THREE.MeshStandardMaterial({ color: 0x3f5327, roughness: 0.65, metalness: 0.25 });
+  const teamMat = new THREE.MeshStandardMaterial({ color: 0x06b6d4, roughness: 0.4, metalness: 0.55 });
+  const coreMat = new THREE.MeshStandardMaterial({
+    color: 0x22d3ee,
+    emissive: 0x22d3ee,
+    emissiveIntensity: 1.35,
+    roughness: 0.2,
+  });
+
+  // 1. Sentry Turret (Tripod + swiveling dual barrel head)
+  const turretGroup = new THREE.Group();
+  const baseDisc = new THREE.Mesh(new THREE.CylinderGeometry(0.42, 0.52, 0.16, 8), frameMat);
+  baseDisc.position.y = 0.08;
+  turretGroup.add(baseDisc);
+  const mast = new THREE.Mesh(new THREE.CylinderGeometry(0.11, 0.15, 0.62, 8), steelMat);
+  mast.position.y = 0.45;
+  turretGroup.add(mast);
+
+  const turretHead = new THREE.Group();
+  turretHead.position.y = 0.82;
+  const housing = new THREE.Mesh(new THREE.BoxGeometry(0.48, 0.26, 0.36), teamMat);
+  housing.castShadow = true;
+  turretHead.add(housing);
+  const sensor = new THREE.Mesh(new THREE.BoxGeometry(0.1, 0.12, 0.16), coreMat);
+  sensor.position.set(0.24, 0.06, 0);
+  turretHead.add(sensor);
+  const barrel = new THREE.Mesh(new THREE.CylinderGeometry(0.045, 0.055, 0.65, 8).rotateZ(Math.PI / 2), steelMat);
+  barrel.position.set(0.42, -0.02, 0);
+  turretHead.add(barrel);
+
+  const muzzleFlash = new THREE.Mesh(
+    new THREE.ConeGeometry(0.09, 0.32, 6).rotateZ(-Math.PI / 2),
+    new THREE.MeshBasicMaterial({
+      color: 0xfbbf24,
+      transparent: true,
+      opacity: 0.9,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+    })
+  );
+  muzzleFlash.position.set(0.84, -0.02, 0);
+  muzzleFlash.visible = false;
+  turretHead.add(muzzleFlash);
+  turretGroup.add(turretHead);
+
+  // 2. Tactical Supply Drop Crate
+  const supplyGroup = new THREE.Group();
+  const crateBox = new THREE.Mesh(new THREE.BoxGeometry(0.95, 0.56, 0.72), oliveCrateMat);
+  crateBox.position.y = 0.28;
+  crateBox.castShadow = true;
+  const crateTrim = new THREE.Mesh(new THREE.BoxGeometry(0.98, 0.12, 0.75), teamMat);
+  crateTrim.position.y = 0.34;
+  const beacon = new THREE.Mesh(new THREE.CylinderGeometry(0.06, 0.06, 0.28, 8), coreMat);
+  beacon.position.set(0, 0.68, 0);
+  supplyGroup.add(crateBox, crateTrim, beacon);
+
+  // 3. EMP Jammer Pylon
+  const jammerGroup = new THREE.Group();
+  const jamBase = new THREE.Mesh(new THREE.CylinderGeometry(0.32, 0.44, 0.22, 8), frameMat);
+  jamBase.position.y = 0.11;
+  const jamMast = new THREE.Mesh(new THREE.CylinderGeometry(0.07, 0.11, 1.05, 8), steelMat);
+  jamMast.position.y = 0.72;
+  const jamOrb = new THREE.Mesh(new THREE.OctahedronGeometry(0.22, 0), coreMat);
+  jamOrb.position.y = 1.32;
+  const jamCollar = new THREE.Mesh(new THREE.TorusGeometry(0.26, 0.035, 6, 16).rotateX(Math.PI / 2), teamMat);
+  jamCollar.position.y = 0.96;
+  jammerGroup.add(jamBase, jamMast, jamOrb, jamCollar);
+
+  const pulseRing = new THREE.Mesh(
+    new THREE.RingGeometry(0.88, 1.0, 28).rotateX(-Math.PI / 2),
+    new THREE.MeshBasicMaterial({
+      color: 0xa855f7,
+      transparent: true,
+      opacity: 0.36,
+      side: THREE.DoubleSide,
+      depthWrite: false,
+    })
+  );
+  pulseRing.position.y = 0.05;
+  pulseRing.visible = false;
+
+  const hpBarGroup = new THREE.Group();
+  hpBarGroup.position.set(0, 1.65, 0);
+  const hpBg = new THREE.Mesh(
+    new THREE.PlaneGeometry(0.76, 0.08),
+    new THREE.MeshBasicMaterial({ color: 0x06080d, side: THREE.DoubleSide })
+  );
+  const hpFill = new THREE.Mesh(
+    new THREE.PlaneGeometry(0.7, 0.05),
+    new THREE.MeshBasicMaterial({ color: 0x22d3ee, side: THREE.DoubleSide })
+  );
+  hpFill.position.z = 0.01;
+  hpBarGroup.add(hpBg, hpFill);
+
+  root.add(turretGroup, supplyGroup, jammerGroup, pulseRing, hpBarGroup);
+
+  return {
+    root,
+    turretGroup,
+    turretHead,
+    muzzleFlash,
+    supplyGroup,
+    jammerGroup,
+    pulseRing,
+    teamMat,
+    coreMat,
+    hpBarGroup,
+    hpFill,
+  };
+}
+
 export interface GrenadeSharedTemplates {
   buildGrenadeSlot: () => {
     fragGroup: THREE.Group;
     empGroup: THREE.Group;
     smokeGroup: THREE.Group;
+    flashGroup: THREE.Group;
   };
   dispose: () => void;
 }
@@ -2266,6 +2396,13 @@ export function createGrenadeMeshes3D(): GrenadeSharedTemplates {
     emissiveIntensity: 0.45,
     roughness: 0.5,
   });
+  const flashBodyMat = new THREE.MeshStandardMaterial({ color: 0x0f172a, roughness: 0.35, metalness: 0.75 });
+  const flashGlowMat = new THREE.MeshStandardMaterial({
+    color: 0xffffff,
+    emissive: 0xbae6fd,
+    emissiveIntensity: 1.35,
+    roughness: 0.2,
+  });
 
   const buildGrenadeSlot = () => {
     // M67 Fragmentation Grenade
@@ -2300,7 +2437,15 @@ export function createGrenadeMeshes3D(): GrenadeSharedTemplates {
     smokeCap.position.y = 0.185;
     smokeGroup.add(smokeBody, smokeBand, smokeCap);
 
-    return { fragGroup, empGroup, smokeGroup };
+    // M84 Tactical Stun Flashbang
+    const flashGroup = new THREE.Group();
+    const flashBody = new THREE.Mesh(smokeCanGeo, flashBodyMat);
+    const flashBand = new THREE.Mesh(empRingGeo, flashGlowMat);
+    const flashCap = new THREE.Mesh(collarGeo, spoonSteelMat);
+    flashCap.position.y = 0.185;
+    flashGroup.add(flashBody, flashBand, flashCap);
+
+    return { fragGroup, empGroup, smokeGroup, flashGroup };
   };
 
   const geos = [
@@ -2314,7 +2459,17 @@ export function createGrenadeMeshes3D(): GrenadeSharedTemplates {
     smokeCanGeo,
     smokeBandGeo,
   ];
-  const mats = [oliveMat, redBandMat, spoonSteelMat, empSlateMat, empGlowMat, smokeBodyMat, smokeStripeMat];
+  const mats = [
+    oliveMat,
+    redBandMat,
+    spoonSteelMat,
+    empSlateMat,
+    empGlowMat,
+    smokeBodyMat,
+    smokeStripeMat,
+    flashBodyMat,
+    flashGlowMat,
+  ];
 
   return {
     buildGrenadeSlot,

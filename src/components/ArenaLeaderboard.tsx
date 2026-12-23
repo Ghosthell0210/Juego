@@ -1,6 +1,12 @@
 import React from 'react';
 import { Crosshair, HeartPulse, Shield, Skull } from 'lucide-react';
-import { ROLE_LABELS, SoldierSnapshot, SquadMeta } from '../../shared/types.ts';
+import {
+  AMMO_CATALOG,
+  ROLE_LABELS,
+  SoldierSnapshot,
+  SquadMeta,
+  WEAPON_CATALOG,
+} from '../../shared/types.ts';
 
 interface ArenaLeaderboardProps {
   soldiers: SoldierSnapshot[];
@@ -70,7 +76,7 @@ export const ArenaLeaderboard: React.FC<ArenaLeaderboardProps> = React.memo(({
       <div className="space-y-3">
         {squadsMeta.map((sq) => {
           const teamSoldiers = soldiers.filter((s) => s.team === sq.index);
-          const aliveCount = teamSoldiers.filter((s) => s.alive).length;
+          const aliveCount = teamSoldiers.filter((s) => s.alive && !s.downed).length;
           const totalKills = teamSoldiers.reduce((acc, s) => acc + s.kills, 0);
           const pool = squadPools[sq.index] || 0;
           const isMyBet = myBetSquadIndex === sq.index;
@@ -107,6 +113,8 @@ export const ArenaLeaderboard: React.FC<ArenaLeaderboardProps> = React.memo(({
                   const isFocused = s.id === focusedSoldierId;
                   const hpPct = Math.max(0, Math.min(100, Math.round((s.hp / Math.max(1, s.maxHp)) * 100)));
                   const roleInfo = ROLE_LABELS[s.role];
+                  const wSpec = s.weaponId ? WEAPON_CATALOG[s.weaponId] : undefined;
+                  const aSpec = s.ammoType ? AMMO_CATALOG[s.ammoType] : undefined;
 
                   return (
                     <button
@@ -130,29 +138,36 @@ export const ArenaLeaderboard: React.FC<ArenaLeaderboardProps> = React.memo(({
                           <span className="font-mono font-semibold text-cyan-300">
                             {roleInfo.short}
                           </span>
-                          <span className="text-slate-200 truncate">{roleInfo.name}</span>
-                          {s.inCover && s.alive && (
+                          <span className="text-slate-200 truncate">
+                            {wSpec ? `${wSpec.shortName}${aSpec ? `·${aSpec.label}` : ''}` : roleInfo.name}
+                          </span>
+                          {s.inCover && s.alive && !s.downed && (
                             <Shield className="w-3 h-3 text-sky-400 shrink-0" aria-label="En cobertura" />
                           )}
                           {s.healing && s.alive && (
                             <HeartPulse className="w-3 h-3 text-emerald-400 shrink-0" aria-label="Curando" />
                           )}
-                          {s.alive && s.aiming && (
-                            <span className="text-[10px] font-mono font-bold text-cyan-300 shrink-0" title="Apuntando con mira óptica">
-                              MIRA
+                          {s.alive && s.downed && (
+                            <span className="text-[10px] font-mono font-bold text-amber-300 shrink-0">
+                              CAÍDO
                             </span>
                           )}
-                          {s.alive && s.crouching && (
-                            <span className="text-[10px] font-mono font-bold text-amber-300 shrink-0" title="Agachado">
-                              AG
+                          {s.alive && !s.downed && s.braced && (
+                            <span className="text-[10px] font-mono font-bold text-sky-300 shrink-0" title="Apoyado en cobertura">
+                              APOYO
                             </span>
                           )}
-                          {s.alive && s.jumping && (
-                            <span className="text-[10px] font-mono font-bold text-emerald-300 shrink-0" title="Saltando">
-                              SALTO
+                          {s.alive && !s.downed && s.flashed && (
+                            <span className="text-[10px] font-mono font-bold text-white shrink-0" title="Aturdido por flashbang">
+                              FLASH
                             </span>
                           )}
-                          {s.alive && s.stunned && (
+                          {s.alive && !s.downed && (s.bleedRate ?? 0) > 0 && (
+                            <span className="text-[10px] font-mono font-bold text-rose-400 shrink-0" title="Sangrado activo">
+                              SANG
+                            </span>
+                          )}
+                          {s.alive && !s.downed && s.stunned && (
                             <span className="text-[10px] font-mono font-bold text-fuchsia-300 shrink-0" title="Aturdido por PEM">
                               PEM
                             </span>
@@ -160,7 +175,7 @@ export const ArenaLeaderboard: React.FC<ArenaLeaderboardProps> = React.memo(({
                         </div>
 
                         <div className="flex items-center gap-1.5 font-mono tabular-nums shrink-0">
-                          {s.alive && (
+                          {s.alive && !s.downed && (
                             <span
                               className={`text-[10px] ${
                                 s.reloading
@@ -185,14 +200,18 @@ export const ArenaLeaderboard: React.FC<ArenaLeaderboardProps> = React.memo(({
                               R{s.streak}
                             </span>
                           )}
-                          {s.alive ? (
-                            <span className="text-slate-100 font-semibold w-12 text-right">
-                              {s.hp}/{s.maxHp}
-                            </span>
-                          ) : (
+                          {!s.alive ? (
                             <span className="text-rose-400 font-semibold inline-flex items-center gap-1">
                               <Skull className="w-3 h-3" aria-hidden="true" />
                               KIA
+                            </span>
+                          ) : s.downed ? (
+                            <span className="text-amber-300 font-semibold w-12 text-right">
+                              {Math.ceil(s.downedTimer ?? 0)}s
+                            </span>
+                          ) : (
+                            <span className="text-slate-100 font-semibold w-12 text-right">
+                              {s.hp}/{s.maxHp}
                             </span>
                           )}
                         </div>
@@ -205,6 +224,8 @@ export const ArenaLeaderboard: React.FC<ArenaLeaderboardProps> = React.memo(({
                             width: `${hpPct}%`,
                             backgroundColor: !s.alive
                               ? '#475569'
+                              : s.downed
+                              ? '#F59E0B'
                               : hpPct > 50
                               ? sq.color
                               : hpPct > 25

@@ -7,6 +7,7 @@ import {
   AirstrikeSnapshot,
   ArenaEventSnapshot,
   ArenaMapData,
+  DeployableSnapshot,
   DroneSnapshot,
   GraphicsQualitySetting,
   GraphicsQualityTier,
@@ -21,6 +22,7 @@ import {
 import {
   afterSoftwareDraw,
   CLIENT_RAMP_RUN_PX,
+  createDeployable3D,
   createDrone3D,
   createGrenadeMeshes3D,
   createRadialShadowTexture,
@@ -28,6 +30,7 @@ import {
   createSoldierSharedAssets,
   createStrikeJet3D,
   createStudioRenderer,
+  DeployableRig3D,
   detectSoftwareWebGL,
   disposeThreeHierarchy,
   DroneRig3D,
@@ -71,6 +74,7 @@ interface Arena3DCanvasProps {
   projectilesRef: React.MutableRefObject<ProjectileSnapshot[]>;
   smokeCloudsRef: React.MutableRefObject<SmokeCloudSnapshot[]>;
   dronesRef: React.MutableRefObject<DroneSnapshot[]>;
+  deployablesRef?: React.MutableRefObject<DeployableSnapshot[]>;
   airstrikesRef: React.MutableRefObject<AirstrikeSnapshot[]>;
   destroyedObstaclesRef: React.MutableRefObject<number[]>;
   arenaEventsRef: React.MutableRefObject<ArenaEventSnapshot[]>;
@@ -192,6 +196,7 @@ export const Arena3DCanvas: React.FC<Arena3DCanvasProps> = ({
   projectilesRef,
   smokeCloudsRef,
   dronesRef,
+  deployablesRef,
   airstrikesRef,
   destroyedObstaclesRef,
   arenaEventsRef,
@@ -1001,6 +1006,7 @@ export const Arena3DCanvas: React.FC<Arena3DCanvasProps> = ({
       fragGroup: THREE.Group;
       empGroup: THREE.Group;
       smokeGroup: THREE.Group;
+      flashGroup: THREE.Group;
       gShadow: THREE.Mesh;
       spinX: number;
       spinY: number;
@@ -1017,7 +1023,7 @@ export const Arena3DCanvas: React.FC<Arena3DCanvasProps> = ({
       const wake = new THREE.Mesh(tracerWakeGeo, wakeBulletMat);
       const grenadeWrap = new THREE.Group();
       const gBuilt = grenadeTemplates.buildGrenadeSlot();
-      grenadeWrap.add(gBuilt.fragGroup, gBuilt.empGroup, gBuilt.smokeGroup);
+      grenadeWrap.add(gBuilt.fragGroup, gBuilt.empGroup, gBuilt.smokeGroup, gBuilt.flashGroup);
       grenadeWrap.visible = false;
       const gShadow = new THREE.Mesh(grenadeShadowGeo, grenadeShadowMat);
       gShadow.visible = false;
@@ -1032,6 +1038,7 @@ export const Arena3DCanvas: React.FC<Arena3DCanvasProps> = ({
         fragGroup: gBuilt.fragGroup,
         empGroup: gBuilt.empGroup,
         smokeGroup: gBuilt.smokeGroup,
+        flashGroup: gBuilt.flashGroup,
         gShadow,
         spinX: 0,
         spinY: 0,
@@ -1077,6 +1084,15 @@ export const Arena3DCanvas: React.FC<Arena3DCanvasProps> = ({
       drig.root.visible = false;
       scene.add(drig.root);
       dronePool.push(drig);
+    }
+
+    // 3D Tactical Deployables Pool (Sentry Turret, Supply Drop, EMP Jammer)
+    const deployablePool: DeployableRig3D[] = [];
+    for (let i = 0; i < 12; i++) {
+      const dprig = createDeployable3D();
+      dprig.root.visible = false;
+      scene.add(dprig.root);
+      deployablePool.push(dprig);
     }
 
     // 3D Tactical Airstrikes Pool (warning corridor + overhead jet)
@@ -1408,7 +1424,7 @@ export const Arena3DCanvas: React.FC<Arena3DCanvasProps> = ({
           st.turnVel = THREE.MathUtils.damp(st.turnVel, THREE.MathUtils.clamp(dAng / Math.max(0.005, dt) * 0.25, -1.5, 1.5), 14, dt);
         }
 
-        rig.root.position.set(st.x, terrainY, st.z);
+        rig.root.position.set(st.x, terrainY - (s.downed ? 0.34 : 0), st.z);
         rig.root.rotation.y = -st.angle;
 
         if (s.alive) {
@@ -1420,15 +1436,15 @@ export const Arena3DCanvas: React.FC<Arena3DCanvasProps> = ({
 
           const zRel = Math.max(0, (s.z ?? terrainZ) - terrainZ);
           const jumpY = zRel * WORLD_SCALE * 1.35;
-          const c = st.crouch;
+          const c = s.downed ? 1 : st.crouch;
 
-          rig.reloadRing.visible = s.reloading;
-          if (s.reloading) {
+          rig.reloadRing.visible = s.reloading && !s.downed;
+          if (s.reloading && !s.downed) {
             rig.reloadRing.rotation.z = now * 0.008;
             rig.reloadRing.position.y = 1.98 - c * 0.36;
           }
-          rig.stunRing.visible = s.stunned;
-          if (s.stunned) {
+          rig.stunRing.visible = Boolean((s.stunned || s.flashed) && !s.downed);
+          if (rig.stunRing.visible) {
             rig.stunRing.scale.setScalar(0.92 + Math.sin(now * 0.02) * 0.14);
           }
 
@@ -1484,8 +1500,8 @@ export const Arena3DCanvas: React.FC<Arena3DCanvasProps> = ({
           }
 
           rig.focusRing.visible = s.id === focusedIdRef.current;
-          rig.healRing.visible = s.healing;
-          if (rig.flashlightCone) rig.flashlightCone.visible = true;
+          rig.healRing.visible = Boolean(s.healing || s.downed || (s.bleedRate ?? 0) > 0);
+          if (rig.flashlightCone) rig.flashlightCone.visible = !s.downed;
           const camDist = camera.position.distanceTo(rig.root.position);
           const hideNearFollow =
             camModeRef.current === 'follow' &&
@@ -1502,7 +1518,14 @@ export const Arena3DCanvas: React.FC<Arena3DCanvasProps> = ({
             rig.hpFill.position.x = -(1 - hpPct) * 0.29;
           }
 
-          if (st.lastAliveTint !== true) {
+          if (s.downed) {
+            if (st.lastAliveTint !== false) {
+              st.lastAliveTint = false;
+              for (const item of rig.aliveMats) {
+                item.mat.color.setHex(0xb45309);
+              }
+            }
+          } else if (st.lastAliveTint !== true) {
             st.lastAliveTint = true;
             for (const item of rig.aliveMats) {
               item.mat.color.setHex(item.baseColor);
@@ -1682,6 +1705,7 @@ export const Arena3DCanvas: React.FC<Arena3DCanvasProps> = ({
           slot.fragGroup.visible = gType === 'frag';
           slot.empGroup.visible = gType === 'emp';
           slot.smokeGroup.visible = gType === 'smoke';
+          slot.flashGroup.visible = gType === 'flashbang';
           slot.root.rotation.set(0, 0, 0);
 
           const curVz = p.vz ?? 0;
@@ -1782,6 +1806,51 @@ export const Arena3DCanvas: React.FC<Arena3DCanvasProps> = ({
         drig.hpBarGroup.lookAt(camera.position);
       }
 
+      // Tactical Deployables 3D (Sentry Turret, Supply Drop, EMP Jammer)
+      const deployables = deployablesRef?.current ?? [];
+      for (let i = 0; i < deployablePool.length; i++) {
+        const dprig = deployablePool[i];
+        if (i >= deployables.length) {
+          dprig.root.visible = false;
+          continue;
+        }
+        const dp = deployables[i];
+        dprig.root.visible = true;
+        const dx3 = to3DX(dp.x, arenaMap.width);
+        const dz3 = to3DZ(dp.y, arenaMap.height);
+        const dy3 = getClientMapElevationAt(arenaMap, dp.x, dp.y) * WORLD_SCALE;
+        dprig.root.position.set(dx3, dy3, dz3);
+
+        const sq = squadsMeta[dp.team] || squadsMeta[0];
+        dprig.teamMat.color.set(sq.color);
+        dprig.turretGroup.visible = dp.kind === 'sentry_turret';
+        dprig.supplyGroup.visible = dp.kind === 'supply_drop';
+        dprig.jammerGroup.visible = dp.kind === 'emp_jammer';
+        dprig.pulseRing.visible = dp.kind === 'emp_jammer' && dp.active;
+
+        if (dp.kind === 'sentry_turret') {
+          dprig.turretHead.rotation.y = -dp.angle;
+          dprig.muzzleFlash.visible = dp.active;
+          dprig.coreMat.color.setHex(dp.active ? 0xfbbf24 : 0x22d3ee);
+          dprig.coreMat.emissive.setHex(dp.active ? 0xfbbf24 : 0x22d3ee);
+        } else if (dp.kind === 'supply_drop') {
+          const pulse = 0.8 + Math.sin(now * 0.008) * 0.4;
+          dprig.coreMat.color.setHex(0x34d399);
+          dprig.coreMat.emissive.setHex(0x34d399);
+          dprig.coreMat.emissiveIntensity = pulse;
+        } else if (dp.kind === 'emp_jammer') {
+          dprig.coreMat.color.setHex(0xe879f9);
+          dprig.coreMat.emissive.setHex(0xe879f9);
+          const wave = ((now * 0.0012 + dp.id * 0.3) % 1) * (175 * WORLD_SCALE);
+          dprig.pulseRing.scale.setScalar(Math.max(0.6, wave));
+        }
+
+        const hpPct = Math.max(0.02, Math.min(1, dp.hp / Math.max(1, dp.maxHp)));
+        dprig.hpFill.scale.x = hpPct;
+        dprig.hpFill.position.x = -(1 - hpPct) * 0.35;
+        dprig.hpBarGroup.lookAt(camera.position);
+      }
+
       // Tactical Airstrikes 3D
       const airstrikes = airstrikesRef.current;
       for (let i = 0; i < airstrikePool.length; i++) {
@@ -1854,8 +1923,29 @@ export const Arena3DCanvas: React.FC<Arena3DCanvasProps> = ({
           const ex = to3DX(ev.x, arenaMap.width);
           const ez = to3DZ(ev.y, arenaMap.height);
           const evFloorY = getClientMapElevationAt(arenaMap, ev.x, ev.y) * WORLD_SCALE;
-          if (ev.kind === 'hit') {
-            emitSparks(ex, evFloorY + 1.0, ez, (Math.random() - 0.5) * 2, (Math.random() - 0.5) * 2, 3);
+          if (ev.kind === 'hit' || ev.kind === 'ricochet' || ev.kind === 'penetration') {
+            if (ev.kind === 'penetration') {
+              const dust = gunSmokePool[gunSmokeCursor];
+              gunSmokeCursor = (gunSmokeCursor + 1) % gunSmokePool.length;
+              dust.mesh.position.set(ex, evFloorY + 0.9, ez);
+              dust.mesh.scale.setScalar(1.25);
+              dust.mat.color.setHex(0xcbd5e1);
+              dust.mat.opacity = 0.38;
+              dust.vx = (Math.random() - 0.5) * 1.1;
+              dust.vy = 0.7;
+              dust.vz = (Math.random() - 0.5) * 1.1;
+              dust.maxLife = 0.4;
+              dust.life = 0.4;
+              dust.mesh.visible = true;
+            }
+            emitSparks(
+              ex,
+              evFloorY + 1.0,
+              ez,
+              (Math.random() - 0.5) * 2.2,
+              (Math.random() - 0.5) * 2.2,
+              ev.kind === 'ricochet' ? 6 : 3
+            );
             continue;
           }
           if (ev.kind === 'destroy') {
@@ -1867,23 +1957,35 @@ export const Arena3DCanvas: React.FC<Arena3DCanvasProps> = ({
 
           if (
             ev.kind === 'explosion' ||
+            ev.kind === 'flash' ||
             ev.kind === 'emp' ||
             ev.kind === 'smoke' ||
             ev.kind === 'heal' ||
+            ev.kind === 'revive' ||
+            ev.kind === 'bandage' ||
+            ev.kind === 'downed' ||
             ev.kind === 'kill' ||
             ev.kind === 'streak_drone' ||
+            ev.kind === 'streak_sentry' ||
+            ev.kind === 'streak_supply' ||
+            ev.kind === 'streak_jammer' ||
             ev.kind === 'streak_airstrike'
           ) {
             const isExp = ev.kind === 'explosion';
+            const isFlash = ev.kind === 'flash';
             const pulseColor = isExp
               ? 0xfb923c
-              : ev.kind === 'emp'
+              : isFlash
+              ? 0xffffff
+              : ev.kind === 'emp' || ev.kind === 'streak_jammer'
               ? 0x22d3ee
               : ev.kind === 'smoke'
               ? 0xe2e8f0
-              : ev.kind === 'heal'
+              : ev.kind === 'heal' || ev.kind === 'revive' || ev.kind === 'bandage' || ev.kind === 'streak_supply'
               ? 0x34d399
-              : ev.kind === 'streak_drone'
+              : ev.kind === 'downed'
+              ? 0xf59e0b
+              : ev.kind === 'streak_drone' || ev.kind === 'streak_sentry'
               ? 0x38bdf8
               : 0xf43f5e;
             const slot = pulsePool[pulseCursor];
@@ -1891,21 +1993,35 @@ export const Arena3DCanvas: React.FC<Arena3DCanvasProps> = ({
             const targetGeo = isExp ? expGeo : ringPulseGeo;
             if (slot.mesh.geometry !== targetGeo) slot.mesh.geometry = targetGeo;
             slot.mat.color.setHex(pulseColor);
-            slot.mat.opacity = 0.85;
-            slot.mesh.position.set(ex, evFloorY + (isExp ? 0.6 : 0.1), ez);
+            slot.mat.opacity = isFlash ? 0.96 : 0.85;
+            slot.mesh.position.set(ex, evFloorY + (isExp ? 0.6 : 0.12), ez);
             slot.mesh.scale.setScalar(0.25);
             slot.mesh.visible = true;
             slot.active = true;
             slot.life = 0;
             slot.maxLife =
               isExp ||
+              isFlash ||
               ev.kind === 'emp' ||
               ev.kind === 'smoke' ||
               ev.kind === 'streak_drone' ||
+              ev.kind === 'streak_sentry' ||
+              ev.kind === 'streak_supply' ||
+              ev.kind === 'streak_jammer' ||
               ev.kind === 'streak_airstrike'
                 ? 0.52
                 : 0.42;
             slot.maxScale = Math.max(1.2, ev.radius * WORLD_SCALE);
+
+            if (isFlash && expFlashLights.length > 0) {
+              const fl = expFlashLights[expFlashCursor];
+              expFlashCursor = (expFlashCursor + 1) % expFlashLights.length;
+              fl.light.position.set(ex, evFloorY + 1.6, ez);
+              fl.light.intensity = 34;
+              fl.light.visible = true;
+              fl.maxLife = 0.28;
+              fl.life = 0.28;
+            }
 
             // Secondary ground shockwave ring on explosions & EMP blasts
             if (isExp || ev.kind === 'emp') {

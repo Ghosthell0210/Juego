@@ -117,8 +117,24 @@ interface RoomState {
 
 const ROLE_TO_IDX = { assault: 0, sniper: 1, medic: 2, cqb: 3 } as const;
 const PROJ_TO_IDX = { bullet: 0, sniper: 1, grenade: 2, drone: 3 } as const;
-const GRENADE_TO_IDX = { frag: 0, emp: 1, smoke: 2 } as const;
+const GRENADE_TO_IDX = { frag: 0, emp: 1, smoke: 2, flashbang: 3 } as const;
 const DRONE_TO_IDX = { recon: 0, hunter: 1 } as const;
+const DEPLOYABLE_TO_IDX = { sentry_turret: 0, supply_drop: 1, emp_jammer: 2 } as const;
+const AMMO_TO_IDX = { fmj: 0, ap: 1, jhp: 2 } as const;
+const WEAPON_ID_TO_IDX = {
+  mk18: 0,
+  scar_h: 1,
+  ak103: 2,
+  m24: 3,
+  mk14: 4,
+  awm: 5,
+  m870: 6,
+  mpx: 7,
+  p90: 8,
+  mp5: 9,
+  vector: 10,
+  usp45: 11,
+} as const;
 const EV_TO_IDX = {
   kill: 0,
   grenade: 1,
@@ -132,6 +148,15 @@ const EV_TO_IDX = {
   smoke: 9,
   streak_drone: 10,
   streak_airstrike: 11,
+  flash: 12,
+  ricochet: 13,
+  penetration: 14,
+  downed: 15,
+  revive: 16,
+  bandage: 17,
+  streak_sentry: 18,
+  streak_supply: 19,
+  streak_jammer: 20,
 } as const;
 const WEAPON_TO_IDX = {
   rifle: 0,
@@ -146,6 +171,12 @@ const WEAPON_TO_IDX = {
   drone: 9,
   airstrike: 10,
   barrel: 11,
+  shotgun: 12,
+  pistol: 13,
+  flashbang: 14,
+  sentry: 15,
+  jammer: 16,
+  bleed: 17,
 } as const;
 
 const GLOBAL_ROOM_CODE = 'GLOBAL';
@@ -293,6 +324,7 @@ export class RoomManager {
     tr.active = false;
     room.phase = 'LOBBY';
     room.autoResetAt = 0;
+    room.simSpeed = 1;
     room.arenaEngine.reset(room.arenaMap, room.weather, room.arenaBrains, room.arenaSubMode);
 
     if (tr.completedRounds > 0) {
@@ -478,7 +510,14 @@ export class RoomManager {
                   (s.jumping ? 128 : 0) |
                   (s.reloading ? 256 : 0) |
                   (s.stunTimer > 0 ? 512 : 0) |
-                  (throwing ? 1024 : 0);
+                  (throwing ? 1024 : 0) |
+                  (s.downed ? 2048 : 0) |
+                  (s.flashedTimer > 0 ? 4096 : 0) |
+                  (s.braced ? 8192 : 0) |
+                  (s.wounds.head ? 16384 : 0) |
+                  (s.wounds.torso ? 32768 : 0) |
+                  (s.wounds.arms ? 65536 : 0) |
+                  (s.wounds.legs ? 131072 : 0);
                 return [
                   s.id,
                   s.team,
@@ -507,6 +546,16 @@ export class RoomManager {
                     : [],
                   Math.round(s.vx * 10) / 10,
                   Math.round(s.vy * 10) / 10,
+                  WEAPON_ID_TO_IDX[s.weaponId],
+                  AMMO_TO_IDX[s.ammoType],
+                  Math.max(0, Math.round(s.armor)),
+                  s.maxArmor,
+                  Math.max(0, Math.round(s.helmet)),
+                  s.maxHelmet,
+                  Math.round(s.stamina),
+                  Math.round(s.suppression),
+                  Math.round(s.bleedRate * 10),
+                  s.downed ? Math.max(0, Math.round(s.downedTimer * 10)) : 0,
                 ];
               });
 
@@ -522,6 +571,9 @@ export class RoomManager {
                 p.grenadeType ? GRENADE_TO_IDX[p.grenadeType] : 0,
                 Math.round(p.z * 10) / 10,
                 Math.round(p.vz),
+                p.ammoType ? AMMO_TO_IDX[p.ammoType] : 0,
+                (p.ricocheted ? 1 : 0) | (p.penetrated ? 2 : 0),
+                p.weaponId ? WEAPON_ID_TO_IDX[p.weaponId] : -1,
               ]);
 
               const compactSmoke = room.arenaEngine.smokeClouds.map((sm) => [
@@ -545,6 +597,22 @@ export class RoomManager {
                 Math.max(0, Math.round(dr.hp)),
                 dr.maxHp,
                 (dr.stunTimer > 0 ? 1 : 0) | (dr.firingTimer > 0 ? 2 : 0),
+              ]);
+
+              const compactDeployables = room.arenaEngine.deployables.map((dp) => [
+                dp.id,
+                dp.ownerId,
+                dp.team,
+                DEPLOYABLE_TO_IDX[dp.kind],
+                Math.round(dp.x * 10) / 10,
+                Math.round(dp.y * 10) / 10,
+                Math.round(dp.z),
+                Math.round(dp.angle * 1000) / 1000,
+                Math.max(0, Math.round(dp.hp)),
+                dp.maxHp,
+                Math.round(dp.ttl * 10) / 10,
+                dp.activeTimer > 0 && dp.stunTimer <= 0 ? 1 : 0,
+                dp.usesLeft,
               ]);
 
               const compactAirstrikes = room.arenaEngine.airstrikes.map((as) => [
@@ -572,7 +640,7 @@ export class RoomManager {
                 Math.round(e.radius),
                 e.actorId,
                 e.targetId,
-                e.weapon ? WEAPON_TO_IDX[e.weapon] : 0,
+                e.weapon ? WEAPON_TO_IDX[e.weapon] : -1,
               ]);
 
               this.broadcastToRoom(room, {
@@ -585,6 +653,7 @@ export class RoomManager {
                 p: compactProj,
                 sm: compactSmoke,
                 dr: compactDrones,
+                dp: compactDeployables,
                 as: compactAirstrikes,
                 do: destroyedObstacles,
                 ev: drainedEvents,
@@ -1024,13 +1093,26 @@ export class RoomManager {
   ): void {
     const room = this.rooms.get(client.roomCode);
     if (!room) return;
-    if (room.phase !== 'LOBBY') {
-      this.send(client.ws, { type: 'error', message: 'Solo puedes cambiar el escenario en la sala de espera.' });
-      return;
-    }
     const denied = this.assertRoomControl(room, client, 'config');
     if (denied) {
       this.send(client.ws, { type: 'error', message: denied });
+      return;
+    }
+
+    if (payload.arenaSubMode === 'rookie') {
+      if (room.training.active) {
+        this.completeTrainingBatch(room, true);
+      } else if (room.arenaSubMode === 'training' && room.phase !== 'LOBBY' && room.bets.size === 0) {
+        room.phase = 'LOBBY';
+        room.autoResetAt = 0;
+      } else if (room.phase === 'FINISHED' && room.bets.size === 0) {
+        room.phase = 'LOBBY';
+        room.autoResetAt = 0;
+      }
+    }
+
+    if (room.phase !== 'LOBBY') {
+      this.send(client.ws, { type: 'error', message: 'Solo puedes cambiar el escenario en la sala de espera.' });
       return;
     }
 
@@ -1051,6 +1133,9 @@ export class RoomManager {
       if (room.arenaSubMode !== payload.arenaSubMode) {
         room.arenaSubMode = payload.arenaSubMode;
         arenaChanged = true;
+      }
+      if (payload.arenaSubMode === 'rookie' && room.simSpeed !== 1) {
+        room.simSpeed = 1;
       }
     }
 
@@ -1510,6 +1595,7 @@ export class RoomManager {
       projectiles: room.arenaEngine.getProjectileSnapshots(),
       smokeClouds: room.arenaEngine.getSmokeSnapshots(),
       drones: room.arenaEngine.getDroneSnapshots(),
+      deployables: room.arenaEngine.getDeployableSnapshots(),
       airstrikes: room.arenaEngine.getAirstrikeSnapshots(),
       destroyedObstacleIds: room.arenaEngine.getDestroyedObstacleIds(),
       zoneRadius: Math.round(room.arenaEngine.zoneRadius),

@@ -18,10 +18,14 @@ import {
 } from 'lucide-react';
 import {
   AirstrikeSnapshot,
+  AMMO_CATALOG,
+  AmmoType,
   ArenaEventSnapshot,
   ArenaMapKey,
   ArenaSubMode,
   ArenaWeaponKind,
+  DeployableKind,
+  DeployableSnapshot,
   DroneKind,
   DroneSnapshot,
   FitnessHistoryPoint,
@@ -39,6 +43,8 @@ import {
   SoldierSnapshot,
   SQUAD_ROSTER,
   TrainingReportPayload,
+  WEAPON_CATALOG,
+  WeaponId,
   WeatherMode,
 } from '../shared/types.ts';
 import { Arena3DCanvas } from './components/Arena3DCanvas.tsx';
@@ -69,8 +75,24 @@ const focusRing =
 
 const IDX_TO_ROLE: SoldierRole[] = ['assault', 'sniper', 'medic', 'cqb'];
 const IDX_TO_PROJ = ['bullet', 'sniper', 'grenade', 'drone'] as const;
-const IDX_TO_GRENADE: GrenadeKind[] = ['frag', 'emp', 'smoke'];
+const IDX_TO_GRENADE: GrenadeKind[] = ['frag', 'emp', 'smoke', 'flashbang'];
 const IDX_TO_DRONE: DroneKind[] = ['recon', 'hunter'];
+const IDX_TO_DEPLOYABLE: DeployableKind[] = ['sentry_turret', 'supply_drop', 'emp_jammer'];
+const IDX_TO_AMMO: AmmoType[] = ['fmj', 'ap', 'jhp'];
+const IDX_TO_WEAPON_ID: WeaponId[] = [
+  'mk18',
+  'scar_h',
+  'ak103',
+  'm24',
+  'mk14',
+  'awm',
+  'm870',
+  'mpx',
+  'p90',
+  'mp5',
+  'vector',
+  'usp45',
+];
 const IDX_TO_EV = [
   'kill',
   'grenade',
@@ -84,6 +106,15 @@ const IDX_TO_EV = [
   'smoke',
   'streak_drone',
   'streak_airstrike',
+  'flash',
+  'ricochet',
+  'penetration',
+  'downed',
+  'revive',
+  'bandage',
+  'streak_sentry',
+  'streak_supply',
+  'streak_jammer',
 ] as const;
 const IDX_TO_WEAPON: ArenaWeaponKind[] = [
   'rifle',
@@ -98,6 +129,12 @@ const IDX_TO_WEAPON: ArenaWeaponKind[] = [
   'drone',
   'airstrike',
   'barrel',
+  'shotgun',
+  'pistol',
+  'flashbang',
+  'sentry',
+  'jammer',
+  'bleed',
 ];
 
 function mergeHistoryPoints(
@@ -122,6 +159,7 @@ function EvoRaceApp() {
   const projectilesRef = useRef<ProjectileSnapshot[]>([]);
   const smokeCloudsRef = useRef<SmokeCloudSnapshot[]>([]);
   const dronesRef = useRef<DroneSnapshot[]>([]);
+  const deployablesRef = useRef<DeployableSnapshot[]>([]);
   const airstrikesRef = useRef<AirstrikeSnapshot[]>([]);
   const destroyedObstaclesRef = useRef<number[]>([]);
   const arenaEventsRef = useRef<ArenaEventSnapshot[]>([]);
@@ -271,7 +309,30 @@ function EvoRaceApp() {
       handleLaunchTurboTraining(109);
       return;
     }
-    sendWs({ type: 'room:config', arenaSubMode: 'rookie' });
+    simSpeedRef.current = 1;
+    if (room && !room.isGlobal) {
+      const isPrivateHostNow =
+        room.hostClientId === myClientId ||
+        Boolean(firebaseUser?.uid && room.hostUid === firebaseUser.uid);
+      if (!isPrivateHostNow) {
+        sendWs({ type: 'room:join', roomCode: 'GLOBAL' });
+      } else {
+        if (room.trainingBatch?.active) {
+          sendWs({ type: 'arena:stop_training' });
+        }
+        if (room.simSpeed > 1) {
+          sendWs({ type: 'race:controls', simSpeed: 1 });
+        }
+        sendWs({ type: 'room:config', arenaSubMode: 'rookie' });
+      }
+    } else if (room?.isGlobal) {
+      if (room.simSpeed > 1) {
+        sendWs({ type: 'race:controls', simSpeed: 1 });
+      }
+      if (room.phase === 'LOBBY') {
+        sendWs({ type: 'room:config', arenaSubMode: 'rookie' });
+      }
+    }
     setPanelOpen(false);
     setScreen('game');
   };
@@ -472,6 +533,7 @@ function EvoRaceApp() {
               projectilesRef.current = msg.projectiles || [];
               smokeCloudsRef.current = msg.smokeClouds || [];
               dronesRef.current = msg.drones || [];
+              deployablesRef.current = msg.deployables || [];
               airstrikesRef.current = msg.airstrikes || [];
               destroyedObstaclesRef.current = msg.destroyedObstacleIds || [];
               arenaEventsRef.current = [];
@@ -504,10 +566,14 @@ function EvoRaceApp() {
                 for (let pi = 0; pi + 1 < rawPath.length; pi += 2) {
                   aiPath.push({ x: Number(rawPath[pi]), y: Number(rawPath[pi + 1]) });
                 }
+                const flags = Number(arr[8]) || 0;
+                const role = IDX_TO_ROLE[arr[2]] ?? 'assault';
                 return {
                   id: arr[0],
                   team: arr[1],
-                  role: IDX_TO_ROLE[arr[2]] ?? 'assault',
+                  role,
+                  weaponId: typeof arr[25] === 'number' ? IDX_TO_WEAPON_ID[arr[25]] : undefined,
+                  ammoType: typeof arr[26] === 'number' ? IDX_TO_AMMO[arr[26]] : undefined,
                   x: arr[3],
                   y: arr[4],
                   z: arr[18] ?? 0,
@@ -516,17 +582,34 @@ function EvoRaceApp() {
                   angle: arr[5],
                   hp: arr[6],
                   maxHp: arr[7],
-                  alive: Boolean(arr[8] & 1),
-                  firing: Boolean(arr[8] & 2),
-                  meleeing: Boolean(arr[8] & 4),
-                  healing: Boolean(arr[8] & 8),
-                  inCover: Boolean(arr[8] & 16),
-                  aiming: Boolean(arr[8] & 32),
-                  crouching: Boolean(arr[8] & 64),
-                  jumping: Boolean(arr[8] & 128),
-                  reloading: Boolean(arr[8] & 256),
-                  stunned: Boolean(arr[8] & 512),
-                  throwing: Boolean(arr[8] & 1024),
+                  armor: arr[27] ?? 0,
+                  maxArmor: arr[28] ?? 0,
+                  helmet: arr[29] ?? 0,
+                  maxHelmet: arr[30] ?? 0,
+                  stamina: arr[31] ?? 100,
+                  suppression: arr[32] ?? 0,
+                  bleedRate: typeof arr[33] === 'number' ? arr[33] / 10 : 0,
+                  downed: Boolean(flags & 2048),
+                  downedTimer: typeof arr[34] === 'number' ? arr[34] / 10 : 0,
+                  flashed: Boolean(flags & 4096),
+                  braced: Boolean(flags & 8192),
+                  wounds: {
+                    head: Boolean(flags & 16384),
+                    torso: Boolean(flags & 32768),
+                    arms: Boolean(flags & 65536),
+                    legs: Boolean(flags & 131072),
+                  },
+                  alive: Boolean(flags & 1),
+                  firing: Boolean(flags & 2),
+                  meleeing: Boolean(flags & 4),
+                  healing: Boolean(flags & 8),
+                  inCover: Boolean(flags & 16),
+                  aiming: Boolean(flags & 32),
+                  crouching: Boolean(flags & 64),
+                  jumping: Boolean(flags & 128),
+                  reloading: Boolean(flags & 256),
+                  stunned: Boolean(flags & 512),
+                  throwing: Boolean(flags & 1024),
                   ammo: arr[15] ?? 0,
                   maxAmmo: arr[16] ?? 20,
                   grenadesLeft: arr[17] ?? 0,
@@ -535,7 +618,7 @@ function EvoRaceApp() {
                   damageDealt: arr[10],
                   fitness:
                     arr[20] ??
-                    arr[10] * 3 + arr[9] * 420 + (arr[8] & 1 ? 300 + arr[6] * 2 : 0),
+                    arr[10] * 3 + arr[9] * 420 + (flags & 1 ? 300 + arr[6] * 2 : 0),
                   rays: [arr[11], arr[12], arr[13], arr[14]],
                   aiState: typeof arr[21] === 'string' ? (arr[21] as SoldierSnapshot['aiState']) : undefined,
                   aiPath: aiPath.length > 0 ? aiPath : undefined,
@@ -544,11 +627,16 @@ function EvoRaceApp() {
 
               const decodedProj: ProjectileSnapshot[] = (msg.p || []).map((arr: number[]) => {
                 const kind = IDX_TO_PROJ[arr[2]] ?? 'bullet';
+                const pFlags = arr[12] ?? 0;
                 return {
                   id: arr[0],
                   team: arr[1],
                   kind,
                   grenadeType: kind === 'grenade' ? IDX_TO_GRENADE[arr[8] ?? 0] ?? 'frag' : undefined,
+                  ammoType: typeof arr[11] === 'number' ? IDX_TO_AMMO[arr[11]] : undefined,
+                  weaponId: typeof arr[13] === 'number' && arr[13] >= 0 ? IDX_TO_WEAPON_ID[arr[13]] : undefined,
+                  ricocheted: Boolean(pFlags & 1),
+                  penetrated: Boolean(pFlags & 2),
                   x: arr[3],
                   y: arr[4],
                   z: arr[9] ?? 0,
@@ -583,6 +671,22 @@ function EvoRaceApp() {
                 firing: Boolean(arr[10] & 2),
               }));
 
+              const decodedDeployables: DeployableSnapshot[] = (msg.dp || []).map((arr: number[]) => ({
+                id: arr[0],
+                ownerId: arr[1],
+                team: arr[2],
+                kind: IDX_TO_DEPLOYABLE[arr[3]] ?? 'sentry_turret',
+                x: arr[4],
+                y: arr[5],
+                z: arr[6],
+                angle: arr[7],
+                hp: arr[8],
+                maxHp: arr[9],
+                ttl: arr[10],
+                active: Boolean(arr[11]),
+                usesLeft: arr[12] ?? 0,
+              }));
+
               const decodedAirstrikes: AirstrikeSnapshot[] = (msg.as || []).map((arr: number[]) => ({
                 id: arr[0],
                 ownerId: arr[1],
@@ -613,6 +717,7 @@ function EvoRaceApp() {
               projectilesRef.current = decodedProj;
               smokeCloudsRef.current = decodedSmoke;
               dronesRef.current = decodedDrones;
+              deployablesRef.current = decodedDeployables;
               airstrikesRef.current = decodedAirstrikes;
               destroyedObstaclesRef.current = Array.isArray(msg.do) ? msg.do : [];
               if (decodedEvents.length > 0) {
@@ -936,6 +1041,7 @@ function EvoRaceApp() {
     projectilesRef.current = [];
     smokeCloudsRef.current = [];
     dronesRef.current = [];
+    deployablesRef.current = [];
     airstrikesRef.current = [];
     destroyedObstaclesRef.current = [];
     arenaEventsRef.current = [];
@@ -972,10 +1078,16 @@ function EvoRaceApp() {
 
   // Datos de telemetría para barra superior dedicada fuera del mapa
   const squadAliveCounts = [0, 1, 2].map(
-    (t) => leaderboardSoldiers.filter((s) => s.team === t && s.alive).length
+    (t) => leaderboardSoldiers.filter((s) => s.team === t && s.alive && !s.downed).length
   );
   const focusedSoldier = leaderboardSoldiers.find((s) => s.id === focusedSoldierId);
   const focusedSquadMeta = focusedSoldier ? SQUAD_ROSTER[focusedSoldier.team] : SQUAD_ROSTER[0];
+  const focusedWeaponSpec = focusedSoldier?.weaponId
+    ? WEAPON_CATALOG[focusedSoldier.weaponId]
+    : undefined;
+  const focusedAmmoSpec = focusedSoldier?.ammoType
+    ? AMMO_CATALOG[focusedSoldier.ammoType]
+    : undefined;
   const formattedTime = (elapsedMs / 1000).toFixed(2);
 
   useEffect(() => {
@@ -1148,10 +1260,20 @@ function EvoRaceApp() {
                     {focusedSquadMeta?.code}
                     {(focusedSoldier.id % 5) + 1}·{ROLE_LABELS[focusedSoldier.role].short}
                   </span>
-                  <span className="text-slate-400">
-                    {focusedSoldier.alive ? `${focusedSoldier.hp} HP` : 'KIA'}
+                  {focusedWeaponSpec && (
+                    <span className="text-slate-300">
+                      {focusedWeaponSpec.shortName}
+                      {focusedAmmoSpec ? `·${focusedAmmoSpec.label}` : ''}
+                    </span>
+                  )}
+                  <span className={focusedSoldier.downed ? 'text-amber-300 font-bold' : 'text-slate-400'}>
+                    {!focusedSoldier.alive
+                      ? 'KIA'
+                      : focusedSoldier.downed
+                      ? `CAÍDO ${Math.ceil(focusedSoldier.downedTimer ?? 0)}s`
+                      : `${focusedSoldier.hp} HP`}
                   </span>
-                  {focusedSoldier.alive && (
+                  {focusedSoldier.alive && !focusedSoldier.downed && (
                     <span className="text-cyan-300">
                       {focusedSoldier.reloading
                         ? 'REC'
@@ -1427,6 +1549,152 @@ function EvoRaceApp() {
             </div>
           )}
 
+          {room && focusedSoldier && (
+            <aside
+              aria-label="Telemetría médica y balística del operador enfocado"
+              className={`pointer-events-none absolute top-3 left-3 z-10 w-[238px] bg-[#0B0F19]/90 border border-[#243044] rounded-lg p-2.5 text-[11px] font-mono tabular-nums shadow-lg flex-col gap-1.5 ${
+                room.phase === 'LOBBY' && !panelOpen && !room.trainingBatch?.active
+                  ? 'hidden xl:flex'
+                  : 'flex'
+              }`}
+            >
+              <div className="flex items-center justify-between gap-2 border-b border-[#1E293B] pb-1">
+                <div className="flex items-center gap-1.5 min-w-0">
+                  <span
+                    className="w-2 h-2 rounded-sm shrink-0"
+                    style={{ backgroundColor: focusedSquadMeta?.color }}
+                    aria-hidden="true"
+                  />
+                  <span className="font-bold text-white truncate">
+                    {focusedSquadMeta?.code}
+                    {(focusedSoldier.id % 5) + 1} · {focusedWeaponSpec?.shortName ?? ROLE_LABELS[focusedSoldier.role].short}
+                  </span>
+                  {focusedAmmoSpec && (
+                    <span className="text-[10px] text-cyan-300 font-bold">
+                      {focusedAmmoSpec.label}
+                    </span>
+                  )}
+                </div>
+                <span
+                  className={
+                    !focusedSoldier.alive
+                      ? 'text-rose-400 font-bold'
+                      : focusedSoldier.downed
+                      ? 'text-amber-300 font-bold'
+                      : 'text-emerald-300 font-bold'
+                  }
+                >
+                  {!focusedSoldier.alive
+                    ? 'KIA'
+                    : focusedSoldier.downed
+                    ? `CAÍDO ${Math.ceil(focusedSoldier.downedTimer ?? 0)}s`
+                    : `${focusedSoldier.hp}/${focusedSoldier.maxHp}`}
+                </span>
+              </div>
+
+              {focusedSoldier.alive && (
+                <>
+                  <div className="grid grid-cols-2 gap-1.5 text-[10px]">
+                    <div>
+                      <div className="flex justify-between text-slate-300">
+                        <span>CASCO</span>
+                        <span>{focusedSoldier.helmet ?? 0}</span>
+                      </div>
+                      <div className="h-1 bg-slate-900 rounded-full overflow-hidden mt-0.5">
+                        <div
+                          className="h-full bg-sky-400"
+                          style={{
+                            width: `${Math.max(
+                              0,
+                              Math.min(
+                                100,
+                                Math.round(
+                                  ((focusedSoldier.helmet ?? 0) /
+                                    Math.max(1, focusedSoldier.maxHelmet ?? 1)) *
+                                    100
+                                )
+                              )
+                            )}%`,
+                          }}
+                        />
+                      </div>
+                    </div>
+                    <div>
+                      <div className="flex justify-between text-slate-300">
+                        <span>CHALECO</span>
+                        <span>{focusedSoldier.armor ?? 0}</span>
+                      </div>
+                      <div className="h-1 bg-slate-900 rounded-full overflow-hidden mt-0.5">
+                        <div
+                          className="h-full bg-cyan-400"
+                          style={{
+                            width: `${Math.max(
+                              0,
+                              Math.min(
+                                100,
+                                Math.round(
+                                  ((focusedSoldier.armor ?? 0) /
+                                    Math.max(1, focusedSoldier.maxArmor ?? 1)) *
+                                    100
+                                )
+                              )
+                            )}%`,
+                          }}
+                        />
+                      </div>
+                    </div>
+                    <div>
+                      <div className="flex justify-between text-slate-400">
+                        <span>ESTAMINA</span>
+                        <span>{Math.round(focusedSoldier.stamina ?? 100)}%</span>
+                      </div>
+                      <div className="h-1 bg-slate-900 rounded-full overflow-hidden mt-0.5">
+                        <div
+                          className="h-full bg-emerald-400"
+                          style={{ width: `${Math.max(0, Math.min(100, focusedSoldier.stamina ?? 100))}%` }}
+                        />
+                      </div>
+                    </div>
+                    <div>
+                      <div className="flex justify-between text-slate-400">
+                        <span>SUPRESIÓN</span>
+                        <span>{Math.round(focusedSoldier.suppression ?? 0)}%</span>
+                      </div>
+                      <div className="h-1 bg-slate-900 rounded-full overflow-hidden mt-0.5">
+                        <div
+                          className="h-full bg-amber-400"
+                          style={{ width: `${Math.max(0, Math.min(100, focusedSoldier.suppression ?? 0))}%` }}
+                        />
+                      </div>
+                    </div>
+                  </div>
+
+                  {(focusedSoldier.wounds?.head ||
+                    focusedSoldier.wounds?.torso ||
+                    focusedSoldier.wounds?.arms ||
+                    focusedSoldier.wounds?.legs ||
+                    (focusedSoldier.bleedRate ?? 0) > 0 ||
+                    focusedSoldier.braced ||
+                    focusedSoldier.flashed) && (
+                    <div className="flex flex-wrap gap-x-2 gap-y-0.5 text-[10px] pt-0.5 border-t border-[#1E293B]">
+                      {focusedSoldier.braced && <span className="text-sky-300 font-bold">APOYADO</span>}
+                      {focusedSoldier.flashed && <span className="text-white font-bold">ATURDIDO FLASH</span>}
+                      {(focusedSoldier.bleedRate ?? 0) > 0 && (
+                        <span className="text-rose-400 font-bold">
+                          SANGRADO {(focusedSoldier.bleedRate ?? 0).toFixed(1)}/s
+                        </span>
+                      )}
+                      {focusedSoldier.wounds?.head && <span className="text-rose-300">CABEZA</span>}
+                      {focusedSoldier.wounds?.torso && <span className="text-rose-300">TORSO</span>}
+                      {focusedSoldier.wounds?.arms && <span className="text-amber-300">BRAZOS</span>}
+                      {focusedSoldier.wounds?.legs && <span className="text-amber-300">PIERNAS</span>}
+                    </div>
+                  )}
+                </>
+              )}
+            </aside>
+          )}
+
           {room ? (
             viewMode === '3d' ? (
               <Arena3DCanvas
@@ -1436,6 +1704,7 @@ function EvoRaceApp() {
                 projectilesRef={projectilesRef}
                 smokeCloudsRef={smokeCloudsRef}
                 dronesRef={dronesRef}
+                deployablesRef={deployablesRef}
                 airstrikesRef={airstrikesRef}
                 destroyedObstaclesRef={destroyedObstaclesRef}
                 arenaEventsRef={arenaEventsRef}
@@ -1457,6 +1726,7 @@ function EvoRaceApp() {
                 projectilesRef={projectilesRef}
                 smokeCloudsRef={smokeCloudsRef}
                 dronesRef={dronesRef}
+                deployablesRef={deployablesRef}
                 airstrikesRef={airstrikesRef}
                 destroyedObstaclesRef={destroyedObstaclesRef}
                 arenaEventsRef={arenaEventsRef}

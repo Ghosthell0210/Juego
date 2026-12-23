@@ -1,4 +1,6 @@
 import {
+  AMMO_CATALOG,
+  AmmoType,
   AirstrikeSnapshot,
   ArenaEventKind,
   ArenaEventSnapshot,
@@ -6,17 +8,24 @@ import {
   ArenaObstacle,
   ArenaSubMode,
   ArenaWeaponKind,
+  DeployableKind,
+  DeployableSnapshot,
   DroneKind,
   DroneSnapshot,
   GrenadeKind,
   ProjectileSnapshot,
+  ROLE_WEAPONS,
   SmokeCloudSnapshot,
   SoldierAIState,
   SoldierRole,
   SoldierSnapshot,
+  SoldierWounds,
   SQUAD_ROLE_PATTERN,
   StreakKind,
   Vec2,
+  WEAPON_CATALOG,
+  WeaponId,
+  WeaponSpec,
   WeatherMode,
 } from '../shared/types.ts';
 import { ARENA_NN_INPUTS, ArenaBrain } from './arenaNeural.ts';
@@ -24,9 +33,9 @@ import { ArenaNavGrid } from './arenaNav.ts';
 import { getMapElevationAt } from './arenaMaps.ts';
 
 /**
- * EvoArena — Motor Táctico 2D Headless (60 Hz)
- * - 3 Escuadrones x 5 Soldados (2 Asalto, 1 Francotirador, 1 Médico, 1 Vanguardia CQB).
- * - Miras ópticas (ADS), cargador y recarga táctica, agacharse, saltar sobre cobertura baja y 3 tipos de granadas (Fragmentación, PEM y Humo).
+ * EvoArena — Motor Táctico Headless (60 Hz) estilo Ready or Not
+ * - 3 Escuadrones x 5 Operadores con armas reales, munición FMJ/AP/JHP, blindaje (casco + placa),
+ *   heridas localizadas, sangrado, supresión, rebote/penetración balística, flashbangs y 6 rachas tácticas.
  * - Anillo de cierre progresivo tras 32 s para evitar empates pasivos.
  */
 
@@ -40,97 +49,63 @@ const GRENADE_G = 540;
 
 interface RoleStats {
   maxHp: number;
+  maxArmor: number;
+  maxHelmet: number;
   speed: number;
-  fireCd: number;
-  damage: number;
-  bulletSpeed: number;
-  range: number;
-  spread: number;
   meleeDmg: number;
-  preferredDist: number;
-  maxAmmo: number;
-  reloadTime: number;
-  aimSpreadMult: number;
-  aimRangeMult: number;
-  aimSpeedMult: number;
   grenadeLoadout: GrenadeKind[];
 }
 
 const ROLE_CONFIG: Record<SoldierRole, RoleStats> = {
   assault: {
     maxHp: 115,
+    maxArmor: 65,
+    maxHelmet: 40,
     speed: 162,
-    fireCd: 0.34,
-    damage: 16,
-    bulletSpeed: 760,
-    range: 540,
-    spread: 0.075,
     meleeDmg: 22,
-    preferredDist: 230,
-    maxAmmo: 24,
-    reloadTime: 1.55,
-    aimSpreadMult: 0.36,
-    aimRangeMult: 1.22,
-    aimSpeedMult: 0.68,
-    grenadeLoadout: ['frag', 'smoke'],
+    grenadeLoadout: ['frag', 'flashbang', 'smoke'],
   },
   sniper: {
     maxHp: 85,
+    maxArmor: 35,
+    maxHelmet: 28,
     speed: 142,
-    fireCd: 1.12,
-    damage: 44,
-    bulletSpeed: 1180,
-    range: 860,
-    spread: 0.022,
     meleeDmg: 16,
-    preferredDist: 420,
-    maxAmmo: 5,
-    reloadTime: 2.1,
-    aimSpreadMult: 0.16,
-    aimRangeMult: 1.28,
-    aimSpeedMult: 0.48,
     grenadeLoadout: ['smoke', 'emp'],
   },
   medic: {
     maxHp: 105,
+    maxArmor: 45,
+    maxHelmet: 32,
     speed: 170,
-    fireCd: 0.42,
-    damage: 12,
-    bulletSpeed: 700,
-    range: 430,
-    spread: 0.095,
     meleeDmg: 18,
-    preferredDist: 250,
-    maxAmmo: 20,
-    reloadTime: 1.45,
-    aimSpreadMult: 0.44,
-    aimRangeMult: 1.18,
-    aimSpeedMult: 0.74,
-    grenadeLoadout: ['smoke', 'emp'],
+    grenadeLoadout: ['smoke', 'flashbang'],
   },
   cqb: {
     maxHp: 138,
+    maxArmor: 75,
+    maxHelmet: 45,
     speed: 192,
-    fireCd: 0.22,
-    damage: 11,
-    bulletSpeed: 660,
-    range: 340,
-    spread: 0.135,
     meleeDmg: 32,
-    preferredDist: 105,
-    maxAmmo: 32,
-    reloadTime: 1.35,
-    aimSpreadMult: 0.55,
-    aimRangeMult: 1.15,
-    aimSpeedMult: 0.8,
-    grenadeLoadout: ['frag', 'emp', 'frag'],
+    grenadeLoadout: ['flashbang', 'frag', 'emp'],
   },
 };
+
+const STREAK_SEQUENCE: StreakKind[] = [
+  'recon_drone',
+  'hunter_drone',
+  'airstrike',
+  'sentry_turret',
+  'supply_drop',
+  'emp_jammer',
+];
 
 export interface PhysicsSoldier {
   id: number;
   team: number;
   role: SoldierRole;
+  weaponId: WeaponId;
+  ammoType: AmmoType;
   x: number;
   y: number;
   z: number;
@@ -140,6 +115,23 @@ export interface PhysicsSoldier {
   angle: number;
   hp: number;
   maxHp: number;
+  armor: number;
+  maxArmor: number;
+  helmet: number;
+  maxHelmet: number;
+  stamina: number;
+  suppression: number;
+  flinchTimer: number;
+  flashedTimer: number;
+  bleedRate: number;
+  bandageTimer: number;
+  downed: boolean;
+  downedTimer: number;
+  reviveProgress: number;
+  downedById: number;
+  downedWeapon: ArenaWeaponKind;
+  braced: boolean;
+  wounds: SoldierWounds;
   alive: boolean;
   fireCd: number;
   meleeCd: number;
@@ -192,7 +184,13 @@ interface ActiveProjectile {
   team: number;
   kind: 'bullet' | 'sniper' | 'grenade' | 'drone';
   grenadeType?: GrenadeKind;
+  ammoType?: AmmoType;
+  weaponId?: WeaponId;
   weapon: ArenaWeaponKind;
+  penetration?: number;
+  bleedChance?: number;
+  ricocheted?: boolean;
+  penetrated?: boolean;
   x: number;
   y: number;
   z: number;
@@ -231,6 +229,24 @@ interface ActiveDrone {
   orbitPhase: number;
 }
 
+interface ActiveDeployable {
+  id: number;
+  ownerId: number;
+  team: number;
+  kind: DeployableKind;
+  x: number;
+  y: number;
+  z: number;
+  angle: number;
+  hp: number;
+  maxHp: number;
+  ttl: number;
+  fireCd: number;
+  activeTimer: number;
+  stunTimer: number;
+  usesLeft: number;
+}
+
 interface ActiveAirstrike {
   id: number;
   ownerId: number;
@@ -263,17 +279,26 @@ function normalizeAngle(a: number): number {
   return res;
 }
 
-function segmentIntersectsRect(
+interface RayRectHit {
+  tEnter: number;
+  tExit: number;
+  nx: number;
+  ny: number;
+}
+
+function segmentRectHitDetail(
   x1: number,
   y1: number,
   x2: number,
   y2: number,
   ob: ArenaObstacle
-): number | null {
+): RayRectHit | null {
   const dx = x2 - x1;
   const dy = y2 - y1;
   let tmin = 0;
   let tmax = 1;
+  let nx = 0;
+  let ny = 0;
 
   if (Math.abs(dx) < 1e-8) {
     if (x1 < ob.x || x1 > ob.x + ob.w) return null;
@@ -281,8 +306,16 @@ function segmentIntersectsRect(
     const invD = 1 / dx;
     let t1 = (ob.x - x1) * invD;
     let t2 = (ob.x + ob.w - x1) * invD;
-    if (t1 > t2) [t1, t2] = [t2, t1];
-    tmin = Math.max(tmin, t1);
+    let edgeNx = -1;
+    if (t1 > t2) {
+      [t1, t2] = [t2, t1];
+      edgeNx = 1;
+    }
+    if (t1 > tmin) {
+      tmin = t1;
+      nx = edgeNx;
+      ny = 0;
+    }
     tmax = Math.min(tmax, t2);
     if (tmin > tmax) return null;
   }
@@ -293,13 +326,36 @@ function segmentIntersectsRect(
     const invD = 1 / dy;
     let t1 = (ob.y - y1) * invD;
     let t2 = (ob.y + ob.h - y1) * invD;
-    if (t1 > t2) [t1, t2] = [t2, t1];
-    tmin = Math.max(tmin, t1);
+    let edgeNy = -1;
+    if (t1 > t2) {
+      [t1, t2] = [t2, t1];
+      edgeNy = 1;
+    }
+    if (t1 > tmin) {
+      tmin = t1;
+      nx = 0;
+      ny = edgeNy;
+    }
     tmax = Math.min(tmax, t2);
     if (tmin > tmax) return null;
   }
 
-  return tmin;
+  if (nx === 0 && ny === 0) {
+    nx = Math.abs(dx) >= Math.abs(dy) ? (dx > 0 ? -1 : 1) : 0;
+    ny = nx === 0 ? (dy > 0 ? -1 : 1) : 0;
+  }
+  return { tEnter: tmin, tExit: tmax, nx, ny };
+}
+
+function segmentIntersectsRect(
+  x1: number,
+  y1: number,
+  x2: number,
+  y2: number,
+  ob: ArenaObstacle
+): number | null {
+  const hit = segmentRectHitDetail(x1, y1, x2, y2, ob);
+  return hit ? hit.tEnter : null;
 }
 
 function segmentIntersectsCircle(
@@ -437,6 +493,7 @@ export class ArenaPhysicsEngine {
   public projectiles: ActiveProjectile[] = [];
   public smokeClouds: ActiveSmokeCloud[] = [];
   public drones: ActiveDrone[] = [];
+  public deployables: ActiveDeployable[] = [];
   public airstrikes: ActiveAirstrike[] = [];
   public pendingEvents: ArenaEventSnapshot[] = [];
   public map: ArenaMapData;
@@ -448,6 +505,7 @@ export class ArenaPhysicsEngine {
   private nextProjId = 1;
   private nextSmokeId = 1;
   private nextDroneId = 1;
+  private nextDeployableId = 1;
   private nextAirstrikeId = 1;
   private nextEventSeq = 1;
 
@@ -461,6 +519,16 @@ export class ArenaPhysicsEngine {
     this.weather = weather;
     this.navGrid = new ArenaNavGrid(map);
     this.reset(map, weather, brains, arenaSubMode);
+  }
+
+  private getWeaponSpec(s: PhysicsSoldier): WeaponSpec {
+    return WEAPON_CATALOG[s.weaponId];
+  }
+
+  private weaponClassToEventWeapon(spec: WeaponSpec): ArenaWeaponKind {
+    if (spec.weaponClass === 'shotgun') return 'shotgun';
+    if (spec.weaponClass === 'pistol') return 'pistol';
+    return spec.weaponClass;
   }
 
   private pushEvent(
@@ -488,20 +556,26 @@ export class ArenaPhysicsEngine {
   }
 
   public startReload(s: PhysicsSoldier): boolean {
-    if (!s.alive || s.reloading || s.stunTimer > 0 || s.ammo >= s.maxAmmo) return false;
-    const cfg = ROLE_CONFIG[s.role];
+    if (!s.alive || s.downed || s.reloading || s.stunTimer > 0 || s.flashedTimer > 0 || s.ammo >= s.maxAmmo) {
+      return false;
+    }
+    const spec = this.getWeaponSpec(s);
     s.reloading = true;
     s.aiming = false;
-    s.reloadTimer = cfg.reloadTime;
-    this.pushEvent('reload', s.x, s.y, s.team, 18, s.id, -1);
+    s.reloadTimer = spec.reloadTime * (s.wounds.arms ? 1.35 : 1.0);
+    this.pushEvent('reload', s.x, s.y, s.team, 18, s.id, -1, this.weaponClassToEventWeapon(spec));
     return true;
   }
 
   public triggerJump(s: PhysicsSoldier): boolean {
-    if (!s.alive || s.jumping || s.jumpCd > 0 || s.stunTimer > 0) return false;
+    if (!s.alive || s.downed || s.jumping || s.jumpCd > 0 || s.stunTimer > 0 || s.wounds.legs || s.stamina < 16) {
+      return false;
+    }
     s.jumping = true;
     s.crouching = false;
     s.aiming = false;
+    s.braced = false;
+    s.stamina = Math.max(0, s.stamina - 16);
     s.jumpTimer = JUMP_DURATION;
     s.jumpCd = JUMP_COOLDOWN;
     return true;
@@ -513,7 +587,9 @@ export class ArenaPhysicsEngine {
     targetY: number,
     kind: GrenadeKind
   ): boolean {
-    if (!s.alive || s.stunTimer > 0 || s.pendingGrenade || s.reloading) return false;
+    if (!s.alive || s.downed || s.stunTimer > 0 || s.flashedTimer > 0 || s.pendingGrenade || s.reloading) {
+      return false;
+    }
     if (!s.grenadeQueue.includes(kind) && s.grenadeQueue.length === 0) return false;
     s.aiming = false;
     s.throwTimer = 0.42;
@@ -532,7 +608,7 @@ export class ArenaPhysicsEngine {
     targetY: number,
     forcedType?: GrenadeKind
   ): GrenadeKind | null {
-    if (!s.alive || s.stunTimer > 0) return null;
+    if (!s.alive || s.downed || s.stunTimer > 0) return null;
     let gIdx = forcedType ? s.grenadeQueue.indexOf(forcedType) : 0;
     if (gIdx < 0) gIdx = 0;
     if (s.grenadeQueue.length === 0 && !forcedType) return null;
@@ -551,8 +627,18 @@ export class ArenaPhysicsEngine {
     const initVz = (deltaZ + 0.5 * GRENADE_G * flightTime * flightTime) / flightTime;
     const horizSpd = Math.min(340, Math.max(85, dist / flightTime));
 
-    const baseFuse = grenadeType === 'smoke' ? 0.95 : grenadeType === 'emp' ? 1.05 : 1.25;
-    const fuse = Math.max(baseFuse, Math.min(1.5, flightTime + 0.24));
+    const baseFuse =
+      grenadeType === 'flashbang'
+        ? 0.78
+        : grenadeType === 'smoke'
+          ? 0.95
+          : grenadeType === 'emp'
+            ? 1.05
+            : 1.25;
+    const fuse =
+      grenadeType === 'flashbang'
+        ? Math.max(baseFuse, Math.min(1.18, flightTime + 0.14))
+        : Math.max(baseFuse, Math.min(1.5, flightTime + 0.24));
 
     s.throwTimer = Math.max(s.throwTimer, 0.28);
     s.aiming = false;
@@ -563,7 +649,12 @@ export class ArenaPhysicsEngine {
       team: s.team,
       kind: 'grenade',
       grenadeType,
+      ammoType: 'fmj',
       weapon: grenadeType,
+      penetration: 0,
+      bleedChance: 0,
+      ricocheted: false,
+      penetrated: false,
       x: s.x + Math.cos(gAng) * 14,
       y: s.y + Math.sin(gAng) * 14,
       z: startZ,
@@ -578,21 +669,85 @@ export class ArenaPhysicsEngine {
     return grenadeType;
   }
 
+  private hasStandingTeammate(s: PhysicsSoldier): boolean {
+    for (let i = 0; i < this.soldiers.length; i++) {
+      const ally = this.soldiers[i];
+      if (ally.id !== s.id && ally.team === s.team && ally.alive && !ally.downed) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   private markSoldierDead(victim: PhysicsSoldier): void {
     victim.hp = 0;
     victim.alive = false;
+    victim.downed = false;
+    victim.downedTimer = 0;
+    victim.reviveProgress = 0;
+    victim.bleedRate = 0;
+    victim.bandageTimer = 0;
     victim.reloading = false;
     victim.reloadTimer = 0;
     victim.aiming = false;
+    victim.braced = false;
     victim.jumping = false;
     victim.jumpTimer = 0;
     victim.firingTimer = 0;
     victim.healTimer = 0;
     victim.meleeTimer = 0;
     victim.stunTimer = 0;
+    victim.flashedTimer = 0;
+    victim.flinchTimer = 0;
     victim.throwTimer = 0;
     victim.pendingGrenade = undefined;
     victim.recoilBloom = 0;
+  }
+
+  private markSoldierDowned(
+    victim: PhysicsSoldier,
+    attacker: PhysicsSoldier | null,
+    weapon: ArenaWeaponKind
+  ): void {
+    victim.hp = 0;
+    victim.alive = true;
+    victim.downed = true;
+    victim.downedTimer = 11.0;
+    victim.reviveProgress = 0;
+    victim.downedById = attacker && attacker.team !== victim.team ? attacker.id : -1;
+    victim.downedWeapon = weapon;
+    victim.bleedRate = 0;
+    victim.bandageTimer = 0;
+    victim.reloading = false;
+    victim.reloadTimer = 0;
+    victim.aiming = false;
+    victim.braced = false;
+    victim.crouching = true;
+    victim.jumping = false;
+    victim.jumpTimer = 0;
+    victim.firingTimer = 0;
+    victim.healTimer = 0;
+    victim.meleeTimer = 0;
+    victim.throwTimer = 0;
+    victim.pendingGrenade = undefined;
+    victim.recoilBloom = 0;
+    this.pushEvent('downed', victim.x, victim.y, victim.team, 22, attacker ? attacker.id : -1, victim.id, weapon);
+  }
+
+  private handleDefeatOrDowned(
+    attacker: PhysicsSoldier | null,
+    victim: PhysicsSoldier,
+    weapon: ArenaWeaponKind,
+    eventTeam: number,
+    forceLethal: boolean
+  ): void {
+    if (victim.hp > 0) return;
+    const overkill = victim.hp <= -12;
+    if (forceLethal || victim.downed || overkill || !this.hasStandingTeammate(victim)) {
+      this.registerKill(attacker, victim, weapon, eventTeam);
+    } else {
+      this.markSoldierDowned(victim, attacker, weapon);
+    }
   }
 
   private registerKill(
@@ -616,20 +771,10 @@ export class ArenaPhysicsEngine {
 
   public maybeTriggerKillstreak(s: PhysicsSoldier): StreakKind | null {
     if (s.streak < 2) return null;
-    const mod = s.streak % 4;
-    if (mod === 2) {
-      this.triggerKillstreak(s, 'recon_drone');
-      return 'recon_drone';
-    }
-    if (mod === 3) {
-      this.triggerKillstreak(s, 'hunter_drone');
-      return 'hunter_drone';
-    }
-    if (mod === 0) {
-      this.triggerKillstreak(s, 'airstrike');
-      return 'airstrike';
-    }
-    return null;
+    const idx = (s.streak - 2) % STREAK_SEQUENCE.length;
+    const kind = STREAK_SEQUENCE[idx];
+    this.triggerKillstreak(s, kind);
+    return kind;
   }
 
   public triggerKillstreak(s: PhysicsSoldier, kind: StreakKind): void {
@@ -668,6 +813,41 @@ export class ArenaPhysicsEngine {
         -1,
         'drone'
       );
+      return;
+    }
+
+    if (kind === 'sentry_turret' || kind === 'supply_drop' || kind === 'emp_jammer') {
+      const offsetDist = kind === 'sentry_turret' ? 26 : 22;
+      const offsetAng = kind === 'sentry_turret' ? s.angle : s.angle + Math.PI * 0.5;
+      const tx = Math.max(36, Math.min(this.map.width - 36, s.x + Math.cos(offsetAng) * offsetDist));
+      const ty = Math.max(36, Math.min(this.map.height - 36, s.y + Math.sin(offsetAng) * offsetDist));
+      const tz = getMapElevationAt(this.map, tx, ty);
+      const maxHp = kind === 'supply_drop' ? 130 : kind === 'sentry_turret' ? 110 : 90;
+      const ttl = kind === 'supply_drop' ? 22 : kind === 'sentry_turret' ? 18 : 14;
+      this.deployables.push({
+        id: this.nextDeployableId++,
+        ownerId: s.id,
+        team: s.team,
+        kind,
+        x: tx,
+        y: ty,
+        z: tz,
+        angle: s.angle,
+        hp: maxHp,
+        maxHp,
+        ttl,
+        fireCd: 0.35,
+        activeTimer: kind === 'emp_jammer' ? 14 : 0,
+        stunTimer: 0,
+        usesLeft: kind === 'supply_drop' ? 4 : 0,
+      });
+      if (kind === 'sentry_turret') {
+        this.pushEvent('streak_sentry', tx, ty, s.team, 360, s.id, -1, 'sentry');
+      } else if (kind === 'supply_drop') {
+        this.pushEvent('streak_supply', tx, ty, s.team, 48, s.id, -1);
+      } else {
+        this.pushEvent('streak_jammer', tx, ty, s.team, 220, s.id, -1, 'jammer');
+      }
       return;
     }
 
@@ -782,6 +962,32 @@ export class ArenaPhysicsEngine {
       return;
     }
 
+    if (gType === 'flashbang') {
+      const radius = 155;
+      this.pushEvent('flash', p.x, p.y, p.team, radius, p.ownerId, -1, 'flashbang');
+      const owner = p.ownerId >= 0 ? this.soldiers[p.ownerId] : null;
+      for (let sIdx = 0; sIdx < this.soldiers.length; sIdx++) {
+        const target = this.soldiers[sIdx];
+        if (!target.alive || target.downed || target.team === p.team) continue;
+        const d = Math.hypot(target.x - p.x, target.y - p.y);
+        if (d <= radius && !hasTallObstacleBlocking(p.x, p.y, target.x, target.y, this.map.obstacles)) {
+          const toFlashX = (p.x - target.x) / Math.max(1, d);
+          const toFlashY = (p.y - target.y) / Math.max(1, d);
+          const facingDot = Math.cos(target.angle) * toFlashX + Math.sin(target.angle) * toFlashY;
+          const dur = facingDot > 0 ? 2.4 : 1.15;
+          target.flashedTimer = Math.max(target.flashedTimer, dur);
+          target.suppression = 100;
+          target.aiming = false;
+          target.braced = false;
+          target.reloading = false;
+          target.reloadTimer = 0;
+          target.pendingGrenade = undefined;
+          if (owner) owner.damageDealt += 12;
+        }
+      }
+      return;
+    }
+
     if (gType === 'emp') {
       const radius = 135;
       this.pushEvent('emp', p.x, p.y, p.team, radius, p.ownerId, -1, 'emp');
@@ -794,16 +1000,18 @@ export class ArenaPhysicsEngine {
           const dmg = Math.round(p.damage * Math.max(0.4, 1 - d / (radius + 15)));
           target.hp -= dmg;
           target.stunTimer = Math.max(target.stunTimer, 2.4);
+          target.suppression = Math.min(100, target.suppression + 40);
           target.aiming = false;
+          target.braced = false;
           target.reloading = false;
           target.reloadTimer = 0;
           if (owner) owner.damageDealt += dmg + 12;
           if (target.hp <= 0) {
-            this.registerKill(owner, target, 'emp', p.team);
+            this.handleDefeatOrDowned(owner, target, 'emp', p.team, false);
           }
         }
       }
-      // PEM también inutiliza o destruye drones enemigos en el radio
+      // PEM también inutiliza o destruye drones y dispositivos enemigos en el radio
       for (let dIdx = this.drones.length - 1; dIdx >= 0; dIdx--) {
         const dr = this.drones[dIdx];
         if (dr.team === p.team) continue;
@@ -814,6 +1022,18 @@ export class ArenaPhysicsEngine {
           if (dr.hp <= 0) {
             this.pushEvent('destroy', dr.x, dr.y, p.team, 26, p.ownerId, -1, 'emp');
             this.drones.splice(dIdx, 1);
+          }
+        }
+      }
+      for (let dpIdx = this.deployables.length - 1; dpIdx >= 0; dpIdx--) {
+        const dp = this.deployables[dpIdx];
+        if (dp.team === p.team || dp.kind === 'supply_drop') continue;
+        if (Math.hypot(dp.x - p.x, dp.y - p.y) <= radius) {
+          dp.hp -= 60;
+          dp.stunTimer = Math.max(dp.stunTimer, 3.5);
+          if (dp.hp <= 0) {
+            this.pushEvent('destroy', dp.x, dp.y, p.team, 26, p.ownerId, -1, 'emp');
+            this.deployables.splice(dpIdx, 1);
           }
         }
       }
@@ -846,7 +1066,16 @@ export class ArenaPhysicsEngine {
         const falloff = Math.max(0.25, 1 - d / (radius + 10));
         const airMitigation = (target.z - target.groundZ) > 8 ? 0.65 : 1.0;
         const dmg = Math.round(damage * falloff * airMitigation);
-        target.hp -= dmg;
+        const armorAbsorb = target.armor > 0 ? Math.min(target.armor * 0.4, Math.round(dmg * 0.35)) : 0;
+        target.armor = Math.max(0, target.armor - armorAbsorb);
+        const netDmg = Math.max(4, dmg - Math.round(armorAbsorb * 0.6));
+        target.hp -= netDmg;
+        target.suppression = Math.min(100, target.suppression + 55 * falloff);
+        target.flinchTimer = Math.max(target.flinchTimer, 0.25);
+        if (falloff > 0.55) {
+          target.bleedRate = Math.min(6, target.bleedRate + 1.4);
+          target.wounds.torso = true;
+        }
         // Onda expansiva física radial
         const bx = target.x - ex;
         const by = target.y - ey;
@@ -856,9 +1085,22 @@ export class ArenaPhysicsEngine {
         const blastImpulse = (weapon === 'airstrike' ? 240 : 195) * falloff * (target.crouching ? 0.72 : 1.0);
         target.vx += nx * blastImpulse;
         target.vy += ny * blastImpulse;
-        if (owner && target.team !== owner.team) owner.damageDealt += dmg;
+        if (owner && target.team !== owner.team) owner.damageDealt += netDmg;
         if (target.hp <= 0) {
-          this.registerKill(owner, target, weapon, team);
+          const forceLethal = weapon === 'airstrike' || weapon === 'barrel' || falloff > 0.72;
+          this.handleDefeatOrDowned(owner, target, weapon, team, forceLethal);
+        }
+      }
+    }
+
+    for (let dpIdx = this.deployables.length - 1; dpIdx >= 0; dpIdx--) {
+      const dp = this.deployables[dpIdx];
+      if (!isEnvironmentalBarrel && dp.team === team) continue;
+      if (Math.hypot(dp.x - ex, dp.y - ey) <= radius) {
+        dp.hp -= Math.round(damage * 1.1);
+        if (dp.hp <= 0) {
+          this.pushEvent('destroy', dp.x, dp.y, team, 26, ownerId, -1, weapon);
+          this.deployables.splice(dpIdx, 1);
         }
       }
     }
@@ -892,6 +1134,28 @@ export class ArenaPhysicsEngine {
     }
   }
 
+  private selectWeaponAndAmmo(
+    role: SoldierRole,
+    team: number,
+    slot: number,
+    seed: number
+  ): { weaponId: WeaponId; ammoType: AmmoType } {
+    const options = ROLE_WEAPONS[role];
+    const weaponId = options[(team + slot + Math.abs(seed)) % options.length];
+    let ammoType: AmmoType = 'fmj';
+    const roll = (team * 5 + slot * 3 + Math.abs(seed)) % 3;
+    if (role === 'sniper') {
+      ammoType = roll === 0 ? 'ap' : roll === 1 ? 'fmj' : 'ap';
+    } else if (weaponId === 'p90' || weaponId === 'scar_h') {
+      ammoType = roll === 2 ? 'fmj' : 'ap';
+    } else if (weaponId === 'm870' || weaponId === 'vector' || weaponId === 'usp45') {
+      ammoType = roll === 0 ? 'jhp' : 'fmj';
+    } else {
+      ammoType = roll === 0 ? 'fmj' : roll === 1 ? 'ap' : 'jhp';
+    }
+    return { weaponId, ammoType };
+  }
+
   public reset(
     map: ArenaMapData,
     weather: WeatherMode,
@@ -906,11 +1170,13 @@ export class ArenaPhysicsEngine {
     this.projectiles = [];
     this.smokeClouds = [];
     this.drones = [];
+    this.deployables = [];
     this.airstrikes = [];
     this.pendingEvents = [];
     this.nextProjId = 1;
     this.nextSmokeId = 1;
     this.nextDroneId = 1;
+    this.nextDeployableId = 1;
     this.nextAirstrikeId = 1;
     this.nextEventSeq = 1;
 
@@ -930,6 +1196,8 @@ export class ArenaPhysicsEngine {
       for (let slot = 0; slot < 5; slot++) {
         const role = SQUAD_ROLE_PATTERN[slot];
         const cfg = ROLE_CONFIG[role];
+        const { weaponId, ammoType } = this.selectWeaponAndAmmo(role, team, slot, map.seed);
+        const wSpec = WEAPON_CATALOG[weaponId];
         const pos = spawns[slot];
         const lookCenter = Math.atan2(cy - pos.y, cx - pos.x);
         const brain =
@@ -942,6 +1210,8 @@ export class ArenaPhysicsEngine {
           id: idCounter,
           team,
           role,
+          weaponId,
+          ammoType,
           x: pos.x,
           y: pos.y,
           z: initGroundZ,
@@ -951,6 +1221,23 @@ export class ArenaPhysicsEngine {
           angle: lookCenter,
           hp: cfg.maxHp,
           maxHp: cfg.maxHp,
+          armor: cfg.maxArmor,
+          maxArmor: cfg.maxArmor,
+          helmet: cfg.maxHelmet,
+          maxHelmet: cfg.maxHelmet,
+          stamina: 100,
+          suppression: 0,
+          flinchTimer: 0,
+          flashedTimer: 0,
+          bleedRate: 0,
+          bandageTimer: 0,
+          downed: false,
+          downedTimer: 0,
+          reviveProgress: 0,
+          downedById: -1,
+          downedWeapon: 'rifle',
+          braced: false,
+          wounds: { head: false, torso: false, arms: false, legs: false },
           alive: true,
           fireCd: 0.25 + Math.random() * 0.25,
           meleeCd: 0,
@@ -964,8 +1251,8 @@ export class ArenaPhysicsEngine {
           jumpTimer: 0,
           jumpCd: 0.4,
           stunTimer: 0,
-          ammo: cfg.maxAmmo,
-          maxAmmo: cfg.maxAmmo,
+          ammo: wSpec.maxAmmo,
+          maxAmmo: wSpec.maxAmmo,
           grenadeQueue: [...cfg.grenadeLoadout],
           inCover: false,
           aiming: false,
@@ -1021,8 +1308,9 @@ export class ArenaPhysicsEngine {
       }
     }
 
-    // Actualizar drones de racha y ataques aéreos tácticos
+    // Actualizar drones, desplegables (torreta/caja/jammer) y ataques aéreos tácticos
     this.stepDrones();
+    this.stepDeployables();
     this.stepAirstrikes();
 
     // Reconstruir malla A* si se destruyó algún muro/cobertura
@@ -1063,18 +1351,27 @@ export class ArenaPhysicsEngine {
     }
     const teamFocusTarget: (PhysicsSoldier | null)[] = [null, null, null];
     const teamWoundedAlly: (PhysicsSoldier | null)[] = [null, null, null];
+    const teamDownedAlly: (PhysicsSoldier | null)[] = [null, null, null];
     for (let t = 0; t < 3; t++) {
       let lowestHpRatio = 0.85;
+      let lowestDownedTimer = Infinity;
       let squadCx = 0;
       let squadCy = 0;
       let aliveMembers = 0;
       for (let m = 0; m < this.soldiers.length; m++) {
         const sol = this.soldiers[m];
         if (!sol.alive || sol.team !== t) continue;
+        if (sol.downed) {
+          if (sol.downedTimer < lowestDownedTimer) {
+            lowestDownedTimer = sol.downedTimer;
+            teamDownedAlly[t] = sol;
+          }
+          continue;
+        }
         squadCx += sol.x;
         squadCy += sol.y;
         aliveMembers++;
-        const ratio = sol.hp / sol.maxHp;
+        const ratio = sol.bleedRate > 0 ? Math.min(0.6, sol.hp / sol.maxHp) : sol.hp / sol.maxHp;
         if (ratio < lowestHpRatio) {
           lowestHpRatio = ratio;
           teamWoundedAlly[t] = sol;
@@ -1086,7 +1383,7 @@ export class ArenaPhysicsEngine {
         let bestEnemyScore = -Infinity;
         for (let e = 0; e < this.soldiers.length; e++) {
           const en = this.soldiers[e];
-          if (!en.alive || en.team === t) continue;
+          if (!en.alive || en.downed || en.team === t) continue;
           const d = Math.hypot(en.x - squadCx, en.y - squadCy);
           const hpBonus = (1 - en.hp / en.maxHp) * 140;
           const roleBonus = en.role === 'medic' ? 65 : en.role === 'sniper' ? 50 : 0;
@@ -1108,7 +1405,28 @@ export class ArenaPhysicsEngine {
       const s = this.soldiers[i];
       if (!s.alive) continue;
 
+      if (s.downed) {
+        s.vx *= 0.85;
+        s.vy *= 0.85;
+        s.aiming = false;
+        s.braced = false;
+        s.reloading = false;
+        s.firingTimer = 0;
+        s.aiPath = [];
+        s.aiState = 'retreat';
+        const distCenterDowned = Math.hypot(s.x - cx, s.y - cy);
+        const bleedMult = distCenterDowned > this.zoneRadius ? 2.5 : 1.0;
+        s.downedTimer -= DT * bleedMult;
+        if (s.downedTimer <= 0 || !this.hasStandingTeammate(s)) {
+          const killer = s.downedById >= 0 ? this.soldiers[s.downedById] : null;
+          this.registerKill(killer, s, s.downedWeapon, s.team);
+        }
+        continue;
+      }
+
       const cfg = ROLE_CONFIG[s.role];
+      const wSpec = this.getWeaponSpec(s);
+      const aSpec = AMMO_CATALOG[s.ammoType];
       s.fireCd = Math.max(0, s.fireCd - DT);
       s.meleeCd = Math.max(0, s.meleeCd - DT);
       s.specialCd = Math.max(0, s.specialCd - DT);
@@ -1119,14 +1437,44 @@ export class ArenaPhysicsEngine {
       s.throwTimer = Math.max(0, s.throwTimer - DT);
       s.jumpCd = Math.max(0, s.jumpCd - DT);
       s.stunTimer = Math.max(0, s.stunTimer - DT);
-      const bloomDecay = (s.aiming ? 2.4 : 1.75) * (s.crouching ? 1.25 : 1.0);
+      s.flinchTimer = Math.max(0, s.flinchTimer - DT);
+      s.flashedTimer = Math.max(0, s.flashedTimer - DT);
+      s.suppression = Math.max(0, s.suppression - (s.inCover ? 24 : 16) * DT);
+
+      const bloomDecay =
+        (s.aiming ? 2.4 : 1.75) *
+        (s.crouching ? 1.25 : 1.0) *
+        (s.braced ? 1.45 : 1.0);
       s.recoilBloom = Math.max(0, s.recoilBloom - bloomDecay * DT);
 
       s.groundZ = getMapElevationAt(this.map, s.x, s.y);
 
+      // Hemorragia activa por heridas sin vendaje
+      if (s.bleedRate > 0) {
+        s.hp -= s.bleedRate * DT;
+        if (s.hp <= 0) {
+          const attacker = s.downedById >= 0 ? this.soldiers[s.downedById] : null;
+          this.handleDefeatOrDowned(attacker, s, 'bleed', s.team, false);
+          if (!s.alive || s.downed) continue;
+        }
+      }
+
+      // Interferencia electrónica de inhibidores PEM enemigos cercanos
+      let teamJammed = false;
+      for (let dpIdx = 0; dpIdx < this.deployables.length; dpIdx++) {
+        const dp = this.deployables[dpIdx];
+        if (dp.kind === 'emp_jammer' && dp.team !== s.team && dp.stunTimer <= 0) {
+          if (Math.hypot(dp.x - s.x, dp.y - s.y) <= 220) {
+            teamJammed = true;
+            s.suppression = Math.max(s.suppression, 28);
+            break;
+          }
+        }
+      }
+
       // Progreso de recarga
       if (s.reloading) {
-        if (s.stunTimer > 0) {
+        if (s.stunTimer > 0 || s.flashedTimer > 0) {
           s.reloading = false;
           s.reloadTimer = 0;
         } else {
@@ -1154,7 +1502,7 @@ export class ArenaPhysicsEngine {
 
       // Liberación sincronizada de granada tras la fase de preparación de brazo
       if (s.pendingGrenade) {
-        if (s.stunTimer > 0) {
+        if (s.stunTimer > 0 || s.flashedTimer > 0) {
           s.pendingGrenade = undefined;
           s.throwTimer = 0;
         } else {
@@ -1184,14 +1532,14 @@ export class ArenaPhysicsEngine {
         s.rays[r] = castObstacleRay(s.x, s.y, Math.cos(ra), Math.sin(ra), this.map);
       }
 
-      // Buscar enemigo más cercano (priorizando línea de tiro visible sin humo)
+      // Buscar enemigo en pie más cercano (priorizando línea de tiro visible sin humo)
       let bestEnemy: PhysicsSoldier | null = null;
       let bestEnemyDist = Infinity;
       let bestEnemyVisible = false;
 
       for (let j = 0; j < this.soldiers.length; j++) {
         const o = this.soldiers[j];
-        if (!o.alive || o.team === s.team) continue;
+        if (!o.alive || o.downed || o.team === s.team) continue;
         const d = Math.hypot(o.x - s.x, o.y - s.y);
         const vis =
           d <= visionRange &&
@@ -1228,7 +1576,7 @@ export class ArenaPhysicsEngine {
       let injuredAllyAngle = 0;
       for (let j = 0; j < this.soldiers.length; j++) {
         const a = this.soldiers[j];
-        if (j === i || !a.alive || a.team !== s.team || a.hp >= a.maxHp * 0.92) continue;
+        if (j === i || !a.alive || a.team !== s.team || (!a.downed && a.hp >= a.maxHp * 0.92)) continue;
         const d = Math.min(1, Math.hypot(a.x - s.x, a.y - s.y) / 600);
         if (d < injuredAllyDist) {
           injuredAllyDist = d;
@@ -1322,14 +1670,16 @@ export class ArenaPhysicsEngine {
       const actCmd = out[3];
       const aimCmd = out[4];
       const crouchCmd = out[5];
-      const jumpCmd = out[6];
+      const _jumpCmd = out[6];
       const utilityCmd = out[7];
 
       const isStunned = s.stunTimer > 0;
+      const isFlashed = s.flashedTimer > 0;
 
       // Control táctico de salto disciplinado (solo para sortear barricadas o esquivar granadas/ataques aéreos)
       if (
         !isStunned &&
+        !isFlashed &&
         !s.jumping &&
         s.jumpCd <= 0 &&
         (incomingGrenadeThreat > 0.45 || incomingAirstrikeThreat > 0.3 || (s.rays[1] < 0.16 && fwdCmd > 0.5 && nearCoverDist < 32))
@@ -1337,12 +1687,17 @@ export class ArenaPhysicsEngine {
         this.triggerJump(s);
       }
 
-      // Agacharse para reducir silueta y mejorar precisión
-      s.crouching = !s.jumping && !isStunned && (crouchCmd > 0.18 || (s.inCover && s.hp < s.maxHp * 0.55));
+      // Agacharse para reducir silueta, recuperar aire y mitigar supresión
+      s.crouching =
+        !s.jumping &&
+        !isStunned &&
+        (crouchCmd > 0.18 || (s.inCover && (s.hp < s.maxHp * 0.55 || s.suppression > 42)) || s.suppression > 72);
 
-      // Uso de miras ópticas (ADS) inteligente
+      // Uso de miras ópticas (ADS) inteligente (deshabilitado bajo inhibidor PEM o ceguera flash)
       const wantsAim =
         !isStunned &&
+        !isFlashed &&
+        !teamJammed &&
         !s.reloading &&
         !s.jumping &&
         !s.pendingGrenade &&
@@ -1352,7 +1707,7 @@ export class ArenaPhysicsEngine {
       s.aiming = wantsAim;
 
       // Recarga automática al vaciar cargador o recarga táctica temprana tras cobertura
-      if (!s.reloading && !isStunned && !s.pendingGrenade) {
+      if (!s.reloading && !isStunned && !isFlashed && !s.pendingGrenade) {
         if (s.ammo <= 0) {
           this.startReload(s);
         } else if (
@@ -1368,9 +1723,47 @@ export class ArenaPhysicsEngine {
       s.repathTimer = Math.max(0, s.repathTimer - DT);
       const squadFocus = teamFocusTarget[s.team];
       const woundedAlly = teamWoundedAlly[s.team];
+      const downedAlly = teamDownedAlly[s.team];
       const primaryEnemy = bestEnemy ?? squadFocus;
       const slot = s.id % 5;
       const flankSide = slot === 1 || slot === 4 ? 1 : -1;
+
+      // Determinar si este operador es quien debe acudir a reanimar al compañero caído
+      let shouldReviveDowned = false;
+      if (downedAlly && s.hp > 28 && !isStunned && !isFlashed) {
+        if (s.role === 'medic') {
+          shouldReviveDowned = true;
+        } else {
+          // Si no hay médico disponible en pie, acude el compañero sano más cercano
+          let medicAvailable = false;
+          let closerStandingAlly = false;
+          const myDist = Math.hypot(downedAlly.x - s.x, downedAlly.y - s.y);
+          for (let m = 0; m < this.soldiers.length; m++) {
+            const ally = this.soldiers[m];
+            if (!ally.alive || ally.downed || ally.team !== s.team || ally.id === s.id) continue;
+            if (ally.role === 'medic') medicAvailable = true;
+            if (Math.hypot(downedAlly.x - ally.x, downedAlly.y - ally.y) + 12 < myDist) {
+              closerStandingAlly = true;
+            }
+          }
+          shouldReviveDowned = !medicAvailable && !closerStandingAlly;
+        }
+      }
+
+      // Buscar caja de suministros aliada cercana si necesita blindaje, vida o munición
+      let nearbySupply: ActiveDeployable | null = null;
+      const needsResupply = s.armor < s.maxArmor * 0.55 || s.hp < s.maxHp * 0.65 || s.bleedRate > 0;
+      if (needsResupply) {
+        for (let dpIdx = 0; dpIdx < this.deployables.length; dpIdx++) {
+          const dp = this.deployables[dpIdx];
+          if (dp.kind === 'supply_drop' && dp.team === s.team && dp.usesLeft > 0) {
+            if (Math.hypot(dp.x - s.x, dp.y - s.y) < 230) {
+              nearbySupply = dp;
+              break;
+            }
+          }
+        }
+      }
 
       // Umbral adaptativo de retirada modulado por la red neuronal (más cauteloso o agresivo según evolución)
       const retreatHpRatio = Math.max(0.28, Math.min(0.55, 0.40 - fwdCmd * 0.12));
@@ -1383,11 +1776,11 @@ export class ArenaPhysicsEngine {
 
       if (incomingAirstrikeThreat > 0.22 || incomingGrenadeThreat > 0.45) {
         nextState = 'evade_hazard';
+        s.bandageTimer = Math.max(0, s.bandageTimer - DT);
         if (incomingAirstrikeThreat > 0.22) {
           goalX = Math.max(40, Math.min(this.map.width - 40, s.x + evadeStrikeX * 190));
           goalY = Math.max(40, Math.min(this.map.height - 40, s.y + evadeStrikeY * 190));
         } else {
-          // Escapar en dirección opuesta a la granada más cercana
           let gxSum = 0;
           let gySum = 0;
           for (let pIdx = 0; pIdx < this.projectiles.length; pIdx++) {
@@ -1405,8 +1798,44 @@ export class ArenaPhysicsEngine {
         }
       } else if (distCenter > this.zoneRadius * 0.88) {
         nextState = 'advance';
-        goalX = cx + (flankSide * 48);
+        goalX = cx + flankSide * 48;
         goalY = cy;
+      } else if (shouldReviveDowned && downedAlly) {
+        nextState = 'revive_ally';
+        goalX = downedAlly.x;
+        goalY = downedAlly.y;
+        const distDown = Math.hypot(downedAlly.x - s.x, downedAlly.y - s.y);
+        if (distDown <= 46) {
+          const reviveSpeed = s.role === 'medic' ? 1.0 : 0.65;
+          downedAlly.reviveProgress += DT * reviveSpeed;
+          s.healTimer = Math.max(s.healTimer, 0.22);
+          s.crouching = true;
+          if (downedAlly.reviveProgress >= 1.35) {
+            downedAlly.downed = false;
+            downedAlly.downedTimer = 0;
+            downedAlly.reviveProgress = 0;
+            downedAlly.hp = Math.round(downedAlly.maxHp * 0.44);
+            downedAlly.bleedRate = 0;
+            downedAlly.wounds.torso = false;
+            downedAlly.wounds.head = false;
+            s.healingDone += 55;
+            this.pushEvent('revive', downedAlly.x, downedAlly.y, s.team, 26, s.id, downedAlly.id);
+          }
+        }
+      } else if (s.bleedRate > 0 && (s.inCover || !bestEnemyVisible) && !s.reloading && !s.pendingGrenade) {
+        nextState = 'bandage';
+        goalX = s.x;
+        goalY = s.y;
+        s.crouching = true;
+        s.bandageTimer += DT;
+        if (s.bandageTimer >= 1.35) {
+          s.bleedRate = 0;
+          s.bandageTimer = 0;
+          s.wounds.torso = false;
+          s.hp = Math.min(s.maxHp, s.hp + 10);
+          s.healTimer = 0.25;
+          this.pushEvent('bandage', s.x, s.y, s.team, 22, s.id, s.id);
+        }
       } else if (s.reloading && primaryEnemy) {
         nextState = 'reload_cover';
         const cover = this.navGrid.findCoverPoint(
@@ -1421,8 +1850,12 @@ export class ArenaPhysicsEngine {
           goalX = cover.x;
           goalY = cover.y;
         }
-      } else if (s.hp < s.maxHp * retreatHpRatio && primaryEnemy) {
-        nextState = 'retreat';
+      } else if (nearbySupply) {
+        nextState = 'take_cover';
+        goalX = nearbySupply.x;
+        goalY = nearbySupply.y;
+      } else if ((s.hp < s.maxHp * retreatHpRatio || s.suppression > 62) && primaryEnemy && !s.inCover) {
+        nextState = s.suppression > 62 && s.hp >= s.maxHp * retreatHpRatio ? 'take_cover' : 'retreat';
         const cover = this.navGrid.findCoverPoint(
           s.x,
           s.y,
@@ -1445,7 +1878,6 @@ export class ArenaPhysicsEngine {
         nextState = 'heal_ally';
         const distToWounded = Math.hypot(woundedAlly.x - s.x, woundedAlly.y - s.y);
         if (distToWounded > 125 && bestEnemy && bestEnemyVisible) {
-          // Buscar cobertura cercana al aliado herido dentro del rango de curación (145 px)
           const coverNearAlly = this.navGrid.findCoverPoint(
             woundedAlly.x,
             woundedAlly.y,
@@ -1492,7 +1924,11 @@ export class ArenaPhysicsEngine {
           goalY = s.y;
         }
       } else if (bestEnemy && bestEnemyVisible) {
-        if (s.role === 'cqb' && bestEnemyDist > 125) {
+        if (bestEnemy.flashedTimer > 0 && (s.role === 'cqb' || s.role === 'assault')) {
+          nextState = 'breach';
+          goalX = bestEnemy.x;
+          goalY = bestEnemy.y;
+        } else if (s.role === 'cqb' && bestEnemyDist > 125) {
           nextState = 'flank';
           const fp = this.navGrid.findFlankPoint(s.x, s.y, bestEnemy.x, bestEnemy.y, flankSide, 85);
           goalX = fp.x;
@@ -1517,7 +1953,6 @@ export class ArenaPhysicsEngine {
           goalY = bestEnemy.y;
         }
       } else if (primaryEnemy) {
-        // Sin línea de visión: usar flanqueo táctico con A* para rodear muros, edificios o rampas
         nextState = 'flank';
         const baseDesiredDist = s.role === 'sniper' ? 380 : s.role === 'cqb' ? 95 : 210;
         const desiredDist = baseDesiredDist + ((slot % 3) - 1) * 32;
@@ -1525,6 +1960,10 @@ export class ArenaPhysicsEngine {
         const fp = this.navGrid.findFlankPoint(s.x, s.y, primaryEnemy.x, primaryEnemy.y, activeFlank, desiredDist);
         goalX = fp.x;
         goalY = fp.y;
+      }
+
+      if (nextState !== 'bandage') {
+        s.bandageTimer = Math.max(0, s.bandageTimer - DT * 0.5);
       }
 
       // Desbloqueo anti-atasco: forzar replanificación si lleva varios ticks trabado
@@ -1543,13 +1982,15 @@ export class ArenaPhysicsEngine {
       if (
         nextState !== 'hold_angle' &&
         nextState !== 'engage' &&
+        nextState !== 'breach' &&
+        nextState !== 'bandage' &&
         (stateChanged || s.repathTimer <= 0 || goalMoved > 68 || s.aiPath.length === 0)
       ) {
         s.aiGoalX = goalX;
         s.aiGoalY = goalY;
         s.aiPath = this.navGrid.findPath(s.x, s.y, goalX, goalY, 6, nextState !== 'evade_hazard');
         s.repathTimer = nextState === 'evade_hazard' ? 0.14 : 0.22 + (s.id % 5) * 0.03;
-      } else if (nextState === 'engage' || nextState === 'hold_angle') {
+      } else if (nextState === 'engage' || nextState === 'hold_angle' || nextState === 'breach' || nextState === 'bandage') {
         s.aiPath = [];
       }
 
@@ -1562,7 +2003,7 @@ export class ArenaPhysicsEngine {
       const frontClear = Math.min(s.rays[1], s.rays[2]);
       const leftClear = s.rays[0] * 0.55 + s.rays[1];
       const rightClear = s.rays[3] * 0.55 + s.rays[2];
-      const corridorTurnBias = leftClear >= rightClear ? -1 : 1; // -1 gira izq, +1 gira der
+      const corridorTurnBias = leftClear >= rightClear ? -1 : 1;
       const obstacleAhead = frontClear < 0.34 || s.rays[0] < 0.2 || s.rays[3] < 0.2;
 
       const activeWp = s.aiPath.length > 0 ? s.aiPath[0] : null;
@@ -1576,20 +2017,28 @@ export class ArenaPhysicsEngine {
         : 0;
       const desiredAimTurn = s.pendingGrenade
         ? Math.max(-1, Math.min(1, throwAngleNorm * 4.2))
-        : bestEnemy && bestEnemyVisible
+        : bestEnemy && bestEnemyVisible && !isFlashed
           ? Math.max(-1, Math.min(1, enemyAngleNorm * (s.aiming ? 3.8 : 3.2)))
           : activeWp
             ? Math.max(-1, Math.min(1, navAngleNorm * 3.1))
-            : bestEnemy
+            : bestEnemy && !isFlashed
               ? Math.max(-1, Math.min(1, enemyAngleNorm * 2.2))
               : 0;
-      const aimMix = s.pendingGrenade ? 0.92 : bestEnemyVisible ? (s.aiming ? 0.85 : 0.7) : activeWp ? 0.76 : 0.25;
+      const aimMix = s.pendingGrenade
+        ? 0.92
+        : bestEnemyVisible && !isFlashed
+          ? s.aiming
+            ? 0.85
+            : 0.7
+          : activeWp
+            ? 0.76
+            : 0.25;
       let finalTurn = turnCmd * (1 - aimMix) + desiredAimTurn * aimMix;
       if (obstacleAhead && !bestEnemyVisible && !activeWp && !s.pendingGrenade) {
         const avoidWeight = frontClear < 0.2 ? 0.72 : 0.48;
         finalTurn = finalTurn * (1 - avoidWeight) + corridorTurnBias * avoidWeight;
       }
-      const turnRate = s.aiming ? 4.8 : 5.6;
+      const turnRate = (s.aiming ? 4.8 : 5.6) * (isFlashed ? 0.45 : 1.0);
       s.angle = normalizeAngle(s.angle + finalTurn * turnRate * DT);
 
       const fx = Math.cos(s.angle);
@@ -1600,15 +2049,23 @@ export class ArenaPhysicsEngine {
       // Cálculo de velocidad combinando ruta A*, separación de aliados y modulación neuronal
       let desiredMoveX = 0;
       let desiredMoveY = 0;
-      const useNavPath = Boolean(activeWp) && nextState !== 'engage' && nextState !== 'hold_angle';
+      const useNavPath = Boolean(activeWp) && nextState !== 'engage' && nextState !== 'hold_angle' && nextState !== 'breach' && nextState !== 'bandage';
 
-      if (useNavPath && activeWp) {
+      if (nextState === 'bandage') {
+        desiredMoveX = 0;
+        desiredMoveY = 0;
+      } else if (nextState === 'breach' && bestEnemy) {
+        const bdx = bestEnemy.x - s.x;
+        const bdy = bestEnemy.y - s.y;
+        const bl = Math.hypot(bdx, bdy) || 1;
+        desiredMoveX = bdx / bl;
+        desiredMoveY = bdy / bl;
+      } else if (useNavPath && activeWp) {
         const dx = activeWp.x - s.x;
         const dy = activeWp.y - s.y;
         const dl = Math.hypot(dx, dy) || 1;
         const dirX = dx / dl;
         const dirY = dy / dl;
-        // Leve strafe adaptativo aprendido por la red para esquivar tiros en avance (vector ortogonal puro)
         const strafeBias = nextState === 'flank' ? strafeCmd * 0.22 : strafeCmd * 0.14;
         desiredMoveX = dirX - dirY * strafeBias;
         desiredMoveY = dirY + dirX * strafeBias;
@@ -1619,9 +2076,9 @@ export class ArenaPhysicsEngine {
         let moveFwd = fwdCmd;
         let moveStrafe = strafeCmd;
         if (bestEnemy && bestEnemyVisible) {
-          if (bestEnemyDist < cfg.preferredDist * 0.78 && s.role !== 'cqb') {
+          if (bestEnemyDist < wSpec.preferredDist * 0.78 && s.role !== 'cqb') {
             moveFwd = Math.min(moveFwd, -0.35);
-          } else if (bestEnemyDist > cfg.preferredDist * 1.25 && s.role !== 'sniper') {
+          } else if (bestEnemyDist > wSpec.preferredDist * 1.25 && s.role !== 'sniper') {
             moveFwd = Math.max(moveFwd, 0.45);
           }
           if (Math.abs(moveStrafe) < 0.25) {
@@ -1636,7 +2093,7 @@ export class ArenaPhysicsEngine {
       for (let j = 0; j < this.soldiers.length; j++) {
         if (j === i) continue;
         const ally = this.soldiers[j];
-        if (!ally.alive || ally.team !== s.team) continue;
+        if (!ally.alive || ally.downed || ally.team !== s.team) continue;
         const adx = s.x - ally.x;
         const ady = s.y - ally.y;
         const ad = Math.hypot(adx, ady);
@@ -1644,7 +2101,6 @@ export class ArenaPhysicsEngine {
           const push = (1 - ad / 58) * 0.65;
           desiredMoveX += (adx / ad) * push;
           desiredMoveY += (ady / ad) * push;
-          // Ceder paso lateralmente si un compañero bloquea la dirección deseada
           if (ad < 42) {
             const dot = (-adx * desiredMoveX - ady * desiredMoveY) / ad;
             if (dot > 0.55) {
@@ -1657,22 +2113,23 @@ export class ArenaPhysicsEngine {
       }
 
       // Deslizamiento de respaldo y salto dinámico sobre cobertura baja si está en flanqueo/evasión o atascado
-      if (frontClear < 0.16 && nextState !== 'hold_angle') {
+      if (frontClear < 0.16 && nextState !== 'hold_angle' && nextState !== 'bandage') {
         desiredMoveX += lx * corridorTurnBias * 0.85 - fx * 0.22;
         desiredMoveY += ly * corridorTurnBias * 0.85 - fy * 0.22;
       }
-      if (s.stallTicks >= 10) {
+      if (s.stallTicks >= 10 && nextState !== 'bandage') {
         desiredMoveX += lx * corridorTurnBias * 0.9;
         desiredMoveY += ly * corridorTurnBias * 0.9;
       }
 
       if (
         !isStunned &&
+        !isFlashed &&
         !s.jumping &&
         s.jumpCd <= 0 &&
         nearCoverDist < 30 &&
         (frontClear < 0.18 || s.stallTicks >= 8) &&
-        (nextState === 'flank' || nextState === 'advance' || nextState === 'evade_hazard' || nextState === 'heal_ally')
+        (nextState === 'flank' || nextState === 'advance' || nextState === 'evade_hazard' || nextState === 'heal_ally' || nextState === 'revive_ally')
       ) {
         let lowCoverAhead = false;
         let tallObstacleAhead = false;
@@ -1697,14 +2154,18 @@ export class ArenaPhysicsEngine {
         desiredMoveY /= dLen;
       }
 
-      // Modificadores de velocidad por postura, mira y aturdimiento PEM
+      // Modificadores de velocidad por postura, mira, heridas en piernas, flash y fatiga
       let postureSpeedMult = 1.0;
       if (s.jumping) postureSpeedMult = 1.24;
       else if (s.crouching) postureSpeedMult = 0.64;
       if (s.aiming && nextState !== 'evade_hazard' && nextState !== 'retreat') {
-        postureSpeedMult *= cfg.aimSpeedMult;
+        postureSpeedMult *= wSpec.aimSpeedMult;
       }
+      if (s.wounds.legs) postureSpeedMult *= 0.68;
       if (isStunned) postureSpeedMult *= 0.48;
+      if (isFlashed) postureSpeedMult *= 0.54;
+      if (s.stamina < 20) postureSpeedMult *= 0.86;
+      if (nextState === 'breach') postureSpeedMult = Math.max(postureSpeedMult, 1.08);
       if (nextState === 'evade_hazard') postureSpeedMult = Math.max(postureSpeedMult, 1.12);
 
       let targetVx = desiredMoveX * cfg.speed * weatherSpeedMult * postureSpeedMult;
@@ -1719,7 +2180,6 @@ export class ArenaPhysicsEngine {
 
       const prevX = s.x;
       const prevY = s.y;
-      // Inercia asimétrica realista: aceleración, frenado, menor tracción en lluvia y control aéreo reducido
       const curSpdSq = s.vx * s.vx + s.vy * s.vy;
       const tgtSpdSq = targetVx * targetVx + targetVy * targetVy;
       const dotAlign = s.vx * targetVx + s.vy * targetVy;
@@ -1739,20 +2199,42 @@ export class ArenaPhysicsEngine {
         resolveCircleRect(s, SOLDIER_RADIUS, this.map.obstacles[o]);
       }
 
+      // Consumo y recuperación de estamina (carrera vs reposo/cobertura)
+      const actualSpeed = Math.hypot(s.vx, s.vy);
+      if (actualSpeed > 112) {
+        const drainRate = s.wounds.legs ? 11.5 : 7.5;
+        s.stamina = Math.max(0, s.stamina - drainRate * DT);
+      } else {
+        const recRate = s.crouching || s.inCover ? 16.5 : 11.5;
+        s.stamina = Math.min(100, s.stamina + recRate * DT);
+      }
+
+      // Apoyo firme en cobertura (braced cover): estabilidad balística adicional
+      s.braced =
+        s.inCover &&
+        !s.jumping &&
+        !s.reloading &&
+        !isFlashed &&
+        !teamJammed &&
+        (s.aiming || nextState === 'hold_angle') &&
+        actualSpeed < 48;
+
       // Detectar atasco contra muro sin línea de visión
       const movedStep = Math.hypot(s.x - prevX, s.y - prevY);
-      if (movedStep < 0.35 && !bestEnemyVisible && !s.aiming) {
+      if (movedStep < 0.35 && !bestEnemyVisible && !s.aiming && nextState !== 'bandage' && nextState !== 'revive_ally') {
         s.stallTicks += 1;
       } else {
         s.stallTicks = Math.max(0, s.stallTicks - 2);
       }
 
       // Combate Cuerpo a Cuerpo (CQB automático/táctico si está a <= 31 px)
-      if (!isStunned && bestEnemy && bestEnemyDist <= 31 && s.meleeCd <= 0) {
+      if (!isStunned && !isFlashed && bestEnemy && bestEnemyDist <= 31 && s.meleeCd <= 0) {
         s.meleeCd = 0.65;
         s.meleeTimer = 0.22;
         const mDmg = cfg.meleeDmg;
         bestEnemy.hp -= mDmg;
+        bestEnemy.flinchTimer = Math.max(bestEnemy.flinchTimer, 0.25);
+        bestEnemy.suppression = Math.min(100, bestEnemy.suppression + 35);
         s.damageDealt += mDmg;
 
         const kx = (bestEnemy.x - s.x) / Math.max(1, bestEnemyDist);
@@ -1772,25 +2254,31 @@ export class ArenaPhysicsEngine {
         );
 
         if (bestEnemy.hp <= 0) {
-          this.registerKill(s, bestEnemy, 'melee', s.team);
+          this.handleDefeatOrDowned(s, bestEnemy, 'melee', s.team, true);
         }
       }
 
-      // Habilidad Especial de Médico: Pulso de curación en área (145 px)
+      // Habilidad Especial de Médico: Pulso de curación en área (145 px) + hemostasia
       if (
         !isStunned &&
+        !isFlashed &&
         s.role === 'medic' &&
         s.specialCd <= 0 &&
-        (injuredAllyDist < 0.24 || s.hp < s.maxHp * 0.75)
+        (injuredAllyDist < 0.24 || s.hp < s.maxHp * 0.75 || s.bleedRate > 0)
       ) {
         let healedSomeone = false;
         for (let j = 0; j < this.soldiers.length; j++) {
           const ally = this.soldiers[j];
-          if (!ally.alive || ally.team !== s.team || ally.hp >= ally.maxHp) continue;
+          if (!ally.alive || ally.downed || ally.team !== s.team) continue;
+          if (ally.hp >= ally.maxHp && ally.bleedRate <= 0) continue;
           if (Math.hypot(ally.x - s.x, ally.y - s.y) <= 145) {
             const healAmt = Math.min(ally.maxHp - ally.hp, 24);
             ally.hp += healAmt;
-            s.healingDone += healAmt;
+            if (ally.bleedRate > 0) {
+              ally.bleedRate = Math.max(0, ally.bleedRate - 2.5);
+              if (ally.bleedRate === 0) ally.wounds.torso = false;
+            }
+            s.healingDone += Math.max(8, healAmt);
             healedSomeone = true;
           }
         }
@@ -1801,16 +2289,17 @@ export class ArenaPhysicsEngine {
         }
       }
 
-      // Lanzamiento táctico estricto de granadas con fase previa de armado/preparación y seguridad aliada
+      // Lanzamiento táctico estricto de granadas (incluyendo Flashbangs para breach CQB)
       if (
         !isStunned &&
+        !isFlashed &&
         !s.pendingGrenade &&
         !s.reloading &&
         s.grenadeCd <= 0 &&
         s.grenadeQueue.length > 0 &&
         bestEnemy &&
         bestEnemyVisible &&
-        bestEnemyDist >= 110 &&
+        bestEnemyDist >= 105 &&
         bestEnemyDist < 345 &&
         utilityCmd > 0.32
       ) {
@@ -1845,6 +2334,13 @@ export class ArenaPhysicsEngine {
             preferredType = 'smoke';
           } else if (
             !allyTooClose &&
+            (bestEnemy.inCover || bestEnemy.braced || bestEnemyDist < 240) &&
+            bestEnemy.flashedTimer <= 0 &&
+            s.grenadeQueue.includes('flashbang')
+          ) {
+            preferredType = 'flashbang';
+          } else if (
+            !allyTooClose &&
             (bestEnemy.aiming || bestEnemy.reloading || bestEnemy.crouching) &&
             s.grenadeQueue.includes('emp')
           ) {
@@ -1858,12 +2354,13 @@ export class ArenaPhysicsEngine {
         }
       }
 
-      // Disparo con arma de fuego si tiene munición, no recarga, no prepara granada ni está aturdido
+      // Disparo con arma de fuego (múltiples perdigones, fatiga/respiración, supresión, flinch, postura y apoyo)
       const highGround = bestEnemy ? s.groundZ > bestEnemy.groundZ + 10 : false;
       const effectiveRange =
-        (s.aiming ? cfg.range * cfg.aimRangeMult : cfg.range) * (highGround ? 1.08 : 1.0);
+        (s.aiming ? wSpec.range * wSpec.aimRangeMult : wSpec.range) * (highGround ? 1.08 : 1.0);
       if (
         !isStunned &&
+        s.flashedTimer < 0.7 &&
         !s.reloading &&
         !s.pendingGrenade &&
         s.ammo > 0 &&
@@ -1876,42 +2373,72 @@ export class ArenaPhysicsEngine {
       ) {
         s.ammo -= 1;
         s.shotsFired += 1;
-        s.fireCd = cfg.fireCd;
+        s.fireCd = wSpec.fireCd * (s.suppression > 70 ? 1.25 : 1.0);
         s.firingTimer = 0.14;
 
-        let spread = cfg.spread * (1 + s.recoilBloom * 1.15);
-        if (s.aiming) spread *= cfg.aimSpreadMult;
+        let spread = wSpec.spread * (1 + s.recoilBloom * 1.15);
+        if (s.aiming) spread *= wSpec.aimSpreadMult;
         if (s.crouching) spread *= 0.65;
+        if (s.braced) spread *= 0.58;
         if (s.jumping) spread *= 1.65;
         if (highGround) spread *= 0.88;
+        if (actualSpeed > 40) spread *= 1 + Math.min(0.6, (actualSpeed / 180) * 0.48);
+        spread += (1 - s.stamina / 100) * 0.045;
+        if (s.wounds.arms) spread += 0.055;
+        if (s.wounds.head) spread += 0.035;
+        spread += (s.suppression / 100) * 0.075;
+        if (s.flinchTimer > 0) spread += 0.14;
+        if (s.flashedTimer > 0) spread += 0.34;
         if (isInSmoke(s.x, s.y, this.smokeClouds) || isInSmoke(bestEnemy.x, bestEnemy.y, this.smokeClouds)) {
           spread *= 2.4;
         }
-        const bloomStep = s.role === 'sniper' ? 0.32 : s.role === 'cqb' ? 0.14 : 0.18;
+        if (teamHasRecon[s.team]) {
+          spread *= 0.9;
+        }
+
+        const bloomStep =
+          wSpec.recoilStep *
+          (s.wounds.arms ? 1.45 : 1.0) *
+          (s.braced ? 0.65 : 1.0);
         s.recoilBloom = Math.min(1.0, s.recoilBloom + bloomStep);
 
-        const shotAng =
-          Math.atan2(bestEnemy.y - s.y, bestEnemy.x - s.x) + (Math.random() - 0.5) * spread;
-        const weaponKind: ArenaWeaponKind =
-          s.role === 'sniper' ? 'sniper' : s.role === 'cqb' ? 'smg' : 'rifle';
-        const shotDmg = s.aiming ? Math.round(cfg.damage * 1.12) : cfg.damage;
+        const breathSway =
+          ((1 - s.stamina / 100) * 0.038 + (s.wounds.arms ? 0.032 : 0)) *
+          Math.sin(this.elapsedTime * 5.2 + s.id * 1.7);
+        const baseAimAng = Math.atan2(bestEnemy.y - s.y, bestEnemy.x - s.x) + breathSway;
+        const weaponKind = this.weaponClassToEventWeapon(wSpec);
+        const projKind: 'bullet' | 'sniper' = wSpec.weaponClass === 'sniper' ? 'sniper' : 'bullet';
+        const shotDmg = Math.max(
+          3,
+          Math.round(wSpec.damage * aSpec.damageMult * (s.aiming ? 1.1 : 1.0))
+        );
 
-        this.projectiles.push({
-          id: this.nextProjId++,
-          ownerId: s.id,
-          team: s.team,
-          kind: s.role === 'sniper' ? 'sniper' : 'bullet',
-          weapon: weaponKind,
-          x: s.x + Math.cos(shotAng) * 16,
-          y: s.y + Math.sin(shotAng) * 16,
-          z: s.z + 18,
-          vx: Math.cos(shotAng) * cfg.bulletSpeed,
-          vy: Math.sin(shotAng) * cfg.bulletSpeed,
-          vz: 0,
-          damage: shotDmg,
-          distLeft: effectiveRange,
-          fuse: 0,
-        });
+        for (let pellet = 0; pellet < wSpec.pellets; pellet++) {
+          const shotAng = baseAimAng + (Math.random() - 0.5) * spread;
+          const speedJitter = wSpec.pellets > 1 ? 0.9 + Math.random() * 0.2 : 1.0;
+          this.projectiles.push({
+            id: this.nextProjId++,
+            ownerId: s.id,
+            team: s.team,
+            kind: projKind,
+            ammoType: s.ammoType,
+            weaponId: s.weaponId,
+            weapon: weaponKind,
+            penetration: wSpec.penetration,
+            bleedChance: wSpec.bleedChance,
+            ricocheted: false,
+            penetrated: false,
+            x: s.x + Math.cos(shotAng) * 16,
+            y: s.y + Math.sin(shotAng) * 16,
+            z: s.z + 18,
+            vx: Math.cos(shotAng) * wSpec.bulletSpeed * speedJitter,
+            vy: Math.sin(shotAng) * wSpec.bulletSpeed * speedJitter,
+            vz: 0,
+            damage: shotDmg,
+            distLeft: effectiveRange,
+            fuse: 0,
+          });
+        }
 
         if (s.ammo <= 0) {
           this.startReload(s);
@@ -2125,34 +2652,104 @@ export class ArenaPhysicsEngine {
         continue;
       }
 
-      // Bala o tiro de francotirador con arrastre aerodinámico sutil
+      // Bala o tiro de francotirador con arrastre aerodinámico, supresión, penetración, rebote y blindaje por zona
       const airDrag = Math.exp((p.kind === 'sniper' ? -0.14 : -0.26) * DT);
       p.vx *= airDrag;
       p.vy *= airDrag;
       const stepX = p.vx * DT;
       const stepY = p.vy * DT;
-      const nx = p.x + stepX;
-      const ny = p.y + stepY;
+      let nextPx = p.x + stepX;
+      let nextPy = p.y + stepY;
       p.distLeft -= Math.hypot(stepX, stepY);
 
-      if (p.distLeft <= 0 || nx < 16 || nx > this.map.width - 16 || ny < 16 || ny > this.map.height - 16) {
+      if (p.distLeft <= 0 || nextPx < 16 || nextPx > this.map.width - 16 || nextPy < 16 || nextPy > this.map.height - 16) {
         continue;
       }
 
+      const aSpec = AMMO_CATALOG[p.ammoType ?? 'fmj'] ?? AMMO_CATALOG.fmj;
+      const basePen = p.penetration ?? (p.kind === 'sniper' ? 0.85 : 0.5);
+      const baseBleed = p.bleedChance ?? 0.25;
+      const pSpeed = Math.hypot(p.vx, p.vy) || 1;
+      const dirX = p.vx / pSpeed;
+      const dirY = p.vy / pSpeed;
+
+      // Comprobar impacto contra obstáculos: rebote superficial o penetración balística
       let hitWall = false;
       let hitObstacle: ArenaObstacle | null = null;
+      let hitDetail: RayRectHit | null = null;
       for (let o = 0; o < this.map.obstacles.length; o++) {
         const ob = this.map.obstacles[o];
         if (ob.destroyed) continue;
-        if (segmentIntersectsRect(p.x, p.y, nx, ny, ob) !== null) {
+        const det = segmentRectHitDetail(p.x, p.y, nextPx, nextPy, ob);
+        if (det !== null && (!hitDetail || det.tEnter < hitDetail.tEnter)) {
           hitWall = true;
           hitObstacle = ob;
-          break;
+          hitDetail = det;
         }
       }
-      if (hitWall) {
-        if (hitObstacle) {
-          hitObstacle.hp -= p.damage;
+      if (hitWall && hitObstacle && hitDetail) {
+        const hitX = p.x + stepX * hitDetail.tEnter;
+        const hitY = p.y + stepY * hitDetail.tEnter;
+        const mat =
+          hitObstacle.material ??
+          (hitObstacle.kind === 'cover' ? 'sandbag' : hitObstacle.kind === 'crate' ? 'sandbag' : 'concrete');
+        const absDot = Math.abs(dirX * hitDetail.nx + dirY * hitDetail.ny);
+
+        // 1) Rebote balístico en ángulos rasantes contra metal/hormigón/piedra
+        const isHardSurface = mat === 'metal' || mat === 'concrete' || mat === 'stone' || mat === 'cyber';
+        const ricochetChance = Math.max(0.1, (mat === 'metal' ? 0.68 : 0.54) + aSpec.ricochetBonus);
+        if (
+          !p.ricocheted &&
+          p.kind !== 'drone' &&
+          isHardSurface &&
+          absDot < 0.34 &&
+          Math.random() < ricochetChance
+        ) {
+          const vn = p.vx * hitDetail.nx + p.vy * hitDetail.ny;
+          const jitter = (Math.random() - 0.5) * 0.08;
+          const rvx = (p.vx - 2 * vn * hitDetail.nx) * 0.72;
+          const rvy = (p.vy - 2 * vn * hitDetail.ny) * 0.72;
+          const cosJ = Math.cos(jitter);
+          const sinJ = Math.sin(jitter);
+          p.vx = rvx * cosJ - rvy * sinJ;
+          p.vy = rvx * sinJ + rvy * cosJ;
+          p.x = hitX + hitDetail.nx * 2.5;
+          p.y = hitY + hitDetail.ny * 2.5;
+          p.damage = Math.max(3, Math.round(p.damage * 0.64));
+          p.ricocheted = true;
+          hitObstacle.hp -= Math.round(p.damage * 0.4);
+          this.pushEvent('ricochet', hitX, hitY, p.team, 16, p.ownerId, -1, p.weapon);
+          survivingProjectiles.push(p);
+          continue;
+        }
+
+        // 2) Penetración balística a través de cobertura ligera o esquinas finas
+        const probeThrough = segmentRectHitDetail(
+          hitX + dirX * 0.2,
+          hitY + dirY * 0.2,
+          hitX + dirX * 220,
+          hitY + dirY * 220,
+          hitObstacle
+        );
+        const chordPx = probeThrough ? probeThrough.tExit * 220 : Math.min(hitObstacle.w, hitObstacle.h);
+        const matResist = mat === 'sandbag' ? 0.42 : mat === 'metal' ? 0.96 : 1.24;
+        const effPen = basePen * aSpec.coverPenMult;
+        const canPenetrate =
+          !p.penetrated &&
+          !p.ricocheted &&
+          hitObstacle.kind !== 'barrel' &&
+          chordPx <= 54 &&
+          effPen > matResist * (0.52 + chordPx / 68);
+
+        if (canPenetrate) {
+          hitObstacle.hp -= Math.round(p.damage * 0.75);
+          p.penetrated = true;
+          p.vx *= 0.68;
+          p.vy *= 0.68;
+          p.damage = Math.max(4, Math.round(p.damage * 0.62));
+          nextPx = hitX + dirX * (chordPx + 3.5);
+          nextPy = hitY + dirY * (chordPx + 3.5);
+          this.pushEvent('penetration', hitX, hitY, p.team, 16, p.ownerId, -1, p.weapon);
           if (hitObstacle.hp <= 0 && !hitObstacle.destroyed) {
             hitObstacle.destroyed = true;
             this.navDirty = true;
@@ -2166,74 +2763,169 @@ export class ArenaPhysicsEngine {
               -1,
               p.weapon
             );
-            if (hitObstacle.kind === 'barrel') {
-              this.triggerExplosion(
-                hitObstacle.x + hitObstacle.w * 0.5,
-                hitObstacle.y + hitObstacle.h * 0.5,
-                p.team,
-                102,
-                62,
-                p.ownerId,
-                'barrel'
-              );
-            }
+          }
+          p.x = nextPx;
+          p.y = nextPy;
+          survivingProjectiles.push(p);
+          continue;
+        }
+
+        // Detenido por el obstáculo
+        hitObstacle.hp -= p.damage;
+        if (hitObstacle.hp <= 0 && !hitObstacle.destroyed) {
+          hitObstacle.destroyed = true;
+          this.navDirty = true;
+          this.pushEvent(
+            'destroy',
+            hitObstacle.x + hitObstacle.w * 0.5,
+            hitObstacle.y + hitObstacle.h * 0.5,
+            p.team,
+            Math.max(hitObstacle.w, hitObstacle.h),
+            p.ownerId,
+            -1,
+            p.weapon
+          );
+          if (hitObstacle.kind === 'barrel') {
+            this.triggerExplosion(
+              hitObstacle.x + hitObstacle.w * 0.5,
+              hitObstacle.y + hitObstacle.h * 0.5,
+              p.team,
+              102,
+              62,
+              p.ownerId,
+              'barrel'
+            );
           }
         }
         continue;
       }
 
+      // Impacto contra soldados y supresión por balas cercanas
       let hitSoldier: PhysicsSoldier | null = null;
+      let hitDistFromCenter = 0;
+      let hitRadiusUsed = SOLDIER_RADIUS;
       for (let sIdx = 0; sIdx < this.soldiers.length; sIdx++) {
         const target = this.soldiers[sIdx];
         if (!target.alive || target.team === p.team) continue;
 
-        const segDx = nx - p.x;
-        const segDy = ny - p.y;
+        const segDx = nextPx - p.x;
+        const segDy = nextPy - p.y;
         const segLenSq = segDx * segDx + segDy * segDy || 1;
         const t = Math.max(0, Math.min(1, ((target.x - p.x) * segDx + (target.y - p.y) * segDy) / segLenSq));
         const closestX = p.x + segDx * t;
         const closestY = p.y + segDy * t;
+        const distToRay = Math.hypot(target.x - closestX, target.y - closestY);
 
-        // Agachado reduce la silueta impactable; saltar reduce la probabilidad de impacto bajo
         const hitRadius = target.crouching ? SOLDIER_RADIUS - 2.5 : target.z > 12 ? SOLDIER_RADIUS - 3.5 : SOLDIER_RADIUS + 2;
-        if (Math.hypot(target.x - closestX, target.y - closestY) <= hitRadius) {
+        if (!hitSoldier && distToRay <= hitRadius) {
           hitSoldier = target;
-          break;
+          hitDistFromCenter = distToRay;
+          hitRadiusUsed = hitRadius;
+        } else if (!target.downed && distToRay <= 36) {
+          // Supresión táctica por bala rasante cercana
+          target.suppression = Math.min(100, target.suppression + (p.kind === 'sniper' ? 24 : 12));
         }
       }
 
       if (hitSoldier) {
-        let dmg = p.damage;
-        if (hitSoldier.inCover && p.kind === 'bullet') {
-          dmg = Math.round(dmg * (hitSoldier.crouching ? 0.62 : 0.78));
+        const lateralRatio = Math.min(1, hitDistFromCenter / Math.max(1, hitRadiusUsed));
+        const owner = p.ownerId >= 0 ? this.soldiers[p.ownerId] : null;
+        const headshotChance =
+          lateralRatio < 0.24 ? (p.kind === 'sniper' ? 0.36 : owner?.aiming ? 0.22 : 0.11) : 0.04;
+        const roll = Math.random();
+        let zone: 'head' | 'torso' | 'arms' | 'legs' = 'torso';
+        if (roll < headshotChance) {
+          zone = 'head';
+        } else if (lateralRatio >= 0.64) {
+          zone = hitSoldier.crouching ? 'arms' : Math.random() < 0.52 ? 'arms' : 'legs';
+        } else {
+          zone = 'torso';
         }
-        hitSoldier.hp -= dmg;
+
+        let rawDmg = p.damage;
+        if (hitSoldier.inCover && p.kind === 'bullet' && zone !== 'head') {
+          rawDmg = Math.round(rawDmg * (hitSoldier.crouching ? 0.66 : 0.8));
+        }
+
+        const effArmorPen = basePen * aSpec.armorPen * (p.penetrated ? 0.68 : 1.0) * (p.ricocheted ? 0.58 : 1.0);
+        let hpDmg = rawDmg;
+        let lethalHeadshot = false;
+
+        if (zone === 'head') {
+          if (hitSoldier.helmet > 0) {
+            const penRatio = Math.min(0.85, effArmorPen * 0.72);
+            const helmetDmg = Math.round(rawDmg * (0.85 + effArmorPen * 0.4));
+            hitSoldier.helmet = Math.max(0, hitSoldier.helmet - helmetDmg);
+            hpDmg = Math.max(6, Math.round(rawDmg * (0.35 + penRatio * 0.65)));
+            hitSoldier.wounds.head = true;
+            hitSoldier.suppression = Math.min(100, hitSoldier.suppression + 48);
+          } else {
+            hpDmg = Math.round(rawDmg * 1.95);
+            hitSoldier.wounds.head = true;
+            lethalHeadshot = true;
+          }
+        } else if (zone === 'torso') {
+          if (hitSoldier.armor > 0) {
+            const armorMitigation = Math.max(0.18, 0.72 - effArmorPen * 0.55);
+            const plateDmg = Math.round(rawDmg * (0.7 + effArmorPen * 0.45));
+            hitSoldier.armor = Math.max(0, hitSoldier.armor - plateDmg);
+            hpDmg = Math.max(3, Math.round(rawDmg * (1 - armorMitigation)));
+            if (hitSoldier.armor <= 0 || effArmorPen > 0.48) {
+              hitSoldier.wounds.torso = true;
+              hitSoldier.bleedRate = Math.min(6.5, hitSoldier.bleedRate + 1.8 * aSpec.bleedMult);
+            }
+          } else {
+            hpDmg = Math.round(rawDmg * (p.ammoType === 'jhp' ? 1.28 : 1.15));
+            hitSoldier.wounds.torso = true;
+            hitSoldier.bleedRate = Math.min(6.5, hitSoldier.bleedRate + 2.4 * aSpec.bleedMult);
+          }
+        } else if (zone === 'arms') {
+          hpDmg = Math.max(3, Math.round(rawDmg * 0.82));
+          hitSoldier.wounds.arms = true;
+          if (Math.random() < baseBleed * aSpec.bleedMult) {
+            hitSoldier.bleedRate = Math.min(6.5, hitSoldier.bleedRate + 1.5 * aSpec.bleedMult);
+          }
+        } else {
+          hpDmg = Math.max(3, Math.round(rawDmg * 0.82));
+          hitSoldier.wounds.legs = true;
+          if (Math.random() < baseBleed * aSpec.bleedMult) {
+            hitSoldier.bleedRate = Math.min(6.5, hitSoldier.bleedRate + 1.5 * aSpec.bleedMult);
+          }
+        }
+
+        hitSoldier.hp -= hpDmg;
+        hitSoldier.flinchTimer = Math.max(hitSoldier.flinchTimer, 0.22);
+        hitSoldier.suppression = Math.min(100, hitSoldier.suppression + 26);
+        if (owner && owner.team !== hitSoldier.team) {
+          hitSoldier.downedById = owner.id;
+          hitSoldier.downedWeapon = p.weapon;
+        }
+
         // Retroceso cinético proporcional al calibre
         const pv = Math.hypot(p.vx, p.vy) || 1;
         const kick = p.kind === 'sniper' ? 92 : p.kind === 'drone' ? 28 : 38;
         hitSoldier.vx += (p.vx / pv) * kick * (hitSoldier.crouching ? 0.65 : 1.0);
         hitSoldier.vy += (p.vy / pv) * kick * (hitSoldier.crouching ? 0.65 : 1.0);
-        const owner = this.soldiers[p.ownerId];
         if (owner) {
-          owner.damageDealt += dmg;
+          owner.damageDealt += hpDmg;
           if (p.kind !== 'drone') owner.shotsHit += 1;
         }
 
         this.pushEvent('hit', hitSoldier.x, hitSoldier.y, p.team, 14, p.ownerId, hitSoldier.id, p.weapon);
 
         if (hitSoldier.hp <= 0) {
-          this.registerKill(owner ?? null, hitSoldier, p.weapon, p.team);
+          this.handleDefeatOrDowned(owner ?? null, hitSoldier, p.weapon, p.team, lethalHeadshot);
         }
         continue;
       }
 
-      // Los disparos de soldados (no de drones) también pueden derribar drones enemigos
+      // Los disparos de soldados (no de drones) pueden derribar drones o dispositivos desplegables enemigos
       if (p.kind !== 'drone') {
         let hitDroneIdx = -1;
         for (let dIdx = 0; dIdx < this.drones.length; dIdx++) {
           const dr = this.drones[dIdx];
           if (dr.team === p.team) continue;
-          if (segmentIntersectsCircle(p.x, p.y, nx, ny, dr.x, dr.y, 14)) {
+          if (segmentIntersectsCircle(p.x, p.y, nextPx, nextPy, dr.x, dr.y, 14)) {
             hitDroneIdx = dIdx;
             break;
           }
@@ -2250,16 +2942,38 @@ export class ArenaPhysicsEngine {
           }
           continue;
         }
+
+        let hitDepIdx = -1;
+        for (let dpIdx = 0; dpIdx < this.deployables.length; dpIdx++) {
+          const dp = this.deployables[dpIdx];
+          if (dp.team === p.team || dp.kind === 'supply_drop') continue;
+          if (segmentIntersectsCircle(p.x, p.y, nextPx, nextPy, dp.x, dp.y, 15)) {
+            hitDepIdx = dpIdx;
+            break;
+          }
+        }
+        if (hitDepIdx >= 0) {
+          const dp = this.deployables[hitDepIdx];
+          dp.hp -= p.damage;
+          const owner = this.soldiers[p.ownerId];
+          if (owner) owner.damageDealt += Math.round(p.damage * 0.5);
+          this.pushEvent('hit', dp.x, dp.y, p.team, 12, p.ownerId, -1, p.weapon);
+          if (dp.hp <= 0) {
+            this.pushEvent('destroy', dp.x, dp.y, p.team, 24, p.ownerId, -1, p.weapon);
+            this.deployables.splice(hitDepIdx, 1);
+          }
+          continue;
+        }
       }
 
-      p.x = nx;
-      p.y = ny;
+      p.x = nextPx;
+      p.y = nextPy;
       survivingProjectiles.push(p);
     }
     this.projectiles = survivingProjectiles;
 
     // 4. Actualizar fitness evolutivo y comprobar victoria de escuadrón
-    const teamAlive = [0, 0, 0];
+    const teamStanding = [0, 0, 0];
     const teamScore = [0, 0, 0];
 
     for (let i = 0; i < this.soldiers.length; i++) {
@@ -2273,21 +2987,22 @@ export class ArenaPhysicsEngine {
           s.kills * 420 +
           s.healingDone * 4.5 +
           accuracyBonus +
-          (s.alive ? 300 + s.hp * 2 : 0) +
+          (s.alive && !s.downed ? 300 + s.hp * 2 : s.alive ? 120 : 0) +
           (s.inCover ? 35 : 0) +
+          (s.braced ? 20 : 0) +
           (s.crouching && s.inCover ? 15 : 0) -
           stallPenalty
       );
 
-      if (s.alive) {
-        teamAlive[s.team] += 1;
+      if (s.alive && !s.downed) {
+        teamStanding[s.team] += 1;
       }
       teamScore[s.team] += s.fitness;
     }
 
     const aliveTeamsList: number[] = [];
     for (let t = 0; t < 3; t++) {
-      if (teamAlive[t] > 0) aliveTeamsList.push(t);
+      if (teamStanding[t] > 0) aliveTeamsList.push(t);
     }
 
     let winnerTeam: number | null = null;
@@ -2317,12 +3032,22 @@ export class ArenaPhysicsEngine {
   }
 
   private stepDrones(): void {
+    // Detectar inhibidores PEM enemigos activos
     for (let i = this.drones.length - 1; i >= 0; i--) {
       const dr = this.drones[i];
       dr.ttl -= DT;
       dr.fireCd = Math.max(0, dr.fireCd - DT);
       dr.firingTimer = Math.max(0, dr.firingTimer - DT);
       dr.stunTimer = Math.max(0, dr.stunTimer - DT);
+
+      for (let dpIdx = 0; dpIdx < this.deployables.length; dpIdx++) {
+        const dp = this.deployables[dpIdx];
+        if (dp.kind === 'emp_jammer' && dp.team !== dr.team && dp.stunTimer <= 0) {
+          if (Math.hypot(dp.x - dr.x, dp.y - dr.y) <= 220) {
+            dr.stunTimer = Math.max(dr.stunTimer, 0.35);
+          }
+        }
+      }
 
       if (dr.ttl <= 0 || dr.hp <= 0) {
         if (dr.kind === 'hunter') {
@@ -2337,12 +3062,12 @@ export class ArenaPhysicsEngine {
       dr.orbitPhase += DT * (dr.kind === 'recon' ? 2.4 : 3.2);
       const owner = this.soldiers[dr.ownerId];
 
-      // Buscar enemigo más cercano (el dron escanea incluso sobre cobertura baja o humo)
+      // Buscar enemigo en pie más cercano (el dron escanea incluso sobre cobertura baja o humo)
       let target: PhysicsSoldier | null = null;
       let targetDist = Infinity;
       for (let j = 0; j < this.soldiers.length; j++) {
         const cand = this.soldiers[j];
-        if (!cand.alive || cand.team === dr.team) continue;
+        if (!cand.alive || cand.downed || cand.team === dr.team) continue;
         const d = Math.hypot(cand.x - dr.x, cand.y - dr.y);
         if (d < targetDist) {
           targetDist = d;
@@ -2357,7 +3082,7 @@ export class ArenaPhysicsEngine {
       if (dr.kind === 'hunter' && target) {
         goalX = target.x;
         goalY = target.y;
-      } else if (owner && owner.alive) {
+      } else if (owner && owner.alive && !owner.downed) {
         goalX = owner.x + Math.cos(dr.orbitPhase) * 62;
         goalY = owner.y + Math.sin(dr.orbitPhase) * 62;
       } else if (target) {
@@ -2410,7 +3135,12 @@ export class ArenaPhysicsEngine {
               ownerId: dr.ownerId,
               team: dr.team,
               kind: 'drone',
+              ammoType: 'fmj',
               weapon: 'drone',
+              penetration: 0.4,
+              bleedChance: 0.18,
+              ricocheted: false,
+              penetrated: false,
               x: dr.x + Math.cos(shotAng) * 14,
               y: dr.y + Math.sin(shotAng) * 14,
               z: dr.z,
@@ -2422,6 +3152,119 @@ export class ArenaPhysicsEngine {
               fuse: 0,
             });
           }
+        }
+      }
+    }
+  }
+
+  private stepDeployables(): void {
+    for (let i = this.deployables.length - 1; i >= 0; i--) {
+      const dp = this.deployables[i];
+      dp.ttl -= DT;
+      dp.fireCd = Math.max(0, dp.fireCd - DT);
+      dp.activeTimer = Math.max(0, dp.activeTimer - DT);
+      dp.stunTimer = Math.max(0, dp.stunTimer - DT);
+
+      if (dp.ttl <= 0 || dp.hp <= 0) {
+        this.deployables.splice(i, 1);
+        continue;
+      }
+
+      if (dp.kind === 'supply_drop') {
+        for (let sIdx = 0; sIdx < this.soldiers.length; sIdx++) {
+          const ally = this.soldiers[sIdx];
+          if (!ally.alive || ally.downed || ally.team !== dp.team) continue;
+          const needs =
+            ally.armor < ally.maxArmor * 0.85 ||
+            ally.helmet < ally.maxHelmet * 0.85 ||
+            ally.hp < ally.maxHp * 0.85 ||
+            ally.ammo < ally.maxAmmo * 0.65 ||
+            ally.bleedRate > 0;
+          if (!needs) continue;
+          if (Math.hypot(ally.x - dp.x, ally.y - dp.y) <= 48) {
+            ally.armor = Math.min(ally.maxArmor, ally.armor + 45);
+            ally.helmet = Math.min(ally.maxHelmet, ally.helmet + 35);
+            ally.hp = Math.min(ally.maxHp, ally.hp + 32);
+            ally.bleedRate = 0;
+            ally.wounds.head = false;
+            ally.wounds.torso = false;
+            ally.wounds.arms = false;
+            ally.wounds.legs = false;
+            ally.ammo = ally.maxAmmo;
+            if (ally.grenadeQueue.length < 2) {
+              ally.grenadeQueue.push(ally.role === 'cqb' ? 'flashbang' : 'frag');
+            }
+            ally.healTimer = 0.35;
+            dp.usesLeft -= 1;
+            dp.activeTimer = 0.3;
+            this.pushEvent('heal', dp.x, dp.y, dp.team, 48, dp.ownerId, ally.id);
+            if (dp.usesLeft <= 0) {
+              this.deployables.splice(i, 1);
+              break;
+            }
+          }
+        }
+        continue;
+      }
+
+      if (dp.kind === 'emp_jammer') {
+        dp.activeTimer = dp.stunTimer > 0 ? 0 : 0.25;
+        continue;
+      }
+
+      // Torreta Autónoma (sentry_turret)
+      if (dp.stunTimer > 0) continue;
+      for (let otherIdx = 0; otherIdx < this.deployables.length; otherIdx++) {
+        const jam = this.deployables[otherIdx];
+        if (jam.kind === 'emp_jammer' && jam.team !== dp.team && jam.stunTimer <= 0) {
+          if (Math.hypot(jam.x - dp.x, jam.y - dp.y) <= 220) {
+            dp.stunTimer = Math.max(dp.stunTimer, 0.35);
+            break;
+          }
+        }
+      }
+      if (dp.stunTimer > 0) continue;
+
+      let target: PhysicsSoldier | null = null;
+      let bestDist = 360;
+      for (let sIdx = 0; sIdx < this.soldiers.length; sIdx++) {
+        const cand = this.soldiers[sIdx];
+        if (!cand.alive || cand.downed || cand.team === dp.team) continue;
+        const d = Math.hypot(cand.x - dp.x, cand.y - dp.y);
+        if (d <= bestDist && hasLineOfSight(dp.x, dp.y, cand.x, cand.y, this.map.obstacles, this.smokeClouds)) {
+          bestDist = d;
+          target = cand;
+        }
+      }
+
+      if (target) {
+        dp.angle = Math.atan2(target.y - dp.y, target.x - dp.x);
+        if (dp.fireCd <= 0) {
+          dp.fireCd = 0.26;
+          dp.activeTimer = 0.14;
+          const shotAng = dp.angle + (Math.random() - 0.5) * 0.07;
+          const spd = 840;
+          this.projectiles.push({
+            id: this.nextProjId++,
+            ownerId: dp.ownerId,
+            team: dp.team,
+            kind: 'bullet',
+            ammoType: 'fmj',
+            weapon: 'sentry',
+            penetration: 0.58,
+            bleedChance: 0.24,
+            ricocheted: false,
+            penetrated: false,
+            x: dp.x + Math.cos(shotAng) * 14,
+            y: dp.y + Math.sin(shotAng) * 14,
+            z: dp.z + 18,
+            vx: Math.cos(shotAng) * spd,
+            vy: Math.sin(shotAng) * spd,
+            vz: 0,
+            damage: 11,
+            distLeft: 360,
+            fuse: 0,
+          });
         }
       }
     }
@@ -2462,6 +3305,8 @@ export class ArenaPhysicsEngine {
       id: s.id,
       team: s.team,
       role: s.role,
+      weaponId: s.weaponId,
+      ammoType: s.ammoType,
       x: Math.round(s.x * 10) / 10,
       y: Math.round(s.y * 10) / 10,
       z: Math.round(s.z * 10) / 10,
@@ -2470,6 +3315,18 @@ export class ArenaPhysicsEngine {
       angle: Math.round(s.angle * 1000) / 1000,
       hp: Math.max(0, Math.round(s.hp)),
       maxHp: s.maxHp,
+      armor: Math.max(0, Math.round(s.armor)),
+      maxArmor: s.maxArmor,
+      helmet: Math.max(0, Math.round(s.helmet)),
+      maxHelmet: s.maxHelmet,
+      stamina: Math.round(s.stamina),
+      suppression: Math.round(s.suppression),
+      bleedRate: Math.round(s.bleedRate * 10) / 10,
+      downed: s.downed,
+      downedTimer: s.downed ? Math.max(0, Math.round(s.downedTimer * 10) / 10) : 0,
+      flashed: s.flashedTimer > 0,
+      braced: s.braced,
+      wounds: { ...s.wounds },
       alive: s.alive,
       firing: s.firingTimer > 0,
       meleeing: s.meleeTimer > 0,
@@ -2508,6 +3365,10 @@ export class ArenaPhysicsEngine {
       team: p.team,
       kind: p.kind,
       grenadeType: p.grenadeType,
+      ammoType: p.ammoType,
+      weaponId: p.weaponId,
+      ricocheted: p.ricocheted || undefined,
+      penetrated: p.penetrated || undefined,
       x: Math.round(p.x * 10) / 10,
       y: Math.round(p.y * 10) / 10,
       z: Math.round(p.z * 10) / 10,
@@ -2543,6 +3404,24 @@ export class ArenaPhysicsEngine {
       maxHp: dr.maxHp,
       stunned: dr.stunTimer > 0,
       firing: dr.firingTimer > 0,
+    }));
+  }
+
+  public getDeployableSnapshots(): DeployableSnapshot[] {
+    return this.deployables.map((dp) => ({
+      id: dp.id,
+      ownerId: dp.ownerId,
+      team: dp.team,
+      kind: dp.kind,
+      x: Math.round(dp.x * 10) / 10,
+      y: Math.round(dp.y * 10) / 10,
+      z: Math.round(dp.z),
+      angle: Math.round(dp.angle * 1000) / 1000,
+      hp: Math.max(0, Math.round(dp.hp)),
+      maxHp: dp.maxHp,
+      ttl: Math.round(dp.ttl * 10) / 10,
+      active: dp.activeTimer > 0 && dp.stunTimer <= 0,
+      usesLeft: dp.usesLeft,
     }));
   }
 

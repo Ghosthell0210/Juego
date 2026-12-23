@@ -4,6 +4,8 @@ import {
   RoomPhase,
   SoldierRole,
   SoldierSnapshot,
+  WEAPON_CATALOG,
+  WeaponId,
   WeatherMode,
 } from '../../shared/types.ts';
 
@@ -276,6 +278,9 @@ export class SoundManager {
   private lastDroneShotAt = 0;
   private lastGrenadeBounceAt = 0;
   private lastDestroyAt = 0;
+  private lastFlashAt = 0;
+  private lastRicochetAt = 0;
+  private lastPenetrationAt = 0;
   private lastSimSpeed = 1;
   private prevDroneFiring = new Map<number, boolean>();
   private lifecycleBound = false;
@@ -697,7 +702,7 @@ export class SoundManager {
     const ly = listener ? listener.y : 500;
 
     // Prioridad espacial en disparos para que el operador enfocado nunca quede bloqueado por disparos lejanos
-    const queuedShots: { role: SoldierRole; gain: number; isFocused: boolean }[] = [];
+    const queuedShots: { role: SoldierRole; weaponId?: WeaponId; gain: number; isFocused: boolean }[] = [];
     for (let i = 0; i < soldiers.length; i++) {
       const s = soldiers[i];
       const wasFiring = this.prevSoldierFiring.get(s.id) ?? false;
@@ -705,7 +710,7 @@ export class SoundManager {
       if (!isTurbo && s.firing && !wasFiring) {
         const isFocused = s.id === focusedSoldierId;
         const gain = isFocused ? 0.96 : this.spatialAttenuation(s.x, s.y, lx, ly) * 0.72;
-        queuedShots.push({ role: s.role, gain, isFocused });
+        queuedShots.push({ role: s.role, weaponId: s.weaponId, gain, isFocused });
       }
     }
     if (!isTurbo && queuedShots.length > 0) {
@@ -716,7 +721,8 @@ export class SoundManager {
           queuedShots[i].role,
           queuedShots[i].gain,
           queuedShots[i].isFocused || queuedShots[i].gain >= 0.72,
-          i * 0.008
+          i * 0.008,
+          queuedShots[i].weaponId
         );
       }
     }
@@ -734,7 +740,7 @@ export class SoundManager {
       const ev = newEvents[i];
       const atten = this.spatialAttenuation(ev.x, ev.y, lx, ly);
       if (isTurbo) {
-        if (ev.kind === 'explosion') {
+        if (ev.kind === 'explosion' || ev.kind === 'flash') {
           this.triggerExplosion(Math.max(0.28, atten * 0.48), 460);
         } else if (ev.kind === 'kill') {
           this.triggerKillStinger(0.35, 450);
@@ -754,11 +760,25 @@ export class SoundManager {
             ev.weapon === 'airstrike' || ev.weapon === 'barrel'
           );
           break;
+        case 'flash':
+          this.triggerFlashbang(Math.max(0.4, atten));
+          break;
+        case 'ricochet':
+          this.triggerRicochetPing(atten * 0.75);
+          break;
+        case 'penetration':
+          this.triggerPenetrationThud(atten * 0.7);
+          break;
         case 'grenade':
           this.triggerGrenadeThrow(atten);
           break;
         case 'heal':
-          this.triggerHealChime(atten);
+        case 'revive':
+        case 'bandage':
+          this.triggerHealChime(ev.kind === 'revive' ? Math.max(0.55, atten) : atten);
+          break;
+        case 'downed':
+          this.triggerArmorHit(Math.max(0.45, atten), ev.targetId === focusedSoldierId);
           break;
         case 'melee':
           this.triggerMeleeStrike(atten);
@@ -785,7 +805,14 @@ export class SoundManager {
           this.triggerStructureDestroy(Math.max(0.38, atten));
           break;
         case 'streak_drone':
+        case 'streak_sentry':
           this.triggerDroneDeploy(Math.max(0.55, atten));
+          break;
+        case 'streak_supply':
+          this.triggerHealChime(Math.max(0.55, atten));
+          break;
+        case 'streak_jammer':
+          this.triggerEmpShock(Math.max(0.45, atten));
           break;
         case 'streak_airstrike':
           this.triggerAirstrikeWarning(0.85);
@@ -808,7 +835,8 @@ export class SoundManager {
     role: SoldierRole,
     intensity: number,
     highPriority = false,
-    delayOffsetSec = 0
+    delayOffsetSec = 0,
+    weaponId?: WeaponId
   ): void {
     if (!this.ctx || !this.compressor || !this.crackBuffer || this.muted) return;
     const nowMs = performance.now();
@@ -817,12 +845,22 @@ export class SoundManager {
     this.lastShotAt = nowMs;
 
     const amp = Math.max(0.18, Math.min(1, intensity));
+    const wClass = weaponId ? WEAPON_CATALOG[weaponId]?.weaponClass : undefined;
     const sampleKey: AudioAssetKey =
-      role === 'sniper' ? 'sniper' : role === 'cqb' ? 'cqb' : role === 'medic' ? 'medic' : 'assault';
+      wClass === 'sniper' || role === 'sniper'
+        ? 'sniper'
+        : wClass === 'shotgun' || role === 'cqb'
+        ? 'cqb'
+        : wClass === 'pistol' || role === 'medic'
+        ? 'medic'
+        : 'assault';
+    const rate =
+      wClass === 'shotgun' ? 0.84 : wClass === 'pistol' ? 1.12 : wClass === 'smg' ? 1.06 : 1.0;
     if (
       this.playSampled(sampleKey, {
-        intensity: amp,
+        intensity: wClass === 'shotgun' ? Math.min(1.15, amp * 1.12) : amp,
         delaySec: delayOffsetSec,
+        playbackRate: rate,
       })
     ) {
       return;
@@ -1536,6 +1574,96 @@ export class SoundManager {
       tg.connect(this.compressor);
       thud.start(now, 0.05, 0.04);
     }
+  }
+
+  private triggerFlashbang(intensity = 0.85): void {
+    if (!this.ctx || !this.compressor || this.muted) return;
+    const nowMs = performance.now();
+    if (nowMs - this.lastFlashAt < 220) return;
+    this.lastFlashAt = nowMs;
+
+    const amp = Math.max(0.25, Math.min(1, intensity));
+    const ctx = this.ctx;
+    const now = ctx.currentTime;
+    const satTarget = this.gunSaturator || this.compressor;
+
+    if (this.crackBuffer) {
+      const pop = ctx.createBufferSource();
+      pop.buffer = this.crackBuffer;
+      const bp = ctx.createBiquadFilter();
+      bp.type = 'bandpass';
+      bp.frequency.setValueAtTime(2400, now);
+      bp.Q.value = 0.9;
+      const pg = ctx.createGain();
+      pg.gain.setValueAtTime(0.75 * amp, now);
+      pg.gain.exponentialRampToValueAtTime(0.001, now + 0.16);
+      pop.connect(bp);
+      bp.connect(pg);
+      pg.connect(satTarget);
+      pop.start(now, Math.random() * 0.3, 0.18);
+    }
+
+    if (amp > 0.45) {
+      const ringOsc = ctx.createOscillator();
+      const rg = ctx.createGain();
+      ringOsc.type = 'sine';
+      ringOsc.frequency.setValueAtTime(3650, now + 0.02);
+      rg.gain.setValueAtTime(0.045 * amp, now + 0.02);
+      rg.gain.exponentialRampToValueAtTime(0.0005, now + 0.65);
+      ringOsc.connect(rg);
+      rg.connect(this.compressor);
+      ringOsc.start(now + 0.02);
+      ringOsc.stop(now + 0.68);
+    }
+  }
+
+  private triggerRicochetPing(intensity = 0.55): void {
+    if (!this.ctx || !this.compressor || this.muted) return;
+    const nowMs = performance.now();
+    if (nowMs - this.lastRicochetAt < 90) return;
+    this.lastRicochetAt = nowMs;
+
+    const amp = Math.max(0.15, Math.min(0.9, intensity));
+    const ctx = this.ctx;
+    const now = ctx.currentTime;
+    const osc = ctx.createOscillator();
+    const g = ctx.createGain();
+    osc.type = 'triangle';
+    const startFreq = 2600 + Math.random() * 1400;
+    osc.frequency.setValueAtTime(startFreq, now);
+    osc.frequency.exponentialRampToValueAtTime(920 + Math.random() * 350, now + 0.11);
+    g.gain.setValueAtTime(0.12 * amp, now);
+    g.gain.exponentialRampToValueAtTime(0.0008, now + 0.12);
+    osc.connect(g);
+    g.connect(this.compressor);
+    osc.start(now);
+    osc.stop(now + 0.13);
+  }
+
+  private triggerPenetrationThud(intensity = 0.5): void {
+    if (!this.ctx || !this.compressor || this.muted) return;
+    const nowMs = performance.now();
+    if (nowMs - this.lastPenetrationAt < 85) return;
+    this.lastPenetrationAt = nowMs;
+
+    const amp = Math.max(0.15, Math.min(0.85, intensity));
+    const buf = this.crackBuffer || this.noiseBuffer;
+    if (!buf) return;
+    const ctx = this.ctx;
+    const now = ctx.currentTime;
+    const src = ctx.createBufferSource();
+    src.buffer = buf;
+    const lp = ctx.createBiquadFilter();
+    lp.type = 'bandpass';
+    lp.frequency.value = 480 + Math.random() * 160;
+    lp.Q.value = 1.2;
+    const g = ctx.createGain();
+    g.gain.setValueAtTime(0.22 * amp, now);
+    g.gain.exponentialRampToValueAtTime(0.001, now + 0.055);
+    src.connect(lp);
+    lp.connect(g);
+    g.connect(this.compressor);
+    src.start(now, Math.random() * 0.4, 0.06);
   }
 
   public dispose(): void {

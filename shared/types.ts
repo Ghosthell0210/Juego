@@ -71,9 +71,72 @@ export interface SquadMeta {
   shape: 'diamond' | 'triangle' | 'hexagon';
 }
 
-export type GrenadeKind = 'frag' | 'emp' | 'smoke';
+export type GrenadeKind = 'frag' | 'emp' | 'smoke' | 'flashbang';
 export type DroneKind = 'recon' | 'hunter';
-export type StreakKind = 'recon_drone' | 'hunter_drone' | 'airstrike';
+export type DeployableKind = 'sentry_turret' | 'supply_drop' | 'emp_jammer';
+export type StreakKind =
+  | 'recon_drone'
+  | 'sentry_turret'
+  | 'supply_drop'
+  | 'hunter_drone'
+  | 'emp_jammer'
+  | 'airstrike';
+
+export type WeaponId =
+  | 'mk18'
+  | 'scar_h'
+  | 'ak103'
+  | 'm24'
+  | 'mk14'
+  | 'awm'
+  | 'm870'
+  | 'mpx'
+  | 'p90'
+  | 'mp5'
+  | 'vector'
+  | 'usp45';
+
+export type AmmoType = 'fmj' | 'ap' | 'jhp';
+
+export interface WeaponSpec {
+  id: WeaponId;
+  name: string;
+  shortName: string;
+  role: SoldierRole;
+  weaponClass: 'rifle' | 'sniper' | 'smg' | 'shotgun' | 'pistol';
+  fireCd: number;
+  damage: number;
+  pellets: number;
+  bulletSpeed: number;
+  range: number;
+  spread: number;
+  recoilStep: number;
+  penetration: number;
+  bleedChance: number;
+  maxAmmo: number;
+  reloadTime: number;
+  aimSpreadMult: number;
+  aimRangeMult: number;
+  aimSpeedMult: number;
+  preferredDist: number;
+}
+
+export interface AmmoSpec {
+  id: AmmoType;
+  label: string;
+  damageMult: number;
+  armorPen: number;
+  coverPenMult: number;
+  bleedMult: number;
+  ricochetBonus: number;
+}
+
+export interface SoldierWounds {
+  head: boolean;
+  torso: boolean;
+  arms: boolean;
+  legs: boolean;
+}
 
 export interface SmokeCloudSnapshot {
   id: number;
@@ -99,6 +162,22 @@ export interface DroneSnapshot {
   firing: boolean;
 }
 
+export interface DeployableSnapshot {
+  id: number;
+  ownerId: number;
+  team: number;
+  kind: DeployableKind;
+  x: number;
+  y: number;
+  z: number;
+  angle: number;
+  hp: number;
+  maxHp: number;
+  ttl: number;
+  active: boolean;
+  usesLeft: number;
+}
+
 export interface AirstrikeSnapshot {
   id: number;
   ownerId: number;
@@ -118,15 +197,20 @@ export type SoldierAIState =
   | 'take_cover'
   | 'retreat'
   | 'heal_ally'
+  | 'revive_ally'
+  | 'bandage'
   | 'reload_cover'
   | 'evade_hazard'
   | 'engage'
+  | 'breach'
   | 'hold_angle';
 
 export interface SoldierSnapshot {
   id: number;
   team: number; // 0 | 1 | 2
   role: SoldierRole;
+  weaponId?: WeaponId;
+  ammoType?: AmmoType;
   x: number;
   y: number;
   z: number;
@@ -135,6 +219,18 @@ export interface SoldierSnapshot {
   angle: number;
   hp: number;
   maxHp: number;
+  armor?: number;
+  maxArmor?: number;
+  helmet?: number;
+  maxHelmet?: number;
+  stamina?: number;
+  suppression?: number;
+  bleedRate?: number;
+  downed?: boolean;
+  downedTimer?: number;
+  flashed?: boolean;
+  braced?: boolean;
+  wounds?: SoldierWounds;
   alive: boolean;
   firing: boolean;
   meleeing: boolean;
@@ -163,6 +259,10 @@ export interface ProjectileSnapshot {
   team: number;
   kind: 'bullet' | 'sniper' | 'grenade' | 'drone';
   grenadeType?: GrenadeKind;
+  ammoType?: AmmoType;
+  weaponId?: WeaponId;
+  ricocheted?: boolean;
+  penetrated?: boolean;
   x: number;
   y: number;
   z: number;
@@ -176,15 +276,21 @@ export type ArenaWeaponKind =
   | 'rifle'
   | 'sniper'
   | 'smg'
+  | 'shotgun'
+  | 'pistol'
   | 'grenade'
   | 'frag'
   | 'emp'
   | 'smoke'
+  | 'flashbang'
   | 'melee'
   | 'zone'
   | 'drone'
+  | 'sentry'
+  | 'jammer'
   | 'airstrike'
-  | 'barrel';
+  | 'barrel'
+  | 'bleed';
 export type ArenaEventKind =
   | 'kill'
   | 'grenade'
@@ -196,7 +302,16 @@ export type ArenaEventKind =
   | 'reload'
   | 'emp'
   | 'smoke'
+  | 'flash'
+  | 'ricochet'
+  | 'penetration'
+  | 'downed'
+  | 'revive'
+  | 'bandage'
   | 'streak_drone'
+  | 'streak_sentry'
+  | 'streak_supply'
+  | 'streak_jammer'
   | 'streak_airstrike';
 
 export interface ArenaEventSnapshot {
@@ -385,8 +500,325 @@ export const AI_STATE_LABELS: Record<SoldierAIState, string> = {
   take_cover: 'Cubrirse',
   retreat: 'Retirada',
   heal_ally: 'Curando',
+  revive_ally: 'Reanimando',
+  bandage: 'Vendaje',
   reload_cover: 'Recarga',
   evade_hazard: 'Evadir',
   engage: 'Combate',
+  breach: 'Asalto Flash',
   hold_angle: 'Ángulo',
 };
+
+export const WEAPON_CATALOG: Record<WeaponId, WeaponSpec> = {
+  mk18: {
+    id: 'mk18',
+    name: 'MK18 5.56',
+    shortName: 'MK18',
+    role: 'assault',
+    weaponClass: 'rifle',
+    fireCd: 0.28,
+    damage: 20,
+    pellets: 1,
+    bulletSpeed: 790,
+    range: 530,
+    spread: 0.068,
+    recoilStep: 0.16,
+    penetration: 0.72,
+    bleedChance: 0.34,
+    maxAmmo: 28,
+    reloadTime: 1.45,
+    aimSpreadMult: 0.34,
+    aimRangeMult: 1.22,
+    aimSpeedMult: 0.7,
+    preferredDist: 225,
+  },
+  scar_h: {
+    id: 'scar_h',
+    name: 'SCAR-H 7.62',
+    shortName: 'SCAR-H',
+    role: 'assault',
+    weaponClass: 'rifle',
+    fireCd: 0.39,
+    damage: 28,
+    pellets: 1,
+    bulletSpeed: 850,
+    range: 590,
+    spread: 0.072,
+    recoilStep: 0.23,
+    penetration: 1.05,
+    bleedChance: 0.48,
+    maxAmmo: 20,
+    reloadTime: 1.65,
+    aimSpreadMult: 0.3,
+    aimRangeMult: 1.25,
+    aimSpeedMult: 0.64,
+    preferredDist: 255,
+  },
+  ak103: {
+    id: 'ak103',
+    name: 'AK-103 7.62',
+    shortName: 'AK-103',
+    role: 'assault',
+    weaponClass: 'rifle',
+    fireCd: 0.33,
+    damage: 24,
+    pellets: 1,
+    bulletSpeed: 740,
+    range: 510,
+    spread: 0.088,
+    recoilStep: 0.2,
+    penetration: 0.88,
+    bleedChance: 0.42,
+    maxAmmo: 30,
+    reloadTime: 1.6,
+    aimSpreadMult: 0.38,
+    aimRangeMult: 1.18,
+    aimSpeedMult: 0.68,
+    preferredDist: 210,
+  },
+  m24: {
+    id: 'm24',
+    name: 'M24 Cerrojo',
+    shortName: 'M24',
+    role: 'sniper',
+    weaponClass: 'sniper',
+    fireCd: 1.08,
+    damage: 54,
+    pellets: 1,
+    bulletSpeed: 1180,
+    range: 860,
+    spread: 0.018,
+    recoilStep: 0.34,
+    penetration: 1.15,
+    bleedChance: 0.68,
+    maxAmmo: 5,
+    reloadTime: 2.0,
+    aimSpreadMult: 0.14,
+    aimRangeMult: 1.28,
+    aimSpeedMult: 0.48,
+    preferredDist: 420,
+  },
+  mk14: {
+    id: 'mk14',
+    name: 'MK14 EBR',
+    shortName: 'MK14',
+    role: 'sniper',
+    weaponClass: 'sniper',
+    fireCd: 0.62,
+    damage: 36,
+    pellets: 1,
+    bulletSpeed: 1020,
+    range: 760,
+    spread: 0.032,
+    recoilStep: 0.26,
+    penetration: 1.05,
+    bleedChance: 0.52,
+    maxAmmo: 10,
+    reloadTime: 1.85,
+    aimSpreadMult: 0.2,
+    aimRangeMult: 1.25,
+    aimSpeedMult: 0.55,
+    preferredDist: 360,
+  },
+  awm: {
+    id: 'awm',
+    name: 'AWM .338',
+    shortName: 'AWM',
+    role: 'sniper',
+    weaponClass: 'sniper',
+    fireCd: 1.32,
+    damage: 68,
+    pellets: 1,
+    bulletSpeed: 1290,
+    range: 920,
+    spread: 0.015,
+    recoilStep: 0.42,
+    penetration: 1.48,
+    bleedChance: 0.78,
+    maxAmmo: 5,
+    reloadTime: 2.25,
+    aimSpreadMult: 0.12,
+    aimRangeMult: 1.32,
+    aimSpeedMult: 0.44,
+    preferredDist: 450,
+  },
+  m870: {
+    id: 'm870',
+    name: 'M870 12G',
+    shortName: 'M870',
+    role: 'cqb',
+    weaponClass: 'shotgun',
+    fireCd: 0.68,
+    damage: 11,
+    pellets: 6,
+    bulletSpeed: 640,
+    range: 255,
+    spread: 0.22,
+    recoilStep: 0.28,
+    penetration: 0.32,
+    bleedChance: 0.26,
+    maxAmmo: 8,
+    reloadTime: 1.85,
+    aimSpreadMult: 0.68,
+    aimRangeMult: 1.12,
+    aimSpeedMult: 0.78,
+    preferredDist: 85,
+  },
+  mpx: {
+    id: 'mpx',
+    name: 'MPX 9mm',
+    shortName: 'MPX',
+    role: 'cqb',
+    weaponClass: 'smg',
+    fireCd: 0.19,
+    damage: 13,
+    pellets: 1,
+    bulletSpeed: 670,
+    range: 340,
+    spread: 0.11,
+    recoilStep: 0.12,
+    penetration: 0.42,
+    bleedChance: 0.24,
+    maxAmmo: 30,
+    reloadTime: 1.3,
+    aimSpreadMult: 0.48,
+    aimRangeMult: 1.14,
+    aimSpeedMult: 0.82,
+    preferredDist: 115,
+  },
+  p90: {
+    id: 'p90',
+    name: 'P90 5.7',
+    shortName: 'P90',
+    role: 'cqb',
+    weaponClass: 'smg',
+    fireCd: 0.17,
+    damage: 12,
+    pellets: 1,
+    bulletSpeed: 740,
+    range: 370,
+    spread: 0.105,
+    recoilStep: 0.11,
+    penetration: 0.68,
+    bleedChance: 0.22,
+    maxAmmo: 45,
+    reloadTime: 1.55,
+    aimSpreadMult: 0.46,
+    aimRangeMult: 1.16,
+    aimSpeedMult: 0.84,
+    preferredDist: 125,
+  },
+  mp5: {
+    id: 'mp5',
+    name: 'MP5A3 9mm',
+    shortName: 'MP5',
+    role: 'medic',
+    weaponClass: 'smg',
+    fireCd: 0.26,
+    damage: 14,
+    pellets: 1,
+    bulletSpeed: 690,
+    range: 410,
+    spread: 0.082,
+    recoilStep: 0.12,
+    penetration: 0.44,
+    bleedChance: 0.24,
+    maxAmmo: 26,
+    reloadTime: 1.35,
+    aimSpreadMult: 0.4,
+    aimRangeMult: 1.18,
+    aimSpeedMult: 0.76,
+    preferredDist: 235,
+  },
+  vector: {
+    id: 'vector',
+    name: 'Vector .45',
+    shortName: 'Vector',
+    role: 'medic',
+    weaponClass: 'smg',
+    fireCd: 0.18,
+    damage: 13,
+    pellets: 1,
+    bulletSpeed: 650,
+    range: 350,
+    spread: 0.095,
+    recoilStep: 0.1,
+    penetration: 0.38,
+    bleedChance: 0.32,
+    maxAmmo: 25,
+    reloadTime: 1.3,
+    aimSpreadMult: 0.44,
+    aimRangeMult: 1.14,
+    aimSpeedMult: 0.78,
+    preferredDist: 210,
+  },
+  usp45: {
+    id: 'usp45',
+    name: 'USP .45 Táct.',
+    shortName: 'USP .45',
+    role: 'medic',
+    weaponClass: 'pistol',
+    fireCd: 0.34,
+    damage: 21,
+    pellets: 1,
+    bulletSpeed: 660,
+    range: 380,
+    spread: 0.07,
+    recoilStep: 0.14,
+    penetration: 0.48,
+    bleedChance: 0.38,
+    maxAmmo: 12,
+    reloadTime: 1.15,
+    aimSpreadMult: 0.36,
+    aimRangeMult: 1.16,
+    aimSpeedMult: 0.86,
+    preferredDist: 225,
+  },
+};
+
+export const ROLE_WEAPONS: Record<SoldierRole, WeaponId[]> = {
+  assault: ['mk18', 'scar_h', 'ak103'],
+  sniper: ['m24', 'mk14', 'awm'],
+  cqb: ['m870', 'mpx', 'p90'],
+  medic: ['mp5', 'vector', 'usp45'],
+};
+
+export const AMMO_CATALOG: Record<AmmoType, AmmoSpec> = {
+  fmj: {
+    id: 'fmj',
+    label: 'FMJ',
+    damageMult: 1.0,
+    armorPen: 0.28,
+    coverPenMult: 1.0,
+    bleedMult: 1.0,
+    ricochetBonus: 0,
+  },
+  ap: {
+    id: 'ap',
+    label: 'AP',
+    damageMult: 0.92,
+    armorPen: 0.64,
+    coverPenMult: 1.45,
+    bleedMult: 0.75,
+    ricochetBonus: 0.08,
+  },
+  jhp: {
+    id: 'jhp',
+    label: 'JHP',
+    damageMult: 1.24,
+    armorPen: 0.12,
+    coverPenMult: 0.55,
+    bleedMult: 1.65,
+    ricochetBonus: -0.05,
+  },
+};
+
+export const STREAK_LABELS: Record<StreakKind, string> = {
+  recon_drone: 'Dron Recon',
+  sentry_turret: 'Torreta Autónoma',
+  supply_drop: 'Caja Táctica',
+  hunter_drone: 'Dron Cazador',
+  emp_jammer: 'Inhibidor PEM',
+  airstrike: 'Ataque Aéreo',
+};
+

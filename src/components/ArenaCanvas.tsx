@@ -5,6 +5,7 @@ import {
   ArenaEventSnapshot,
   ArenaMapData,
   ArenaObstacle,
+  DeployableSnapshot,
   DroneSnapshot,
   ProjectileSnapshot,
   ROLE_LABELS,
@@ -23,6 +24,7 @@ interface ArenaCanvasProps {
   projectilesRef: React.MutableRefObject<ProjectileSnapshot[]>;
   smokeCloudsRef: React.MutableRefObject<SmokeCloudSnapshot[]>;
   dronesRef: React.MutableRefObject<DroneSnapshot[]>;
+  deployablesRef?: React.MutableRefObject<DeployableSnapshot[]>;
   airstrikesRef: React.MutableRefObject<AirstrikeSnapshot[]>;
   destroyedObstaclesRef: React.MutableRefObject<number[]>;
   arenaEventsRef: React.MutableRefObject<ArenaEventSnapshot[]>;
@@ -708,6 +710,78 @@ function drawDrones2D(
   }
 }
 
+function drawDeployables2D(
+  ctx: CanvasRenderingContext2D,
+  deployables: DeployableSnapshot[],
+  squadsMeta: SquadMeta[],
+  nowMs: number
+) {
+  for (let i = 0; i < deployables.length; i++) {
+    const dp = deployables[i];
+    const sq = squadsMeta[dp.team] || squadsMeta[0];
+    ctx.save();
+    ctx.translate(dp.x, dp.y);
+
+    if (dp.kind === 'sentry_turret') {
+      ctx.fillStyle = '#0F172A';
+      ctx.strokeStyle = sq.color;
+      ctx.lineWidth = 1.8;
+      ctx.beginPath();
+      ctx.arc(0, 0, 10, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+
+      ctx.save();
+      ctx.rotate(dp.angle);
+      ctx.fillStyle = '#475569';
+      ctx.fillRect(0, -2.5, 16, 5);
+      if (dp.active) {
+        ctx.fillStyle = '#FBBF24';
+        ctx.beginPath();
+        ctx.moveTo(16, 0);
+        ctx.lineTo(24, -3.5);
+        ctx.lineTo(24, 3.5);
+        ctx.closePath();
+        ctx.fill();
+      }
+      ctx.restore();
+    } else if (dp.kind === 'supply_drop') {
+      ctx.fillStyle = '#3F5327';
+      ctx.strokeStyle = sq.color;
+      ctx.lineWidth = 1.8;
+      ctx.fillRect(-11, -8, 22, 16);
+      ctx.strokeRect(-11, -8, 22, 16);
+      ctx.fillStyle = '#34D399';
+      ctx.fillRect(-4, -1.5, 8, 3);
+      ctx.fillRect(-1.5, -4, 3, 8);
+    } else {
+      const pulseR = 24 + ((nowMs * 0.08) % 145);
+      ctx.strokeStyle = 'rgba(232, 121, 249, 0.28)';
+      ctx.lineWidth = 1.5;
+      ctx.setLineDash([6, 6]);
+      ctx.beginPath();
+      ctx.arc(0, 0, pulseR, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.setLineDash([]);
+
+      ctx.fillStyle = '#1E1B4B';
+      ctx.strokeStyle = '#E879F9';
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.arc(0, 0, 9, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+    }
+
+    const hpPct = Math.max(0, Math.min(1, dp.hp / Math.max(1, dp.maxHp)));
+    ctx.fillStyle = 'rgba(6, 8, 13, 0.85)';
+    ctx.fillRect(-12, -18, 24, 3);
+    ctx.fillStyle = sq.color;
+    ctx.fillRect(-11.5, -17.5, 23 * hpPct, 2);
+    ctx.restore();
+  }
+}
+
 function drawDetailedSoldier(
   ctx: CanvasRenderingContext2D,
   s: SoldierSnapshot,
@@ -784,16 +858,42 @@ function drawDetailedSoldier(
     ctx.stroke();
   }
 
-  // Chispas PEM si está aturdido
-  if (s.alive && s.stunned) {
+  // Chispas PEM o destello Flash si está aturdido
+  if (s.alive && (s.stunned || s.flashed)) {
     const sparkAng = (performance.now() * 0.015) % (Math.PI * 2);
-    ctx.strokeStyle = 'rgba(34, 211, 238, 0.95)';
-    ctx.lineWidth = 2;
+    ctx.strokeStyle = s.flashed ? 'rgba(255, 255, 255, 0.96)' : 'rgba(34, 211, 238, 0.95)';
+    ctx.lineWidth = 2.2;
     ctx.setLineDash([4, 3]);
     ctx.beginPath();
     ctx.arc(0, 0, 22, sparkAng, sparkAng + Math.PI * 1.65);
     ctx.stroke();
     ctx.setLineDash([]);
+  }
+
+  // Anillo de emergencia para operador abatido (caído) o sangrado activo
+  if (s.alive && s.downed) {
+    ctx.strokeStyle = 'rgba(245, 158, 11, 0.95)';
+    ctx.lineWidth = 2.6;
+    ctx.beginPath();
+    ctx.arc(0, 0, 20, 0, Math.PI * 2);
+    ctx.stroke();
+  } else if (s.alive && (s.bleedRate ?? 0) > 0) {
+    ctx.strokeStyle = 'rgba(244, 63, 94, 0.85)';
+    ctx.lineWidth = 1.8;
+    ctx.setLineDash([3, 4]);
+    ctx.beginPath();
+    ctx.arc(0, 0, 19, 0, Math.PI * 2);
+    ctx.stroke();
+    ctx.setLineDash([]);
+  }
+
+  // Indicador frontal de arma apoyada en cobertura
+  if (s.alive && s.braced && !s.downed) {
+    ctx.strokeStyle = 'rgba(56, 189, 248, 0.9)';
+    ctx.lineWidth = 2.2;
+    ctx.beginPath();
+    ctx.arc(0, 0, 20, s.angle - 0.55, s.angle + 0.55);
+    ctx.stroke();
   }
 
   ctx.translate(0, -zHeight * 0.42);
@@ -802,6 +902,8 @@ function drawDetailedSoldier(
 
   if (!s.alive) {
     ctx.globalAlpha = 0.34;
+  } else if (s.downed) {
+    ctx.globalAlpha = 0.78;
   }
 
   // Cono de linterna táctica en Tormenta Nocturna
@@ -1088,6 +1190,7 @@ export const ArenaCanvas: React.FC<ArenaCanvasProps> = ({
   projectilesRef,
   smokeCloudsRef,
   dronesRef,
+  deployablesRef,
   airstrikesRef,
   destroyedObstaclesRef,
   arenaEventsRef,
@@ -1298,14 +1401,23 @@ export const ArenaCanvas: React.FC<ArenaCanvasProps> = ({
 
           if (
             ev.kind === 'explosion' ||
+            ev.kind === 'flash' ||
             ev.kind === 'emp' ||
             ev.kind === 'smoke' ||
             ev.kind === 'heal' ||
+            ev.kind === 'revive' ||
+            ev.kind === 'bandage' ||
+            ev.kind === 'downed' ||
             ev.kind === 'melee' ||
             ev.kind === 'hit' ||
+            ev.kind === 'ricochet' ||
+            ev.kind === 'penetration' ||
             ev.kind === 'kill' ||
             ev.kind === 'destroy' ||
             ev.kind === 'streak_drone' ||
+            ev.kind === 'streak_sentry' ||
+            ev.kind === 'streak_supply' ||
+            ev.kind === 'streak_jammer' ||
             ev.kind === 'streak_airstrike'
           ) {
             pulsesRef.current.push({
@@ -1316,19 +1428,23 @@ export const ArenaCanvas: React.FC<ArenaCanvasProps> = ({
               maxRadius: ev.radius,
               life: 0,
               maxLife:
-                ev.kind === 'explosion'
+                ev.kind === 'explosion' || ev.kind === 'flash'
                   ? 28
                   : ev.kind === 'emp' || ev.kind === 'smoke'
                   ? 30
-                  : ev.kind === 'streak_drone' || ev.kind === 'streak_airstrike'
+                  : ev.kind === 'streak_drone' ||
+                    ev.kind === 'streak_sentry' ||
+                    ev.kind === 'streak_supply' ||
+                    ev.kind === 'streak_jammer' ||
+                    ev.kind === 'streak_airstrike'
                   ? 34
-                  : ev.kind === 'heal'
+                  : ev.kind === 'heal' || ev.kind === 'revive' || ev.kind === 'bandage'
                   ? 26
-                  : ev.kind === 'kill'
+                  : ev.kind === 'kill' || ev.kind === 'downed'
                   ? 24
                   : ev.kind === 'destroy'
                   ? 20
-                  : 14,
+                  : 12,
             });
           }
 
@@ -1354,6 +1470,51 @@ export const ArenaCanvas: React.FC<ArenaCanvasProps> = ({
                 maxLife: 24 + Math.random() * 12,
                 size: 3 + Math.random() * 4.5,
                 rgb: p % 3 === 0 ? '148, 163, 184' : p % 2 === 0 ? '251, 146, 60' : '253, 224, 71',
+              });
+            }
+          } else if (ev.kind === 'flash') {
+            for (let p = 0; p < 16; p++) {
+              const ang = Math.random() * Math.PI * 2;
+              const spd = 95 + Math.random() * 180;
+              particlesRef.current.push({
+                x: ev.x,
+                y: ev.y,
+                vx: Math.cos(ang) * spd,
+                vy: Math.sin(ang) * spd,
+                life: 0,
+                maxLife: 16 + Math.random() * 8,
+                size: 3 + Math.random() * 2.5,
+                rgb: '255, 255, 255',
+              });
+            }
+          } else if (ev.kind === 'ricochet') {
+            for (let p = 0; p < 7; p++) {
+              const ang = Math.random() * Math.PI * 2;
+              const spd = 80 + Math.random() * 140;
+              particlesRef.current.push({
+                x: ev.x,
+                y: ev.y,
+                vx: Math.cos(ang) * spd,
+                vy: Math.sin(ang) * spd,
+                life: 0,
+                maxLife: 11,
+                size: 2.1,
+                rgb: '253, 224, 71',
+              });
+            }
+          } else if (ev.kind === 'penetration') {
+            for (let p = 0; p < 7; p++) {
+              const ang = Math.random() * Math.PI * 2;
+              const spd = 28 + Math.random() * 68;
+              particlesRef.current.push({
+                x: ev.x,
+                y: ev.y,
+                vx: Math.cos(ang) * spd,
+                vy: Math.sin(ang) * spd,
+                life: 0,
+                maxLife: 16,
+                size: 3.2,
+                rgb: '203, 213, 225',
               });
             }
           } else if (ev.kind === 'emp') {
@@ -1455,7 +1616,16 @@ export const ArenaCanvas: React.FC<ArenaCanvasProps> = ({
           ctx.arc(pulse.x, pulse.y, r, 0, Math.PI * 2);
           ctx.fill();
           ctx.stroke();
-        } else if (pulse.kind === 'emp') {
+        } else if (pulse.kind === 'flash') {
+          const r = pulse.maxRadius * (0.18 + prog * 0.9);
+          ctx.fillStyle = `rgba(255, 255, 255, ${(alpha * 0.55).toFixed(2)})`;
+          ctx.strokeStyle = `rgba(186, 230, 253, ${(alpha * 0.95).toFixed(2)})`;
+          ctx.lineWidth = 3.2;
+          ctx.beginPath();
+          ctx.arc(pulse.x, pulse.y, r, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.stroke();
+        } else if (pulse.kind === 'emp' || pulse.kind === 'streak_jammer') {
           const r = pulse.maxRadius * (0.2 + prog * 0.85);
           ctx.fillStyle = `rgba(34, 211, 238, ${(alpha * 0.22).toFixed(2)})`;
           ctx.strokeStyle = `rgba(103, 232, 249, ${(alpha * 0.92).toFixed(2)})`;
@@ -1475,8 +1645,8 @@ export const ArenaCanvas: React.FC<ArenaCanvasProps> = ({
           ctx.arc(pulse.x, pulse.y, r, 0, Math.PI * 2);
           ctx.fill();
           ctx.stroke();
-        } else if (pulse.kind === 'heal') {
-          const r = pulse.maxRadius * (0.2 + prog * 0.8);
+        } else if (pulse.kind === 'heal' || pulse.kind === 'revive' || pulse.kind === 'bandage' || pulse.kind === 'streak_supply') {
+          const r = Math.max(16, pulse.maxRadius) * (0.2 + prog * 0.8);
           ctx.strokeStyle = `rgba(52, 211, 153, ${(alpha * 0.72).toFixed(2)})`;
           ctx.fillStyle = `rgba(16, 185, 129, ${(alpha * 0.14).toFixed(2)})`;
           ctx.lineWidth = 2.5;
@@ -1490,19 +1660,22 @@ export const ArenaCanvas: React.FC<ArenaCanvasProps> = ({
           ctx.beginPath();
           ctx.arc(pulse.x, pulse.y, 14 + prog * 18, 0, Math.PI * 2);
           ctx.stroke();
-        } else if (pulse.kind === 'kill') {
-          ctx.strokeStyle = `rgba(244, 63, 94, ${(alpha * 0.85).toFixed(2)})`;
+        } else if (pulse.kind === 'kill' || pulse.kind === 'downed') {
+          ctx.strokeStyle =
+            pulse.kind === 'downed'
+              ? `rgba(245, 158, 11, ${(alpha * 0.88).toFixed(2)})`
+              : `rgba(244, 63, 94, ${(alpha * 0.85).toFixed(2)})`;
           ctx.lineWidth = 2.5;
           ctx.beginPath();
           ctx.arc(pulse.x, pulse.y, 12 + prog * 28, 0, Math.PI * 2);
           ctx.stroke();
-        } else if (pulse.kind === 'destroy') {
+        } else if (pulse.kind === 'destroy' || pulse.kind === 'ricochet') {
           ctx.strokeStyle = `rgba(251, 191, 36, ${(alpha * 0.84).toFixed(2)})`;
-          ctx.lineWidth = 2.4;
+          ctx.lineWidth = 2.2;
           ctx.beginPath();
-          ctx.arc(pulse.x, pulse.y, 12 + prog * Math.max(22, pulse.maxRadius * 0.75), 0, Math.PI * 2);
+          ctx.arc(pulse.x, pulse.y, 8 + prog * Math.max(18, pulse.maxRadius * 0.75), 0, Math.PI * 2);
           ctx.stroke();
-        } else if (pulse.kind === 'streak_drone' || pulse.kind === 'streak_airstrike') {
+        } else if (pulse.kind === 'streak_drone' || pulse.kind === 'streak_sentry' || pulse.kind === 'streak_airstrike') {
           ctx.strokeStyle =
             pulse.kind === 'streak_airstrike'
               ? `rgba(251, 113, 133, ${(alpha * 0.9).toFixed(2)})`
@@ -1562,6 +1735,20 @@ export const ArenaCanvas: React.FC<ArenaCanvasProps> = ({
             cur.angle += diff * posAlpha;
             cur.hp = t.hp;
             cur.maxHp = t.maxHp;
+            cur.weaponId = t.weaponId;
+            cur.ammoType = t.ammoType;
+            cur.armor = t.armor;
+            cur.maxArmor = t.maxArmor;
+            cur.helmet = t.helmet;
+            cur.maxHelmet = t.maxHelmet;
+            cur.stamina = t.stamina;
+            cur.suppression = t.suppression;
+            cur.bleedRate = t.bleedRate;
+            cur.downed = t.downed;
+            cur.downedTimer = t.downedTimer;
+            cur.flashed = t.flashed;
+            cur.braced = t.braced;
+            cur.wounds = t.wounds;
             cur.alive = t.alive;
             cur.firing = t.firing;
             cur.meleeing = t.meleeing;
@@ -1820,6 +2007,13 @@ export const ArenaCanvas: React.FC<ArenaCanvasProps> = ({
             ctx.fill();
             ctx.fillStyle = '#F8FAFC';
             ctx.fillRect(-2, -3.6, 4, 7.2);
+          } else if (gType === 'flashbang') {
+            ctx.fillStyle = '#0F172A';
+            ctx.beginPath();
+            ctx.roundRect(-6, -3.5, 12, 7, 2);
+            ctx.fill();
+            ctx.fillStyle = '#FFFFFF';
+            ctx.fillRect(-2, -3.7, 4, 7.4);
           } else {
             ctx.fillStyle = '#3F6212';
             ctx.beginPath();
@@ -1846,7 +2040,15 @@ export const ArenaCanvas: React.FC<ArenaCanvasProps> = ({
         wakeGrad.addColorStop(0, 'rgba(203, 213, 225, 0)');
         wakeGrad.addColorStop(
           1,
-          p.kind === 'sniper' ? 'rgba(255, 226, 154, 0.56)' : 'rgba(245, 195, 110, 0.42)'
+          p.ricocheted
+            ? 'rgba(253, 224, 71, 0.72)'
+            : p.ammoType === 'ap'
+            ? 'rgba(56, 189, 248, 0.56)'
+            : p.ammoType === 'jhp'
+            ? 'rgba(251, 113, 133, 0.56)'
+            : p.kind === 'sniper'
+            ? 'rgba(255, 226, 154, 0.56)'
+            : 'rgba(245, 195, 110, 0.42)'
         );
         ctx.strokeStyle = wakeGrad;
         ctx.lineWidth = p.kind === 'sniper' ? 2.1 : 1.4;
@@ -1856,8 +2058,9 @@ export const ArenaCanvas: React.FC<ArenaCanvasProps> = ({
         ctx.lineTo(p.x, p.y);
         ctx.stroke();
 
-        // Punta balística de cobre/latón FMJ
-        ctx.strokeStyle = '#F59E0B';
+        // Punta balística (FMJ cobre, AP acero-cian, JHP carmesí)
+        ctx.strokeStyle =
+          p.ammoType === 'ap' ? '#38BDF8' : p.ammoType === 'jhp' ? '#FB7185' : '#F59E0B';
         ctx.lineWidth = p.kind === 'sniper' ? 2.8 : 2.2;
         ctx.beginPath();
         ctx.moveTo(p.x - nx * (p.kind === 'sniper' ? 6 : 4), p.y - ny * (p.kind === 'sniper' ? 6 : 4));
@@ -1870,6 +2073,9 @@ export const ArenaCanvas: React.FC<ArenaCanvasProps> = ({
         ctx.fill();
       }
 
+      if (deployablesRef?.current && deployablesRef.current.length > 0) {
+        drawDeployables2D(ctx, deployablesRef.current, squadsMeta, nowMs);
+      }
       drawAirstrikes2D(ctx, airstrikesRef.current, squadsMeta, nowMs);
       drawDrones2D(ctx, dronesRef.current, squadsMeta, nowMs);
 
