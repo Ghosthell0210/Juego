@@ -14,6 +14,7 @@ import {
   SquadMeta,
   WeatherMode,
 } from '../../shared/types.ts';
+import { soundManager } from '../lib/soundManager.ts';
 
 interface ArenaCanvasProps {
   arenaMap: ArenaMapData;
@@ -81,6 +82,7 @@ interface SoldierAnimState {
   wasFiring: boolean;
   recoil: number;
   throwElapsed: number;
+  throwBlend: number;
 }
 
 const WALL_RAY_ANGLES = [-1.0472, -0.349066, 0.349066, 1.0472];
@@ -909,12 +911,13 @@ function drawDetailedSoldier(
 
   const reloadOffset = s.alive && s.reloading ? Math.sin(performance.now() * 0.015) * 4 : 0;
   const throwEl = anim?.throwElapsed ?? 0;
-  const throwWindup = s.alive && s.throwing && throwEl < 0.14;
+  const throwBlend = anim?.throwBlend ?? (s.throwing ? 1 : 0);
+  const throwWindup = s.alive && s.throwing && throwEl < 0.135;
   const throwExtend =
-    s.alive && s.throwing
-      ? throwWindup
-        ? -4.5 * Math.min(1, throwEl / 0.14)
-        : 9.5 * Math.max(0.15, 1 - (throwEl - 0.14) / 0.28)
+    s.alive && throwBlend > 0.02
+      ? (throwEl < 0.135
+          ? -4.5 * Math.min(1, throwEl / 0.135)
+          : 9.5 * Math.max(0, 1 - (throwEl - 0.135) / 0.28)) * throwBlend
       : 0;
 
   // Brazo izquierdo de apoyo + brazo derecho en empuñadura (o preparación/lanzamiento de granada)
@@ -935,7 +938,7 @@ function drawDetailedSoldier(
   ctx.arc(7 + throwExtend, 3.6 + throwExtend * 0.35, 2.3, 0, Math.PI * 2);
   ctx.fill();
 
-  // Granada visible en mano únicamente durante la preparación previa a soltarla (0..0.14s)
+  // Granada visible en mano únicamente durante la preparación previa a soltarla (0..0.135s)
   if (throwWindup) {
     ctx.fillStyle = '#4D7C0F';
     ctx.strokeStyle = '#EF4444';
@@ -1138,11 +1141,17 @@ export const ArenaCanvas: React.FC<ArenaCanvasProps> = ({
 
     let rafId = 0;
     let disposed = false;
-    const grenadePrevVz = new Map<number, number>();
+    let lastRenderMs = performance.now();
+    const grenadePrevVel = new Map<number, { vx: number; vy: number; vz: number }>();
+    const activeGrenadeIds = new Set<number>();
 
     const render = () => {
       rafId = 0;
       if (disposed || document.hidden) return;
+      const nowMs = performance.now();
+      const dt = Math.min(0.05, Math.max(0.001, (nowMs - lastRenderMs) / 1000));
+      lastRenderMs = nowMs;
+      const frameScale = dt * 60;
       const parent = canvas.parentElement;
       if (parent) {
         const dpr = Math.min(window.devicePixelRatio || 1, 2);
@@ -1231,17 +1240,18 @@ export const ArenaCanvas: React.FC<ArenaCanvasProps> = ({
       // Casquillos eyectados en el suelo
       for (let i = casingsRef.current.length - 1; i >= 0; i--) {
         const cs = casingsRef.current[i];
-        cs.life += 1;
+        cs.life += frameScale;
         if (cs.life >= cs.maxLife) {
           casingsRef.current.splice(i, 1);
           continue;
         }
         if (cs.life < 12) {
-          cs.x += cs.vx * 0.016;
-          cs.y += cs.vy * 0.016;
-          cs.vx *= 0.88;
-          cs.vy *= 0.88;
-          cs.rot += cs.vrot;
+          cs.x += cs.vx * dt;
+          cs.y += cs.vy * dt;
+          const drag = Math.pow(0.88, frameScale);
+          cs.vx *= drag;
+          cs.vy *= drag;
+          cs.rot += cs.vrot * frameScale;
         }
         const a = Math.max(0.15, (1 - cs.life / cs.maxLife) * 0.85);
         ctx.save();
@@ -1294,6 +1304,7 @@ export const ArenaCanvas: React.FC<ArenaCanvasProps> = ({
             ev.kind === 'melee' ||
             ev.kind === 'hit' ||
             ev.kind === 'kill' ||
+            ev.kind === 'destroy' ||
             ev.kind === 'streak_drone' ||
             ev.kind === 'streak_airstrike'
           ) {
@@ -1315,6 +1326,8 @@ export const ArenaCanvas: React.FC<ArenaCanvasProps> = ({
                   ? 26
                   : ev.kind === 'kill'
                   ? 24
+                  : ev.kind === 'destroy'
+                  ? 20
                   : 14,
             });
           }
@@ -1403,6 +1416,21 @@ export const ArenaCanvas: React.FC<ArenaCanvasProps> = ({
                 rgb: '251, 113, 133',
               });
             }
+          } else if (ev.kind === 'destroy') {
+            for (let p = 0; p < 12; p++) {
+              const ang = Math.random() * Math.PI * 2;
+              const spd = 50 + Math.random() * 145;
+              particlesRef.current.push({
+                x: ev.x,
+                y: ev.y,
+                vx: Math.cos(ang) * spd,
+                vy: Math.sin(ang) * spd,
+                life: 0,
+                maxLife: 18 + Math.random() * 10,
+                size: 2.5 + Math.random() * 2.5,
+                rgb: p % 2 === 0 ? '251, 191, 36' : '148, 163, 184',
+              });
+            }
           }
         }
       }
@@ -1410,7 +1438,7 @@ export const ArenaCanvas: React.FC<ArenaCanvasProps> = ({
       // Renderizar pulsos visuales
       for (let i = pulsesRef.current.length - 1; i >= 0; i--) {
         const pulse = pulsesRef.current[i];
-        pulse.life += 1;
+        pulse.life += frameScale;
         if (pulse.life >= pulse.maxLife) {
           pulsesRef.current.splice(i, 1);
           continue;
@@ -1468,6 +1496,12 @@ export const ArenaCanvas: React.FC<ArenaCanvasProps> = ({
           ctx.beginPath();
           ctx.arc(pulse.x, pulse.y, 12 + prog * 28, 0, Math.PI * 2);
           ctx.stroke();
+        } else if (pulse.kind === 'destroy') {
+          ctx.strokeStyle = `rgba(251, 191, 36, ${(alpha * 0.84).toFixed(2)})`;
+          ctx.lineWidth = 2.4;
+          ctx.beginPath();
+          ctx.arc(pulse.x, pulse.y, 12 + prog * Math.max(22, pulse.maxRadius * 0.75), 0, Math.PI * 2);
+          ctx.stroke();
         } else if (pulse.kind === 'streak_drone' || pulse.kind === 'streak_airstrike') {
           ctx.strokeStyle =
             pulse.kind === 'streak_airstrike'
@@ -1486,13 +1520,13 @@ export const ArenaCanvas: React.FC<ArenaCanvasProps> = ({
       // Renderizar partículas
       for (let i = particlesRef.current.length - 1; i >= 0; i--) {
         const pt = particlesRef.current[i];
-        pt.life += 1;
+        pt.life += frameScale;
         if (pt.life >= pt.maxLife) {
           particlesRef.current.splice(i, 1);
           continue;
         }
-        pt.x += pt.vx * 0.016;
-        pt.y += pt.vy * 0.016;
+        pt.x += pt.vx * dt;
+        pt.y += pt.vy * dt;
         const a = (1 - pt.life / pt.maxLife) * 0.82;
         ctx.fillStyle = `rgba(${pt.rgb}, ${a.toFixed(2)})`;
         ctx.beginPath();
@@ -1518,13 +1552,14 @@ export const ArenaCanvas: React.FC<ArenaCanvasProps> = ({
               rays: [...t.rays] as [number, number, number, number],
             };
           } else {
-            cur.x += (t.x - cur.x) * 0.48;
-            cur.y += (t.y - cur.y) * 0.48;
-            cur.z += ((t.z ?? 0) - (cur.z ?? 0)) * 0.5;
+            const posAlpha = 1 - Math.exp(-38 * dt);
+            cur.x += (t.x - cur.x) * posAlpha;
+            cur.y += (t.y - cur.y) * posAlpha;
+            cur.z += ((t.z ?? 0) - (cur.z ?? 0)) * posAlpha;
             let diff = t.angle - cur.angle;
             while (diff > Math.PI) diff -= Math.PI * 2;
             while (diff < -Math.PI) diff += Math.PI * 2;
-            cur.angle += diff * 0.48;
+            cur.angle += diff * posAlpha;
             cur.hp = t.hp;
             cur.maxHp = t.maxHp;
             cur.alive = t.alive;
@@ -1566,6 +1601,7 @@ export const ArenaCanvas: React.FC<ArenaCanvasProps> = ({
             wasFiring: false,
             recoil: 0,
             throwElapsed: 0,
+            throwBlend: 0,
           };
           soldierAnimRef.current.set(s.id, anim);
         }
@@ -1575,7 +1611,15 @@ export const ArenaCanvas: React.FC<ArenaCanvasProps> = ({
         }
         anim.prevX = s.x;
         anim.prevY = s.y;
-        anim.throwElapsed = s.alive && s.throwing ? anim.throwElapsed + 0.016 : 0;
+        const throwAlpha = 1 - Math.exp(-(s.throwing ? 22 : 10) * dt);
+        anim.throwBlend += ((s.alive && s.throwing ? 1 : 0) - anim.throwBlend) * throwAlpha;
+        if (s.alive && s.throwing) {
+          anim.throwElapsed = Math.min(0.45, anim.throwElapsed + dt);
+        } else if (anim.throwBlend > 0.04) {
+          anim.throwElapsed = Math.min(0.45, Math.max(anim.throwElapsed, 0.135) + dt);
+        } else {
+          anim.throwElapsed = 0;
+        }
 
         if (s.alive && s.firing && !anim.wasFiring) {
           anim.recoil = 3.2;
@@ -1606,7 +1650,7 @@ export const ArenaCanvas: React.FC<ArenaCanvasProps> = ({
             rgb: '203, 213, 225',
           });
         } else {
-          anim.recoil *= 0.72;
+          anim.recoil *= Math.pow(0.72, frameScale);
         }
         anim.wasFiring = s.firing;
       }
@@ -1716,30 +1760,38 @@ export const ArenaCanvas: React.FC<ArenaCanvasProps> = ({
 
       // Dibujar balas FMJ, proyectiles de precisión y granadas
       const projs = projectilesRef.current;
+      activeGrenadeIds.clear();
       for (let i = 0; i < projs.length; i++) {
         const p = projs[i];
 
         if (p.kind === 'grenade') {
+          activeGrenadeIds.add(p.id);
           const gType = p.grenadeType ?? 'frag';
           const gz = Math.max(0, p.z ?? 12);
           const curVz = p.vz ?? 0;
-          const prevVz = grenadePrevVz.get(p.id);
-          if (prevVz !== undefined && prevVz < -18 && curVz > 10) {
-            for (let bp = 0; bp < 4; bp++) {
-              const ang = Math.random() * Math.PI * 2;
-              particlesRef.current.push({
-                x: p.x,
-                y: p.y,
-                vx: Math.cos(ang) * (24 + Math.random() * 28),
-                vy: Math.sin(ang) * (24 + Math.random() * 28),
-                life: 0,
-                maxLife: 10,
-                size: 2.1,
-                rgb: '203, 213, 225',
-              });
+          const prevVel = grenadePrevVel.get(p.id);
+          if (prevVel) {
+            const floorBounce = prevVel.vz < -18 && curVz > 10;
+            const wallBounce = prevVel.vx * p.vx < -400 || prevVel.vy * p.vy < -400;
+            if (floorBounce || wallBounce) {
+              const spd3d = Math.hypot(p.vx, p.vy, curVz);
+              soundManager.playGrenadeBounce(Math.min(1.0, spd3d / 260));
+              for (let bp = 0; bp < 4; bp++) {
+                const ang = Math.random() * Math.PI * 2;
+                particlesRef.current.push({
+                  x: p.x,
+                  y: p.y,
+                  vx: Math.cos(ang) * (24 + Math.random() * 28),
+                  vy: Math.sin(ang) * (24 + Math.random() * 28),
+                  life: 0,
+                  maxLife: 10,
+                  size: 2.1,
+                  rgb: '203, 213, 225',
+                });
+              }
             }
           }
-          grenadePrevVz.set(p.id, curVz);
+          grenadePrevVel.set(p.id, { vx: p.vx, vy: p.vy, vz: curVz });
 
           const gScale = 1 + gz * 0.008;
           const spd2d = Math.hypot(p.vx, p.vy);
@@ -1818,7 +1870,6 @@ export const ArenaCanvas: React.FC<ArenaCanvasProps> = ({
         ctx.fill();
       }
 
-      const nowMs = performance.now();
       drawAirstrikes2D(ctx, airstrikesRef.current, squadsMeta, nowMs);
       drawDrones2D(ctx, dronesRef.current, squadsMeta, nowMs);
 
@@ -1852,8 +1903,8 @@ export const ArenaCanvas: React.FC<ArenaCanvasProps> = ({
         ctx.strokeStyle = 'rgba(148, 197, 255, 0.22)';
         ctx.lineWidth = 1.2;
         for (const drop of rainSeedsRef.current) {
-          drop.x -= drop.spd * 0.005;
-          drop.y += drop.spd * 0.016;
+          drop.x -= drop.spd * dt * 0.3125;
+          drop.y += drop.spd * dt;
           if (drop.y > arenaMap.height) {
             drop.y = -20;
             drop.x = Math.random() * arenaMap.width;
@@ -1865,18 +1916,20 @@ export const ArenaCanvas: React.FC<ArenaCanvasProps> = ({
           ctx.stroke();
         }
 
-        if (phase === 'RACING' && lightningAlphaRef.current <= 0.01 && Math.random() < 0.0022) {
+        if (phase === 'RACING' && lightningAlphaRef.current <= 0.01 && Math.random() < 0.0022 * frameScale) {
           lightningAlphaRef.current = 0.14;
         }
         if (lightningAlphaRef.current > 0.005) {
           ctx.fillStyle = `rgba(186, 230, 253, ${lightningAlphaRef.current.toFixed(3)})`;
           ctx.fillRect(0, 0, arenaMap.width, arenaMap.height);
-          lightningAlphaRef.current *= 0.84;
+          lightningAlphaRef.current *= Math.pow(0.84, frameScale);
         }
       }
 
-      if (grenadePrevVz.size > 48) {
-        grenadePrevVz.clear();
+      for (const gid of grenadePrevVel.keys()) {
+        if (!activeGrenadeIds.has(gid)) {
+          grenadePrevVel.delete(gid);
+        }
       }
 
       ctx.restore();
@@ -1887,6 +1940,7 @@ export const ArenaCanvas: React.FC<ArenaCanvasProps> = ({
 
     const scheduleRender = () => {
       if (disposed || document.hidden || rafId !== 0) return;
+      lastRenderMs = performance.now();
       rafId = requestAnimationFrame(render);
     };
 

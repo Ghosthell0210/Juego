@@ -328,6 +328,10 @@ export interface SoldierSharedAssets {
   hpBgGeo: THREE.BufferGeometry;
   hpFillGeo: THREE.BufferGeometry;
   hitboxGeo: THREE.BufferGeometry;
+  heldGrenadeBodyMat: THREE.MeshStandardMaterial;
+  heldGrenadeRingMat: THREE.MeshStandardMaterial;
+  heldGrenadeGeo: THREE.BufferGeometry;
+  heldGrenadeRingGeo: THREE.BufferGeometry;
   dispose: () => void;
 }
 
@@ -431,6 +435,17 @@ export function createSoldierSharedAssets(pbr?: SoldierPBRBundle): SoldierShared
   const stunRingMat = new THREE.MeshBasicMaterial({ color: 0x22d3ee, transparent: true, opacity: 0.9 });
   const hpBgMat = new THREE.MeshBasicMaterial({ color: 0x06080d, side: THREE.DoubleSide });
   const hitboxMat = new THREE.MeshBasicMaterial({ visible: false });
+  const heldGrenadeBodyMat = new THREE.MeshStandardMaterial({
+    color: 0x3f5327,
+    roughness: 0.6,
+    metalness: 0.25,
+  });
+  const heldGrenadeRingMat = new THREE.MeshStandardMaterial({
+    color: 0xdc2626,
+    emissive: 0xef4444,
+    emissiveIntensity: 0.75,
+    roughness: 0.4,
+  });
 
   const shadowGeo = new THREE.PlaneGeometry(1.32, 1.32).rotateX(-Math.PI / 2);
   const focusRingGeo = new THREE.RingGeometry(0.76, 0.9, 32).rotateX(-Math.PI / 2);
@@ -487,6 +502,8 @@ export function createSoldierSharedAssets(pbr?: SoldierPBRBundle): SoldierShared
   const hpBgGeo = new THREE.PlaneGeometry(0.62, 0.068);
   const hpFillGeo = new THREE.PlaneGeometry(0.58, 0.044);
   const hitboxGeo = new THREE.CylinderGeometry(0.55, 0.55, 1.95, 10);
+  const heldGrenadeGeo = new THREE.SphereGeometry(0.068, 10, 8);
+  const heldGrenadeRingGeo = new THREE.TorusGeometry(0.066, 0.011, 6, 12).rotateX(Math.PI / 2);
 
   const allMats: THREE.Material[] = [
     balaclavaMat,
@@ -507,6 +524,8 @@ export function createSoldierSharedAssets(pbr?: SoldierPBRBundle): SoldierShared
     stunRingMat,
     hpBgMat,
     hitboxMat,
+    heldGrenadeBodyMat,
+    heldGrenadeRingMat,
   ];
   const allGeos: THREE.BufferGeometry[] = [
     shadowGeo,
@@ -535,6 +554,8 @@ export function createSoldierSharedAssets(pbr?: SoldierPBRBundle): SoldierShared
     hpBgGeo,
     hpFillGeo,
     hitboxGeo,
+    heldGrenadeGeo,
+    heldGrenadeRingGeo,
   ];
 
   return {
@@ -582,6 +603,10 @@ export function createSoldierSharedAssets(pbr?: SoldierPBRBundle): SoldierShared
     hpBgGeo,
     hpFillGeo,
     hitboxGeo,
+    heldGrenadeBodyMat,
+    heldGrenadeRingMat,
+    heldGrenadeGeo,
+    heldGrenadeRingGeo,
     dispose: () => {
       for (const m of allMats) m.dispose();
       for (const g of allGeos) g.dispose();
@@ -607,6 +632,7 @@ export interface SoldierRig3D {
   armRPivot: THREE.Group;
   elbowRPivot: THREE.Group;
   weaponPivot: THREE.Group;
+  heldGrenade: THREE.Group;
   muzzleFlash: THREE.Object3D;
   shadowPlane: THREE.Mesh;
   focusRing: THREE.Mesh;
@@ -1773,6 +1799,30 @@ export function createSoldier3D(
   rGlove.position.copy(rHandRel);
   elbowRPivot.add(rGlove);
 
+  // Hand-held grenade prop shown during overhead windup prior to release
+  const heldGrenade = new THREE.Group();
+  const hgBody = new THREE.Mesh(
+    shared?.heldGrenadeGeo ?? new THREE.SphereGeometry(0.068, 10, 8),
+    shared?.heldGrenadeBodyMat ??
+      new THREE.MeshStandardMaterial({ color: 0x3f5327, roughness: 0.6, metalness: 0.25 })
+  );
+  hgBody.scale.set(1, 1.15, 1);
+  const hgRing = new THREE.Mesh(
+    shared?.heldGrenadeRingGeo ?? new THREE.TorusGeometry(0.066, 0.011, 6, 12).rotateX(Math.PI / 2),
+    shared?.heldGrenadeRingMat ??
+      new THREE.MeshStandardMaterial({
+        color: 0xdc2626,
+        emissive: 0xef4444,
+        emissiveIntensity: 0.75,
+        roughness: 0.4,
+      })
+  );
+  hgRing.position.y = 0.014;
+  heldGrenade.add(hgBody, hgRing);
+  heldGrenade.position.set(rHandRel.x + 0.032, rHandRel.y + 0.012, rHandRel.z);
+  heldGrenade.visible = false;
+  elbowRPivot.add(heldGrenade);
+
   // ==================== WEAPON PIVOT (DETACHABLE ON RAGDOLL DEATH) ====================
   const weaponPivot = new THREE.Group();
   weaponPivot.position.set(0.07, 0.41, 0.145);
@@ -1935,6 +1985,7 @@ export function createSoldier3D(
     armRPivot,
     elbowRPivot,
     weaponPivot,
+    heldGrenade,
     muzzleFlash,
     shadowPlane,
     focusRing,

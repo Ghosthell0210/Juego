@@ -17,6 +17,25 @@ import {
  * - Interfaz y flujo: Clics táctiles, confirmación de apuestas, inicio de ronda y victoria.
  */
 
+export function extractNewEvents(
+  events: ArenaEventSnapshot[],
+  lastProcessedSeq: number
+): { newEvents: ArenaEventSnapshot[]; nextSeq: number } {
+  if (events.length === 0) {
+    return { newEvents: [], nextSeq: lastProcessedSeq };
+  }
+  const newestSeq = events[events.length - 1].seq;
+  let seqCursor = newestSeq < lastProcessedSeq ? 0 : lastProcessedSeq;
+  const newEvents: ArenaEventSnapshot[] = [];
+  for (let i = 0; i < events.length; i++) {
+    const ev = events[i];
+    if (ev.seq <= seqCursor) continue;
+    seqCursor = ev.seq;
+    newEvents.push(ev);
+  }
+  return { newEvents, nextSeq: seqCursor };
+}
+
 export class SoundManager {
   private ctx: AudioContext | null = null;
   private compressor: DynamicsCompressorNode | null = null;
@@ -47,6 +66,8 @@ export class SoundManager {
   private lastZonePulseAt = 0;
   private lastDroneShotAt = 0;
   private lastGrenadeBounceAt = 0;
+  private lastDestroyAt = 0;
+  private lastSimSpeed = 1;
   private prevDroneFiring = new Map<number, boolean>();
   private lifecycleBound = false;
 
@@ -90,6 +111,10 @@ export class SoundManager {
     return this.volume;
   }
 
+  public needsResume(): boolean {
+    return !this.initialized || !this.ctx || this.ctx.state === 'suspended';
+  }
+
   public unlock(): boolean {
     if (typeof window === 'undefined') return false;
     const AudioCtx =
@@ -106,10 +131,33 @@ export class SoundManager {
     }
 
     if (this.ctx.state === 'suspended' && (typeof document === 'undefined' || !document.hidden)) {
-      void this.ctx.resume();
+      void this.ctx.resume().catch(() => {});
     }
     this.applyMasterGain();
     return true;
+  }
+
+  private runWithUnlockedContext(fn: (ctx: AudioContext) => void): void {
+    if (this.muted) return;
+    if (!this.ctx) {
+      this.unlock();
+    }
+    const ctx = this.ctx;
+    if (!ctx || !this.compressor) return;
+    if (ctx.state === 'running') {
+      fn(ctx);
+      return;
+    }
+    if (ctx.state === 'suspended' && (typeof document === 'undefined' || !document.hidden)) {
+      void ctx
+        .resume()
+        .then(() => {
+          if (!this.muted && this.ctx === ctx && ctx.state === 'running' && this.compressor) {
+            fn(ctx);
+          }
+        })
+        .catch(() => {});
+    }
   }
 
   private setupGraph(ctx: AudioContext): void {
@@ -214,10 +262,10 @@ export class SoundManager {
     this.lastProcessedEventSeq = 0;
   }
 
-  private updateAmbientBed(phase: RoomPhase, weather: WeatherMode): void {
+  private updateAmbientBed(phase: RoomPhase, weather: WeatherMode, isTurbo = false): void {
     if (!this.ctx || !this.ambientGain || !this.ambientFilter) return;
     const now = this.ctx.currentTime;
-    if (this.muted || phase !== 'RACING') {
+    if (this.muted || phase !== 'RACING' || isTurbo) {
       this.ambientGain.gain.setTargetAtTime(0, now, 0.18);
       return;
     }
@@ -245,12 +293,17 @@ export class SoundManager {
     phase: RoomPhase,
     weather: WeatherMode,
     zoneRadius = 960,
-    drones: DroneSnapshot[] = []
+    drones: DroneSnapshot[] = [],
+    simSpeed = 1
   ): void {
-    if (!this.ctx) return;
-    if (this.ctx.state !== 'running') return;
+    this.lastSimSpeed = simSpeed;
+    if (!this.ctx || this.ctx.state !== 'running') return;
 
-    this.updateAmbientBed(phase, weather);
+    const isTurbo = simSpeed >= 25;
+    this.updateAmbientBed(phase, weather, isTurbo);
+
+    const { newEvents, nextSeq } = extractNewEvents(events, this.lastProcessedEventSeq);
+    this.lastProcessedEventSeq = nextSeq;
 
     if (phase !== 'RACING' || this.muted) {
       for (const s of soldiers) {
@@ -264,34 +317,67 @@ export class SoundManager {
 
     let listener = soldiers.find((s) => s.id === focusedSoldierId && s.alive);
     if (!listener) {
-      listener = [...soldiers].filter((s) => s.alive).sort((a, b) => b.fitness - a.fitness)[0] || soldiers[0];
+      let bestFit = -Infinity;
+      for (let i = 0; i < soldiers.length; i++) {
+        const cand = soldiers[i];
+        if (cand.alive && cand.fitness > bestFit) {
+          bestFit = cand.fitness;
+          listener = cand;
+        }
+      }
+      if (!listener) listener = soldiers[0];
     }
     const lx = listener ? listener.x : 800;
     const ly = listener ? listener.y : 500;
 
-    for (const s of soldiers) {
+    // Prioridad espacial en disparos para que el operador enfocado nunca quede bloqueado por disparos lejanos
+    const queuedShots: { role: SoldierRole; gain: number; isFocused: boolean }[] = [];
+    for (let i = 0; i < soldiers.length; i++) {
+      const s = soldiers[i];
       const wasFiring = this.prevSoldierFiring.get(s.id) ?? false;
       this.prevSoldierFiring.set(s.id, s.firing);
-      if (s.firing && !wasFiring) {
-        const gain =
-          s.id === focusedSoldierId ? 0.95 : this.spatialAttenuation(s.x, s.y, lx, ly) * 0.72;
-        this.triggerGunshot(s.role, gain);
+      if (!isTurbo && s.firing && !wasFiring) {
+        const isFocused = s.id === focusedSoldierId;
+        const gain = isFocused ? 0.96 : this.spatialAttenuation(s.x, s.y, lx, ly) * 0.72;
+        queuedShots.push({ role: s.role, gain, isFocused });
+      }
+    }
+    if (!isTurbo && queuedShots.length > 0) {
+      queuedShots.sort((a, b) => b.gain - a.gain);
+      const maxShots = Math.min(3, queuedShots.length);
+      for (let i = 0; i < maxShots; i++) {
+        this.triggerGunshot(
+          queuedShots[i].role,
+          queuedShots[i].gain,
+          queuedShots[i].isFocused || queuedShots[i].gain >= 0.72,
+          i * 0.008
+        );
       }
     }
 
-    for (const dr of drones) {
+    for (let i = 0; i < drones.length; i++) {
+      const dr = drones[i];
       const wasFiring = this.prevDroneFiring.get(dr.id) ?? false;
       this.prevDroneFiring.set(dr.id, dr.firing);
-      if (dr.firing && !wasFiring) {
+      if (!isTurbo && dr.firing && !wasFiring) {
         this.triggerDroneShot(this.spatialAttenuation(dr.x, dr.y, lx, ly) * 0.7);
       }
     }
 
-    for (const ev of events) {
-      if (ev.seq <= this.lastProcessedEventSeq) continue;
-      this.lastProcessedEventSeq = ev.seq;
-
+    for (let i = 0; i < newEvents.length; i++) {
+      const ev = newEvents[i];
       const atten = this.spatialAttenuation(ev.x, ev.y, lx, ly);
+      if (isTurbo) {
+        if (ev.kind === 'explosion') {
+          this.triggerExplosion(Math.max(0.28, atten * 0.48), 460);
+        } else if (ev.kind === 'kill') {
+          this.triggerKillStinger(0.35, 450);
+        } else if (ev.kind === 'streak_airstrike') {
+          this.triggerAirstrikeWarning(0.4);
+        }
+        continue;
+      }
+
       switch (ev.kind) {
         case 'explosion':
           this.triggerExplosion(
@@ -310,7 +396,7 @@ export class SoundManager {
           this.triggerMeleeStrike(atten);
           break;
         case 'hit':
-          this.triggerArmorHit(atten * 0.8);
+          this.triggerArmorHit(atten * 0.8, ev.targetId === focusedSoldierId || ev.actorId === focusedSoldierId);
           break;
         case 'kill':
           this.triggerKillStinger(ev.actorId === focusedSoldierId ? 0.9 : atten * 0.65);
@@ -326,6 +412,9 @@ export class SoundManager {
         case 'smoke':
           this.triggerSmokeHiss(Math.max(0.35, atten));
           break;
+        case 'destroy':
+          this.triggerStructureDestroy(Math.max(0.38, atten));
+          break;
         case 'streak_drone':
           this.triggerDroneDeploy(Math.max(0.55, atten));
           break;
@@ -336,7 +425,7 @@ export class SoundManager {
     }
 
     // Pulso de advertencia cuando el anillo de Muerte Súbita está cerrándose
-    if (zoneRadius < 945) {
+    if (!isTurbo && zoneRadius < 945) {
       const nowMs = performance.now();
       const intervalMs = zoneRadius < 350 ? 1150 : 1850;
       if (nowMs - this.lastZonePulseAt > intervalMs) {
@@ -346,14 +435,20 @@ export class SoundManager {
     }
   }
 
-  private triggerGunshot(role: SoldierRole, intensity: number): void {
+  private triggerGunshot(
+    role: SoldierRole,
+    intensity: number,
+    highPriority = false,
+    delayOffsetSec = 0
+  ): void {
     if (!this.ctx || !this.compressor || !this.crackBuffer || this.muted) return;
     const nowMs = performance.now();
-    if (nowMs - this.lastShotAt < 34) return;
+    const minCooldown = highPriority ? 18 : 34;
+    if (delayOffsetSec === 0 && nowMs - this.lastShotAt < minCooldown) return;
     this.lastShotAt = nowMs;
 
     const ctx = this.ctx;
-    const now = ctx.currentTime;
+    const now = ctx.currentTime + delayOffsetSec;
     const amp = Math.max(0.18, Math.min(1, intensity));
     const jitter = 0.93 + Math.random() * 0.14;
     const satTarget = this.gunSaturator || this.compressor;
@@ -451,10 +546,10 @@ export class SoundManager {
     }
   }
 
-  private triggerArmorHit(intensity: number): void {
+  private triggerArmorHit(intensity: number, highPriority = false): void {
     if (!this.ctx || !this.compressor || this.muted) return;
     const nowMs = performance.now();
-    if (nowMs - this.lastHitAt < 65) return;
+    if (nowMs - this.lastHitAt < (highPriority ? 35 : 65)) return;
     this.lastHitAt = nowMs;
 
     const ctx = this.ctx;
@@ -525,10 +620,10 @@ export class SoundManager {
     }
   }
 
-  private triggerExplosion(intensity = 0.85): void {
+  private triggerExplosion(intensity = 0.85, minCooldownMs = 130): void {
     if (!this.ctx || !this.compressor || this.muted) return;
     const nowMs = performance.now();
-    if (nowMs - this.lastExplosionAt < 130) return;
+    if (nowMs - this.lastExplosionAt < minCooldownMs) return;
     this.lastExplosionAt = nowMs;
 
     const ctx = this.ctx;
@@ -581,18 +676,83 @@ export class SoundManager {
     if (nowMs - this.lastMeleeAt < 110) return;
     this.lastMeleeAt = nowMs;
 
-    const now = this.ctx.currentTime;
-    const osc = this.ctx.createOscillator();
-    const g = this.ctx.createGain();
+    const ctx = this.ctx;
+    const now = ctx.currentTime;
+    const amp = Math.max(0.2, Math.min(1, intensity));
+
+    // Golpe seco grave en cuerpo/equipo
+    const osc = ctx.createOscillator();
+    const g = ctx.createGain();
     osc.type = 'triangle';
     osc.frequency.setValueAtTime(175, now);
-    osc.frequency.exponentialRampToValueAtTime(40, now + 0.11);
-    g.gain.setValueAtTime(0.28 * intensity, now);
+    osc.frequency.exponentialRampToValueAtTime(42, now + 0.11);
+    g.gain.setValueAtTime(0.28 * amp, now);
     g.gain.exponentialRampToValueAtTime(0.001, now + 0.12);
     osc.connect(g);
     g.connect(this.compressor);
     osc.start(now);
     osc.stop(now + 0.125);
+
+    // Crujido táctico de impacto cuerpo a cuerpo
+    const buf = this.crackBuffer || this.noiseBuffer;
+    if (buf) {
+      const crunch = ctx.createBufferSource();
+      crunch.buffer = buf;
+      const bp = ctx.createBiquadFilter();
+      bp.type = 'bandpass';
+      bp.frequency.setValueAtTime(1350, now);
+      bp.Q.value = 1.25;
+      const cg = ctx.createGain();
+      cg.gain.setValueAtTime(0.22 * amp, now);
+      cg.gain.exponentialRampToValueAtTime(0.001, now + 0.065);
+      crunch.connect(bp);
+      bp.connect(cg);
+      cg.connect(this.compressor);
+      crunch.start(now, Math.random() * 0.4, 0.075);
+    }
+  }
+
+  private triggerStructureDestroy(intensity = 0.65): void {
+    if (!this.ctx || !this.compressor || this.muted) return;
+    const nowMs = performance.now();
+    if (nowMs - this.lastDestroyAt < 120) return;
+    this.lastDestroyAt = nowMs;
+
+    const ctx = this.ctx;
+    const now = ctx.currentTime;
+    const amp = Math.max(0.2, Math.min(1, intensity));
+    const buf = this.crackBuffer || this.noiseBuffer;
+    if (buf) {
+      const shatter = ctx.createBufferSource();
+      shatter.buffer = buf;
+      const bp = ctx.createBiquadFilter();
+      bp.type = 'bandpass';
+      bp.frequency.setValueAtTime(1150, now);
+      bp.frequency.exponentialRampToValueAtTime(340, now + 0.18);
+      bp.Q.value = 1.1;
+      const sg = ctx.createGain();
+      sg.gain.setValueAtTime(0.36 * amp, now);
+      sg.gain.exponentialRampToValueAtTime(0.001, now + 0.19);
+      shatter.connect(bp);
+      bp.connect(sg);
+      sg.connect(this.compressor);
+      shatter.start(now, Math.random() * 0.4, 0.2);
+    }
+    if (this.noiseBuffer) {
+      const collapse = ctx.createBufferSource();
+      collapse.buffer = this.noiseBuffer;
+      const lp = ctx.createBiquadFilter();
+      lp.type = 'lowpass';
+      lp.frequency.setValueAtTime(290, now);
+      lp.frequency.exponentialRampToValueAtTime(85, now + 0.24);
+      const cg = ctx.createGain();
+      cg.gain.setValueAtTime(0.32 * amp, now);
+      cg.gain.exponentialRampToValueAtTime(0.001, now + 0.26);
+      collapse.connect(lp);
+      lp.connect(cg);
+      cg.connect(this.compressor);
+      collapse.start(now, 0, 0.28);
+    }
   }
 
   private triggerHealChime(intensity = 0.8): void {
@@ -619,10 +779,10 @@ export class SoundManager {
     });
   }
 
-  private triggerKillStinger(intensity = 0.75): void {
+  private triggerKillStinger(intensity = 0.75, minCooldownMs = 160): void {
     if (!this.ctx || !this.compressor || this.muted) return;
     const nowMs = performance.now();
-    if (nowMs - this.lastKillAt < 160) return;
+    if (nowMs - this.lastKillAt < minCooldownMs) return;
     this.lastKillAt = nowMs;
 
     const now = this.ctx.currentTime;
@@ -694,18 +854,37 @@ export class SoundManager {
 
   private triggerEmpShock(intensity = 0.8): void {
     if (!this.ctx || !this.compressor || this.muted) return;
-    const now = this.ctx.currentTime;
-    const osc = this.ctx.createOscillator();
-    const g = this.ctx.createGain();
+    const ctx = this.ctx;
+    const now = ctx.currentTime;
+    const amp = Math.max(0.2, Math.min(1, intensity));
+
+    const osc = ctx.createOscillator();
+    const g = ctx.createGain();
     osc.type = 'sawtooth';
     osc.frequency.setValueAtTime(860, now);
     osc.frequency.exponentialRampToValueAtTime(65, now + 0.28);
-    g.gain.setValueAtTime(0.24 * intensity, now);
+    g.gain.setValueAtTime(0.22 * amp, now);
     g.gain.exponentialRampToValueAtTime(0.001, now + 0.3);
     osc.connect(g);
     g.connect(this.compressor);
     osc.start(now);
     osc.stop(now + 0.31);
+
+    // Chisporroteo eléctrico de descarga PEM
+    if (this.crackBuffer) {
+      const arc = ctx.createBufferSource();
+      arc.buffer = this.crackBuffer;
+      const hp = ctx.createBiquadFilter();
+      hp.type = 'highpass';
+      hp.frequency.setValueAtTime(2800, now);
+      const ag = ctx.createGain();
+      ag.gain.setValueAtTime(0.2 * amp, now);
+      ag.gain.exponentialRampToValueAtTime(0.001, now + 0.22);
+      arc.connect(hp);
+      hp.connect(ag);
+      ag.connect(this.compressor);
+      arc.start(now, Math.random() * 0.4, 0.24);
+    }
   }
 
   private triggerSmokeHiss(intensity = 0.7): void {
@@ -809,93 +988,89 @@ export class SoundManager {
   }
 
   public playUiClick(): void {
-    if (this.muted) return;
-    if (!this.ctx) this.unlock();
-    if (!this.ctx || !this.compressor || this.ctx.state !== 'running') return;
-
-    const now = this.ctx.currentTime;
-    const osc = this.ctx.createOscillator();
-    const g = this.ctx.createGain();
-    osc.type = 'sine';
-    osc.frequency.setValueAtTime(560, now);
-    osc.frequency.exponentialRampToValueAtTime(320, now + 0.032);
-    g.gain.setValueAtTime(0.075, now);
-    g.gain.exponentialRampToValueAtTime(0.001, now + 0.036);
-    osc.connect(g);
-    g.connect(this.compressor);
-    osc.start(now);
-    osc.stop(now + 0.04);
+    this.runWithUnlockedContext((ctx) => {
+      if (!this.compressor) return;
+      const now = ctx.currentTime;
+      const osc = ctx.createOscillator();
+      const g = ctx.createGain();
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(560, now);
+      osc.frequency.exponentialRampToValueAtTime(320, now + 0.032);
+      g.gain.setValueAtTime(0.075, now);
+      g.gain.exponentialRampToValueAtTime(0.001, now + 0.036);
+      osc.connect(g);
+      g.connect(this.compressor);
+      osc.start(now);
+      osc.stop(now + 0.04);
+    });
   }
 
   public playBetConfirm(): void {
-    if (this.muted) return;
-    if (!this.ctx) this.unlock();
-    if (!this.ctx || !this.compressor || this.ctx.state !== 'running') return;
-
-    const now = this.ctx.currentTime;
-    [587.33, 880].forEach((f, idx) => {
-      if (!this.ctx || !this.compressor) return;
-      const osc = this.ctx.createOscillator();
-      const g = this.ctx.createGain();
-      osc.type = 'triangle';
-      const t0 = now + idx * 0.065;
-      osc.frequency.setValueAtTime(f, t0);
-      g.gain.setValueAtTime(0.11, t0);
-      g.gain.exponentialRampToValueAtTime(0.001, t0 + 0.14);
-      osc.connect(g);
-      g.connect(this.compressor);
-      osc.start(t0);
-      osc.stop(t0 + 0.15);
+    this.runWithUnlockedContext((ctx) => {
+      if (!this.compressor) return;
+      const now = ctx.currentTime;
+      [587.33, 880].forEach((f, idx) => {
+        if (!this.compressor) return;
+        const osc = ctx.createOscillator();
+        const g = ctx.createGain();
+        osc.type = 'triangle';
+        const t0 = now + idx * 0.065;
+        osc.frequency.setValueAtTime(f, t0);
+        g.gain.setValueAtTime(0.11, t0);
+        g.gain.exponentialRampToValueAtTime(0.001, t0 + 0.14);
+        osc.connect(g);
+        g.connect(this.compressor);
+        osc.start(t0);
+        osc.stop(t0 + 0.15);
+      });
     });
   }
 
   public playRoundStart(): void {
-    if (this.muted) return;
-    if (!this.ctx) this.unlock();
-    if (!this.ctx || !this.compressor || this.ctx.state !== 'running') return;
-
-    const now = this.ctx.currentTime;
-    [440, 554.37, 659.25].forEach((f, idx) => {
-      if (!this.ctx || !this.compressor) return;
-      const osc = this.ctx.createOscillator();
-      const g = this.ctx.createGain();
-      osc.type = 'triangle';
-      const t0 = now + idx * 0.09;
-      osc.frequency.setValueAtTime(f, t0);
-      g.gain.setValueAtTime(0.12, t0);
-      g.gain.exponentialRampToValueAtTime(0.001, t0 + 0.18);
-      osc.connect(g);
-      g.connect(this.compressor);
-      osc.start(t0);
-      osc.stop(t0 + 0.2);
+    this.runWithUnlockedContext((ctx) => {
+      if (!this.compressor) return;
+      const now = ctx.currentTime;
+      [440, 554.37, 659.25].forEach((f, idx) => {
+        if (!this.compressor) return;
+        const osc = ctx.createOscillator();
+        const g = ctx.createGain();
+        osc.type = 'triangle';
+        const t0 = now + idx * 0.09;
+        osc.frequency.setValueAtTime(f, t0);
+        g.gain.setValueAtTime(0.12, t0);
+        g.gain.exponentialRampToValueAtTime(0.001, t0 + 0.18);
+        osc.connect(g);
+        g.connect(this.compressor);
+        osc.start(t0);
+        osc.stop(t0 + 0.2);
+      });
     });
   }
 
   public playVictoryFanfare(wonBet: boolean): void {
-    if (this.muted) return;
-    if (!this.ctx) this.unlock();
-    if (!this.ctx || !this.compressor || this.ctx.state !== 'running') return;
-
-    const now = this.ctx.currentTime;
-    const notes = wonBet ? [523.25, 659.25, 783.99, 1046.5, 1318.51] : [523.25, 659.25, 783.99, 1046.5];
-    notes.forEach((f, idx) => {
-      if (!this.ctx || !this.compressor) return;
-      const osc = this.ctx.createOscillator();
-      const g = this.ctx.createGain();
-      osc.type = 'triangle';
-      const t0 = now + idx * 0.085;
-      osc.frequency.setValueAtTime(f, t0);
-      g.gain.setValueAtTime(0.13, t0);
-      g.gain.exponentialRampToValueAtTime(0.001, t0 + 0.34);
-      osc.connect(g);
-      g.connect(this.compressor);
-      osc.start(t0);
-      osc.stop(t0 + 0.36);
+    this.runWithUnlockedContext((ctx) => {
+      if (!this.compressor) return;
+      const now = ctx.currentTime;
+      const notes = wonBet ? [523.25, 659.25, 783.99, 1046.5, 1318.51] : [523.25, 659.25, 783.99, 1046.5];
+      notes.forEach((f, idx) => {
+        if (!this.compressor) return;
+        const osc = ctx.createOscillator();
+        const g = ctx.createGain();
+        osc.type = 'triangle';
+        const t0 = now + idx * 0.085;
+        osc.frequency.setValueAtTime(f, t0);
+        g.gain.setValueAtTime(0.13, t0);
+        g.gain.exponentialRampToValueAtTime(0.001, t0 + 0.34);
+        osc.connect(g);
+        g.connect(this.compressor);
+        osc.start(t0);
+        osc.stop(t0 + 0.36);
+      });
     });
   }
 
   public playGrenadeBounce(intensity = 0.45): void {
-    if (!this.ctx || !this.compressor || this.muted) return;
+    if (!this.ctx || !this.compressor || this.muted || this.lastSimSpeed >= 25) return;
     if (this.ctx.state !== 'running') return;
     const nowMs = performance.now();
     if (nowMs - this.lastGrenadeBounceAt < 85) return;

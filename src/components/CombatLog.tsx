@@ -179,7 +179,7 @@ export const CombatLog: React.FC<CombatLogProps> = React.memo(({
             } else if (ev.kind === 'streak_drone') {
               icon = <Radio className="w-3.5 h-3.5 text-cyan-300 shrink-0" aria-hidden="true" />;
               accentColor = actor ? actor.color : '#22D3EE';
-              const isHunter = ev.radius >= 80;
+              const isHunter = ev.radius >= 2;
               summary = (
                 <span>
                   <strong style={{ color: actor?.color ?? '#22D3EE' }}>

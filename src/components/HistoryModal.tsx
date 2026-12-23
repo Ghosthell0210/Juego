@@ -158,16 +158,8 @@ export const HistoryModal: React.FC<HistoryModalProps> = ({ open, onClose, fireb
                             Ganador: {m.winnerCarName}
                           </div>
                           <div className="text-slate-300 mt-0.5">
-                            {m.gameMode === 'arena' ? 'Arena' : 'Carrera'} ·{' '}
-                            {TRACK_LABELS[m.trackKey] || m.trackKey} ·{' '}
-                            {m.weather === 'wet'
-                              ? m.gameMode === 'arena'
-                                ? 'Tormenta'
-                                : 'Mojado'
-                              : m.gameMode === 'arena'
-                              ? 'Despejado'
-                              : 'Seco'}{' '}
-                            · Sala {m.roomCode}
+                            Arena · {TRACK_LABELS[m.trackKey] || m.trackKey} ·{' '}
+                            {m.weather === 'wet' ? 'Tormenta' : 'Despejado'} · Sala {m.roomCode}
                           </div>
                         </div>
 
@@ -290,13 +282,7 @@ export const HistoryModal: React.FC<HistoryModalProps> = ({ open, onClose, fireb
                             {TRACK_LABELS[r.trackKey] || r.trackKey}
                           </span>
                           <span className={r.weather === 'wet' ? 'text-cyan-300' : 'text-amber-300'}>
-                            {r.gameMode === 'arena'
-                              ? r.weather === 'wet'
-                                ? 'Tormenta'
-                                : 'Despejado'
-                              : r.weather === 'wet'
-                              ? 'Mojado'
-                              : 'Seco'}
+                            {r.weather === 'wet' ? 'Tormenta' : 'Despejado'}
                           </span>
                         </div>
                         <div className="font-mono tabular-nums text-lg font-bold text-cyan-300">

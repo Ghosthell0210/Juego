@@ -578,12 +578,7 @@ export class ArenaPhysicsEngine {
     return grenadeType;
   }
 
-  private registerKill(
-    killer: PhysicsSoldier | null,
-    victim: PhysicsSoldier,
-    weapon: ArenaWeaponKind,
-    eventTeam: number
-  ): void {
+  private markSoldierDead(victim: PhysicsSoldier): void {
     victim.hp = 0;
     victim.alive = false;
     victim.reloading = false;
@@ -593,9 +588,20 @@ export class ArenaPhysicsEngine {
     victim.jumpTimer = 0;
     victim.firingTimer = 0;
     victim.healTimer = 0;
+    victim.meleeTimer = 0;
+    victim.stunTimer = 0;
     victim.throwTimer = 0;
     victim.pendingGrenade = undefined;
     victim.recoilBloom = 0;
+  }
+
+  private registerKill(
+    killer: PhysicsSoldier | null,
+    victim: PhysicsSoldier,
+    weapon: ArenaWeaponKind,
+    eventTeam: number
+  ): void {
+    this.markSoldierDead(victim);
     const validKill = Boolean(killer && killer.team !== victim.team);
     const actorId = validKill && killer ? killer.id : -1;
     if (validKill && killer) {
@@ -1166,18 +1172,7 @@ export class ArenaPhysicsEngine {
       if (distCenter > this.zoneRadius) {
         s.hp -= 16 * DT;
         if (s.hp <= 0) {
-          s.hp = 0;
-          s.alive = false;
-          s.reloading = false;
-          s.reloadTimer = 0;
-          s.aiming = false;
-          s.jumping = false;
-          s.jumpTimer = 0;
-          s.firingTimer = 0;
-          s.healTimer = 0;
-          s.throwTimer = 0;
-          s.pendingGrenade = undefined;
-          s.recoilBloom = 0;
+          this.markSoldierDead(s);
           this.pushEvent('kill', s.x, s.y, s.team, 18, -1, s.id, 'zone');
           continue;
         }
@@ -1611,12 +1606,12 @@ export class ArenaPhysicsEngine {
         const dx = activeWp.x - s.x;
         const dy = activeWp.y - s.y;
         const dl = Math.hypot(dx, dy) || 1;
-        desiredMoveX = dx / dl;
-        desiredMoveY = dy / dl;
-        // Leve strafe adaptativo aprendido por la red para esquivar tiros en avance
+        const dirX = dx / dl;
+        const dirY = dy / dl;
+        // Leve strafe adaptativo aprendido por la red para esquivar tiros en avance (vector ortogonal puro)
         const strafeBias = nextState === 'flank' ? strafeCmd * 0.22 : strafeCmd * 0.14;
-        desiredMoveX += -desiredMoveY * strafeBias;
-        desiredMoveY += desiredMoveX * strafeBias;
+        desiredMoveX = dirX - dirY * strafeBias;
+        desiredMoveY = dirY + dirX * strafeBias;
       } else if (nextState === 'hold_angle') {
         desiredMoveX = lx * strafeCmd * 0.18;
         desiredMoveY = ly * strafeCmd * 0.18;
@@ -2116,7 +2111,6 @@ export class ArenaPhysicsEngine {
                 p.vx *= wallFriction;
               }
             }
-            break;
           }
         }
 

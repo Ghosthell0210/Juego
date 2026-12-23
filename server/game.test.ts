@@ -25,6 +25,7 @@ import { EconomyStore } from './economyStore';
 import { RoomManager } from './rooms';
 import { WsRateLimiter } from '../server';
 import { AI_STATE_LABELS, SQUAD_ROLE_PATTERN } from '../shared/types';
+import { extractNewEvents } from '../src/lib/soundManager';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -1329,4 +1330,134 @@ test('ArenaPhysicsEngine medic seeks cover near exposed wounded ally and arena_p
   // Since ally is exposed to enemy north (y=180) and sandbag cover sits at y=430..456, medic should route near cover rather than blind center
   assert.ok(medic.aiPath.length >= 0 && Math.hypot(medic.aiGoalX - woundedAlly.x, medic.aiGoalY - woundedAlly.y) <= 135);
 });
+
+test('ArenaPhysicsEngine clears meleeTimer & stunTimer on weapon kill and sudden-death ring death', () => {
+  const map = generateArenaMap('bunker', 4201);
+  const engine = new ArenaPhysicsEngine(map, 'dry', undefined, 'training');
+
+  const zoneVictim = engine.soldiers[0];
+  zoneVictim.meleeTimer = 0.22;
+  zoneVictim.stunTimer = 1.4;
+  zoneVictim.reloading = true;
+  zoneVictim.throwTimer = 0.25;
+  zoneVictim.hp = 0.1;
+  // Place outside shrinking sudden-death ring
+  engine.zoneRadius = 100;
+  zoneVictim.x = map.width * 0.5 + 320;
+  zoneVictim.y = map.height * 0.5;
+  engine.step();
+
+  assert.equal(zoneVictim.alive, false, 'victim outside zone should die from ring damage');
+  assert.equal(zoneVictim.meleeTimer, 0, 'zone death must clear meleeTimer');
+  assert.equal(zoneVictim.stunTimer, 0, 'zone death must clear stunTimer');
+  assert.equal(zoneVictim.reloading, false, 'zone death must clear reloading flag');
+  assert.equal(zoneVictim.throwTimer, 0, 'zone death must clear throwTimer');
+
+  const snapDead = engine.getSoldierSnapshots().find((s) => s.id === zoneVictim.id)!;
+  assert.equal(snapDead.meleeing, false);
+  assert.equal(snapDead.stunned, false);
+  assert.equal(snapDead.throwing, false);
+
+  const weaponVictim = engine.soldiers[5];
+  weaponVictim.alive = true;
+  weaponVictim.hp = 10;
+  weaponVictim.meleeTimer = 0.2;
+  weaponVictim.stunTimer = 1.1;
+  (engine as any).registerKill(engine.soldiers[1], weaponVictim, 'assault', engine.soldiers[1].team);
+  assert.equal(weaponVictim.alive, false);
+  assert.equal(weaponVictim.meleeTimer, 0, 'weapon kill must clear meleeTimer');
+  assert.equal(weaponVictim.stunTimer, 0, 'weapon kill must clear stunTimer');
+});
+
+test('ArenaPhysicsEngine resolves grenade bounce against two adjacent corner obstacles without penetrating the second wall', () => {
+  const baseMap = generateArenaMap('bunker', 4201);
+  const cornerMap = {
+    ...baseMap,
+    elevationZones: [],
+    obstacles: [
+      { id: 1, kind: 'wall' as const, x: 500, y: 400, w: 60, h: 120, hp: 900, maxHp: 900, destructible: false, destroyed: false },
+      { id: 2, kind: 'wall' as const, x: 500, y: 520, w: 120, h: 60, hp: 900, maxHp: 900, destructible: false, destroyed: false },
+    ],
+  };
+  const engine = new ArenaPhysicsEngine(cornerMap, 'dry', undefined, 'training');
+  const thrower = engine.soldiers[0];
+  // Freeze soldiers away from corner
+  for (const s of engine.soldiers) {
+    s.alive = false;
+  }
+
+  // Launch grenade diagonally right into the inner corner of obstacle 1 (x=500..560, y=400..520) & obstacle 2 (x=500..620, y=520..580)
+  engine.projectiles = [
+    {
+      id: 8801,
+      ownerId: thrower.id,
+      team: thrower.team,
+      kind: 'grenade',
+      grenadeType: 'frag',
+      weapon: 'frag',
+      x: 495,
+      y: 523,
+      z: 18,
+      vx: 260,
+      vy: 140,
+      vz: 0,
+      damage: 56,
+      distLeft: 999,
+      fuse: 1.5,
+    },
+  ];
+  engine.step();
+  const g = engine.projectiles.find((p) => p.id === 8801)!;
+  assert.ok(g, 'grenade should remain active');
+  const insideObs1 = g.x > 500 && g.x < 560 && g.y > 400 && g.y < 520;
+  const insideObs2 = g.x > 500 && g.x < 620 && g.y > 520 && g.y < 580;
+  assert.equal(insideObs1, false, `grenade penetrated obstacle 1 at (${g.x.toFixed(1)}, ${g.y.toFixed(1)})`);
+  assert.equal(insideObs2, false, `grenade penetrated obstacle 2 at (${g.x.toFixed(1)}, ${g.y.toFixed(1)})`);
+});
+
+test('ArenaPhysicsEngine emits streak_drone radius 1 for recon and 2 for hunter', () => {
+  const map = generateArenaMap('bunker', 4201);
+  const engine = new ArenaPhysicsEngine(map, 'dry', undefined, 'training');
+  const hero = engine.soldiers[0];
+  hero.x = 500;
+  hero.y = 500;
+
+  const v1 = engine.soldiers[5];
+  const v2 = engine.soldiers[6];
+  const v3 = engine.soldiers[7];
+  [v1, v2, v3].forEach((v) => {
+    v.hp = 1;
+    (engine as any).registerKill(hero, v, 'assault', hero.team);
+  });
+
+  const evs = engine.drainEvents().filter((e) => e.kind === 'streak_drone');
+  assert.equal(evs.length, 2);
+  assert.equal(evs[0].radius, 1, '2-kill recon drone event should use radius 1');
+  assert.equal(evs[1].radius, 2, '3-kill hunter drone event should use radius 2');
+});
+
+test('extractNewEvents recovers cleanly when arena event sequence resets across round restart', () => {
+  const round1 = [
+    { seq: 41, timeMs: 1000, kind: 'hit' as const, x: 100, y: 100, team: 0, radius: 10, actorId: 0, targetId: 5 },
+    { seq: 42, timeMs: 1050, kind: 'kill' as const, x: 110, y: 100, team: 0, radius: 16, actorId: 0, targetId: 5 },
+  ];
+  const res1 = extractNewEvents(round1, 40);
+  assert.equal(res1.newEvents.length, 2);
+  assert.equal(res1.nextSeq, 42);
+
+  // Duplicate snapshot without new events emits nothing
+  const resDup = extractNewEvents(round1, res1.nextSeq);
+  assert.equal(resDup.newEvents.length, 0);
+  assert.equal(resDup.nextSeq, 42);
+
+  // Round restarts -> server resets seq back to 1
+  const round2 = [
+    { seq: 1, timeMs: 100, kind: 'grenade' as const, x: 200, y: 200, team: 1, radius: 14, actorId: 6, targetId: -1 },
+    { seq: 2, timeMs: 300, kind: 'destroy' as const, x: 210, y: 210, team: 1, radius: 30, actorId: 6, targetId: -1 },
+  ];
+  const res2 = extractNewEvents(round2, res1.nextSeq);
+  assert.equal(res2.newEvents.length, 2, 'sequence reset must not drop events after round restart');
+  assert.equal(res2.nextSeq, 2);
+});
+
 

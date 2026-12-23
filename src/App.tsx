@@ -137,6 +137,7 @@ function EvoRaceApp() {
   const focusedSoldierIdRef = useRef<number>(0);
   const roomPhaseRef = useRef<RoomPhase>('LOBBY');
   const weatherRef = useRef<WeatherMode>('dry');
+  const simSpeedRef = useRef<SimSpeed>(1);
 
   const [wsReady, setWsReady] = useState(false);
   const [myClientId, setMyClientId] = useState<string>('');
@@ -279,15 +280,15 @@ function EvoRaceApp() {
     focusedSoldierIdRef.current = focusedSoldierId;
   }, [focusedSoldierId]);
 
-  // Desbloqueo seguro de AudioContext en la primera interacción del usuario
+  // Desbloqueo y recuperación automática de AudioContext en interacciones del usuario
   useEffect(() => {
     const unlockAudio = () => {
-      if (!soundManager.isInitialized()) {
+      if (soundManager.needsResume()) {
         soundManager.unlock();
       }
     };
-    window.addEventListener('pointerdown', unlockAudio, { once: true });
-    window.addEventListener('keydown', unlockAudio, { once: true });
+    window.addEventListener('pointerdown', unlockAudio);
+    window.addEventListener('keydown', unlockAudio);
     return () => {
       window.removeEventListener('pointerdown', unlockAudio);
       window.removeEventListener('keydown', unlockAudio);
@@ -446,6 +447,7 @@ function EvoRaceApp() {
               const prevPhase = roomPhaseRef.current;
               roomPhaseRef.current = st.phase;
               weatherRef.current = st.weather;
+              simSpeedRef.current = st.simSpeed;
               zoneRadiusRef.current = st.zoneRadius;
               if (prevPhase !== 'RACING' && st.phase === 'RACING') {
                 soundManager.playRoundStart();
@@ -487,7 +489,9 @@ function EvoRaceApp() {
                 focusedSoldierIdRef.current,
                 roomPhaseRef.current,
                 weatherRef.current,
-                zr
+                zr,
+                msg.drones || [],
+                simSpeedRef.current
               );
               break;
             }
@@ -628,7 +632,8 @@ function EvoRaceApp() {
                 roomPhaseRef.current,
                 weatherRef.current,
                 msg.zr,
-                decodedDrones
+                decodedDrones,
+                simSpeedRef.current
               );
 
               const now = performance.now();
@@ -1248,25 +1253,6 @@ function EvoRaceApp() {
             </label>
           )}
 
-          {viewMode === '3d' && (
-            <label className="flex items-center gap-1 bg-[#090D16] border border-[#243044] rounded-lg px-2 min-h-[38px] text-[11px] text-slate-300">
-              <span className="hidden xl:inline text-slate-400">Calidad:</span>
-              <select
-                aria-label="Nivel gráfico 3D"
-                value={qualitySetting}
-                onChange={(e) => handleChangeQuality(e.target.value as GraphicsQualitySetting)}
-                className={`bg-transparent text-cyan-300 font-mono font-semibold outline-none cursor-pointer ${focusRing}`}
-              >
-                <option value="auto" className="bg-[#0B0F19]">
-                  Auto ({resolvedQuality === 'low' ? 'Bajo' : resolvedQuality === 'medium' ? 'Medio' : 'Alto'})
-                </option>
-                <option value="low" className="bg-[#0B0F19]">Bajo</option>
-                <option value="medium" className="bg-[#0B0F19]">Medio</option>
-                <option value="high" className="bg-[#0B0F19]">Alto</option>
-              </select>
-            </label>
-          )}
-
           <button
             type="button"
             aria-pressed={showAiDebug}
@@ -1341,11 +1327,14 @@ function EvoRaceApp() {
             type="button"
             onClick={() => setRoomsOpen(true)}
             disabled={!room}
-            title="Salas multijugador"
-            className={`min-h-[38px] px-2.5 rounded-lg bg-[#090D16] hover:bg-slate-800 border border-[#243044] text-xs font-mono font-bold tabular-nums text-amber-300 hidden sm:flex items-center gap-1.5 ${focusRing}`}
+            title="Salas multijugador y saldo"
+            className={`min-h-[38px] px-2 sm:px-2.5 rounded-lg bg-[#090D16] hover:bg-slate-800 border border-[#243044] text-xs font-mono font-bold tabular-nums text-amber-300 flex items-center gap-1.5 ${focusRing}`}
           >
             <Users className="w-3.5 h-3.5 text-cyan-400" aria-hidden="true" />
-            <span>{myCredits.toLocaleString()} pts</span>
+            <span>
+              {myCredits.toLocaleString()}
+              <span className="hidden sm:inline"> pts</span>
+            </span>
           </button>
 
           {myCredits === 0 && (

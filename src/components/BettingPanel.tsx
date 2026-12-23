@@ -605,15 +605,16 @@ export const BettingPanel: React.FC<BettingPanelProps> = React.memo(({
             </button>
             <button
               type="button"
+              disabled={!isHostOrGlobal || (!room.isGlobal && room.phase === 'RACING')}
               onClick={() => {
                 if (isPrivateHost) {
-                  if (room.arenaSubMode !== 'training') {
+                  if (room.arenaSubMode !== 'training' && room.phase === 'LOBBY') {
                     onConfigRoom({ arenaSubMode: 'training' });
                     onSetControls({ simSpeed: 100 });
-                  } else if (room.phase === 'LOBBY' && !batch?.active) {
+                  } else if (!batch?.active && (room.phase === 'LOBBY' || room.phase === 'FINISHED')) {
                     onStartTrainingBatch(hasValidRounds ? parsedRounds : 109);
                   }
-                } else if (onLaunchTurboTraining) {
+                } else if (room.isGlobal && onLaunchTurboTraining) {
                   onLaunchTurboTraining(hasValidRounds ? parsedRounds : 109);
                 }
               }}
@@ -621,7 +622,7 @@ export const BettingPanel: React.FC<BettingPanelProps> = React.memo(({
                 room.arenaSubMode === 'training'
                   ? 'bg-amber-400 text-slate-950 font-bold'
                   : 'text-amber-300 hover:text-amber-200 hover:bg-amber-500/10'
-              }`}
+              } disabled:opacity-50`}
             >
               Entrenamiento Turbo
             </button>

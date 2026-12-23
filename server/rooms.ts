@@ -328,267 +328,271 @@ export class RoomManager {
     // Tick fijo a 60 Hz (16.667 ms)
     this.tickHandle = setInterval(() => {
       for (const room of this.rooms.values()) {
-        if (room.phase === 'FINISHED' && room.autoResetAt > 0 && Date.now() >= room.autoResetAt) {
-          room.autoResetAt = 0;
-          this.executeNextRound(room);
-        }
-
-        if (room.phase !== 'RACING') continue;
-        if (room.clients.size === 0 && !room.isGlobal) continue;
-
-        room.tickCounter += 1;
-        const substeps = room.simSpeed;
-
-        if (room.training.active) {
-          if (room.training.completedRounds >= room.training.targetRounds) {
-            this.completeTrainingBatch(room, false);
-            continue;
+        try {
+          if (room.phase === 'FINISHED' && room.autoResetAt > 0 && Date.now() >= room.autoResetAt) {
+            room.autoResetAt = 0;
+            this.executeNextRound(room);
           }
-          const maxSubsteps = room.simSpeed >= 100 ? 600 : room.simSpeed >= 50 ? 250 : room.simSpeed;
-          const tickStartMs = performance.now();
-          const newPoints: FitnessHistoryPoint[] = [];
-          let batchCompleted = false;
 
-          for (let s = 0; s < maxSubsteps; s++) {
-            if (s > 0 && (s & 15) === 0 && performance.now() - tickStartMs > 10) {
-              break;
+          if (room.phase !== 'RACING') continue;
+          if (room.clients.size === 0 && !room.isGlobal) continue;
+
+          room.tickCounter += 1;
+          const substeps = room.simSpeed;
+
+          if (room.training.active) {
+            if (room.training.completedRounds >= room.training.targetRounds) {
+              this.completeTrainingBatch(room, false);
+              continue;
             }
-            const res = room.arenaEngine.step();
-            if (res.winnerTeam !== null) {
-              const point = this.recordArenaFitnessPoint(room);
-              newPoints.push(point);
+            const maxSubsteps = room.simSpeed >= 100 ? 600 : room.simSpeed >= 50 ? 250 : room.simSpeed;
+            const tickStartMs = performance.now();
+            const newPoints: FitnessHistoryPoint[] = [];
+            let batchCompleted = false;
 
-              const tr = room.training;
-              const roleAvgs = computeRoleAverageFitness(room.arenaEngine.soldiers);
-              if (tr.initialAvgFitness === null) {
-                tr.initialAvgFitness = point.avgFitness;
-                tr.initialBestFitness = point.bestFitness;
-                tr.roleStartAvg = roleAvgs;
-              }
-              tr.lastAvgFitness = point.avgFitness;
-              tr.lastBestFitness = point.bestFitness;
-              tr.roleLastAvg = roleAvgs;
-              tr.squadWins[res.winnerTeam] = (tr.squadWins[res.winnerTeam] || 0) + 1;
-              tr.batchHistory.push(point);
-              if (tr.batchHistory.length > 250) tr.batchHistory.shift();
-
-              for (const sol of room.arenaEngine.soldiers) {
-                tr.roleTotalKills[sol.role] += sol.kills;
-                tr.roleTotalDamage[sol.role] += sol.damageDealt;
-              }
-
-              const evoInput = room.arenaEngine.soldiers.map((sol) => ({
-                team: sol.team,
-                role: sol.role,
-                brain: sol.brain,
-                fitness: sol.fitness,
-              }));
-              const evolved = evolveArenaSquads(
-                evoInput,
-                room.arenaBestFitnessRecord,
-                room.arenaMutationRate,
-                room.arenaRollingAvg
-              );
-              room.arenaBrains = evolved.nextBrains;
-              room.arenaMutationRate = evolved.nextMutationRate;
-              room.arenaBestFitnessRecord = evolved.bestFitness;
-              room.arenaRollingAvg = evolved.nextRollingAvg;
-              room.arenaGeneration += 1;
-              tr.completedRounds += 1;
-
-              if (tr.completedRounds % 10 === 0) {
-                this.persistRoomEvolution(room);
-              }
-
-              if (tr.completedRounds >= tr.targetRounds) {
-                this.completeTrainingBatch(room, false);
-                batchCompleted = true;
+            for (let s = 0; s < maxSubsteps; s++) {
+              if (s > 0 && (s & 15) === 0 && performance.now() - tickStartMs > 10) {
                 break;
               }
+              const res = room.arenaEngine.step();
+              if (res.winnerTeam !== null) {
+                const point = this.recordArenaFitnessPoint(room);
+                newPoints.push(point);
 
-              room.arenaEngine.reset(
-                room.arenaMap,
-                room.weather,
-                room.arenaBrains,
-                room.arenaSubMode
-              );
+                const tr = room.training;
+                const roleAvgs = computeRoleAverageFitness(room.arenaEngine.soldiers);
+                if (tr.initialAvgFitness === null) {
+                  tr.initialAvgFitness = point.avgFitness;
+                  tr.initialBestFitness = point.bestFitness;
+                  tr.roleStartAvg = roleAvgs;
+                }
+                tr.lastAvgFitness = point.avgFitness;
+                tr.lastBestFitness = point.bestFitness;
+                tr.roleLastAvg = roleAvgs;
+                tr.squadWins[res.winnerTeam] = (tr.squadWins[res.winnerTeam] || 0) + 1;
+                tr.batchHistory.push(point);
+                if (tr.batchHistory.length > 250) tr.batchHistory.shift();
+
+                for (const sol of room.arenaEngine.soldiers) {
+                  tr.roleTotalKills[sol.role] += sol.kills;
+                  tr.roleTotalDamage[sol.role] += sol.damageDealt;
+                }
+
+                const evoInput = room.arenaEngine.soldiers.map((sol) => ({
+                  team: sol.team,
+                  role: sol.role,
+                  brain: sol.brain,
+                  fitness: sol.fitness,
+                }));
+                const evolved = evolveArenaSquads(
+                  evoInput,
+                  room.arenaBestFitnessRecord,
+                  room.arenaMutationRate,
+                  room.arenaRollingAvg
+                );
+                room.arenaBrains = evolved.nextBrains;
+                room.arenaMutationRate = evolved.nextMutationRate;
+                room.arenaBestFitnessRecord = evolved.bestFitness;
+                room.arenaRollingAvg = evolved.nextRollingAvg;
+                room.arenaGeneration += 1;
+                tr.completedRounds += 1;
+
+                if (tr.completedRounds % 10 === 0) {
+                  this.persistRoomEvolution(room);
+                }
+
+                if (tr.completedRounds >= tr.targetRounds) {
+                  this.completeTrainingBatch(room, false);
+                  batchCompleted = true;
+                  break;
+                }
+
+                room.arenaEngine.reset(
+                  room.arenaMap,
+                  room.weather,
+                  room.arenaBrains,
+                  room.arenaSubMode
+                );
+              }
             }
-          }
 
-          if (batchCompleted) {
-            continue;
-          }
-
-          if (newPoints.length > 0) {
-            room.lastActivityAt = Date.now();
-            this.broadcastToRoom(room, {
-              type: 'arena:training_progress',
-              trainingBatch: {
-                active: room.training.active,
-                targetRounds: room.training.targetRounds,
-                completedRounds: room.training.completedRounds,
-                startGeneration: room.training.startGeneration,
-              },
-              arenaGeneration: room.arenaGeneration,
-              arenaMutationRate: Math.round(room.arenaMutationRate * 100),
-              arenaBestFitnessRecord: Math.round(room.arenaBestFitnessRecord),
-              historyPoints: newPoints,
-            });
-          }
-        } else {
-          let winnerTeam: number | null = null;
-          let finishTimeMs = 0;
-          let mvpName = 'Soldado';
-
-          for (let s = 0; s < substeps; s++) {
-            const res = room.arenaEngine.step();
-            if (res.winnerTeam !== null) {
-              winnerTeam = res.winnerTeam;
-              finishTimeMs = res.finishTimeMs;
-              mvpName = res.mvpName;
-              break;
+            if (batchCompleted) {
+              continue;
             }
-          }
 
-          if (winnerTeam !== null) {
-            // Combate único siempre finaliza al concluir la ronda (sin bucle infinito oculto)
-            this.recordArenaFitnessPoint(room);
-            this.persistRoomEvolution(room);
-            this.handleMatchFinish(room, winnerTeam, finishTimeMs, mvpName);
-            room.autoResetAt = Date.now() + 12000;
-            continue;
-          }
-        }
-
-        if (room.tickCounter % 2 === 0) {
-          if (room.clients.size === 0) {
-            room.arenaEngine.pendingEvents.length = 0;
+            if (newPoints.length > 0) {
+              room.lastActivityAt = Date.now();
+              this.broadcastToRoom(room, {
+                type: 'arena:training_progress',
+                trainingBatch: {
+                  active: room.training.active,
+                  targetRounds: room.training.targetRounds,
+                  completedRounds: room.training.completedRounds,
+                  startGeneration: room.training.startGeneration,
+                },
+                arenaGeneration: room.arenaGeneration,
+                arenaMutationRate: Math.round(room.arenaMutationRate * 100),
+                arenaBestFitnessRecord: Math.round(room.arenaBestFitnessRecord),
+                historyPoints: newPoints,
+              });
+            }
           } else {
-            const compactSoldiers = room.arenaEngine.soldiers.map((s) => {
-              const throwing = s.throwTimer > 0;
-              const flags =
-                (s.alive ? 1 : 0) |
-                (s.firingTimer > 0 ? 2 : 0) |
-                (s.meleeTimer > 0 ? 4 : 0) |
-                (s.healTimer > 0 ? 8 : 0) |
-                (s.inCover ? 16 : 0) |
-                (s.aiming ? 32 : 0) |
-                (s.crouching ? 64 : 0) |
-                (s.jumping ? 128 : 0) |
-                (s.reloading ? 256 : 0) |
-                (s.stunTimer > 0 ? 512 : 0) |
-                (throwing ? 1024 : 0);
-              return [
-                s.id,
-                s.team,
-                ROLE_TO_IDX[s.role],
-                Math.round(s.x * 10) / 10,
-                Math.round(s.y * 10) / 10,
-                Math.round(s.angle * 1000) / 1000,
-                Math.max(0, Math.round(s.hp)),
-                s.maxHp,
-                flags,
-                s.kills,
-                Math.round(s.damageDealt),
-                Math.round(s.rays[0] * 100) / 100,
-                Math.round(s.rays[1] * 100) / 100,
-                Math.round(s.rays[2] * 100) / 100,
-                Math.round(s.rays[3] * 100) / 100,
-                s.ammo,
-                s.maxAmmo,
-                s.grenadeQueue.length,
-                Math.round(s.z * 10) / 10,
-                s.streak,
-                Math.round(s.fitness),
-                s.aiState,
-                s.aiPath && s.aiPath.length > 0
-                  ? s.aiPath.slice(0, 5).flatMap((pt) => [Math.round(pt.x), Math.round(pt.y)])
-                  : [],
-                Math.round(s.vx * 10) / 10,
-                Math.round(s.vy * 10) / 10,
-              ];
-            });
+            let winnerTeam: number | null = null;
+            let finishTimeMs = 0;
+            let mvpName = 'Soldado';
 
-            const compactProj = room.arenaEngine.projectiles.map((p) => [
-              p.id,
-              p.team,
-              PROJ_TO_IDX[p.kind],
-              Math.round(p.x * 10) / 10,
-              Math.round(p.y * 10) / 10,
-              Math.round(p.vx),
-              Math.round(p.vy),
-              p.kind === 'grenade' ? Math.round(p.fuse * 100) / 100 : 0,
-              p.grenadeType ? GRENADE_TO_IDX[p.grenadeType] : 0,
-              Math.round(p.z * 10) / 10,
-              Math.round(p.vz),
-            ]);
+            for (let s = 0; s < substeps; s++) {
+              const res = room.arenaEngine.step();
+              if (res.winnerTeam !== null) {
+                winnerTeam = res.winnerTeam;
+                finishTimeMs = res.finishTimeMs;
+                mvpName = res.mvpName;
+                break;
+              }
+            }
 
-            const compactSmoke = room.arenaEngine.smokeClouds.map((sm) => [
-              sm.id,
-              Math.round(sm.x),
-              Math.round(sm.y),
-              Math.round(sm.radius),
-              Math.round(sm.ttl * 10) / 10,
-              sm.team,
-            ]);
-
-            const compactDrones = room.arenaEngine.drones.map((dr) => [
-              dr.id,
-              dr.ownerId,
-              dr.team,
-              DRONE_TO_IDX[dr.kind],
-              Math.round(dr.x * 10) / 10,
-              Math.round(dr.y * 10) / 10,
-              Math.round(dr.z),
-              Math.round(dr.angle * 1000) / 1000,
-              Math.max(0, Math.round(dr.hp)),
-              dr.maxHp,
-              (dr.stunTimer > 0 ? 1 : 0) | (dr.firingTimer > 0 ? 2 : 0),
-            ]);
-
-            const compactAirstrikes = room.arenaEngine.airstrikes.map((as) => [
-              as.id,
-              as.ownerId,
-              as.team,
-              Math.round(as.startX),
-              Math.round(as.startY),
-              Math.round(as.endX),
-              Math.round(as.endY),
-              Math.round(as.radius),
-              as.phase === 'warning' ? 0 : 1,
-              Math.round(Math.max(0, Math.min(1, 1 - as.timer / Math.max(0.01, as.duration))) * 100) / 100,
-            ]);
-
-            const destroyedObstacles = room.arenaEngine.getDestroyedObstacleIds();
-
-            const drainedEvents = room.arenaEngine.drainEvents().map((e) => [
-              e.seq,
-              e.timeMs,
-              EV_TO_IDX[e.kind],
-              Math.round(e.x),
-              Math.round(e.y),
-              e.team,
-              Math.round(e.radius),
-              e.actorId,
-              e.targetId,
-              e.weapon ? WEAPON_TO_IDX[e.weapon] : 0,
-            ]);
-
-            this.broadcastToRoom(room, {
-              type: 'arena:frame',
-              gen: room.arenaGeneration,
-              t: Math.round(room.arenaEngine.elapsedTime * 1000),
-              mut: Math.round(room.arenaMutationRate * 100),
-              zr: Math.round(room.arenaEngine.zoneRadius),
-              s: compactSoldiers,
-              p: compactProj,
-              sm: compactSmoke,
-              dr: compactDrones,
-              as: compactAirstrikes,
-              do: destroyedObstacles,
-              ev: drainedEvents,
-            });
+            if (winnerTeam !== null) {
+              // Combate único siempre finaliza al concluir la ronda (sin bucle infinito oculto)
+              this.recordArenaFitnessPoint(room);
+              this.persistRoomEvolution(room);
+              this.handleMatchFinish(room, winnerTeam, finishTimeMs, mvpName);
+              room.autoResetAt = Date.now() + 12000;
+              continue;
+            }
           }
+
+          if (room.tickCounter % 2 === 0) {
+            if (room.clients.size === 0) {
+              room.arenaEngine.pendingEvents.length = 0;
+            } else {
+              const compactSoldiers = room.arenaEngine.soldiers.map((s) => {
+                const throwing = s.throwTimer > 0;
+                const flags =
+                  (s.alive ? 1 : 0) |
+                  (s.firingTimer > 0 ? 2 : 0) |
+                  (s.meleeTimer > 0 ? 4 : 0) |
+                  (s.healTimer > 0 ? 8 : 0) |
+                  (s.inCover ? 16 : 0) |
+                  (s.aiming ? 32 : 0) |
+                  (s.crouching ? 64 : 0) |
+                  (s.jumping ? 128 : 0) |
+                  (s.reloading ? 256 : 0) |
+                  (s.stunTimer > 0 ? 512 : 0) |
+                  (throwing ? 1024 : 0);
+                return [
+                  s.id,
+                  s.team,
+                  ROLE_TO_IDX[s.role],
+                  Math.round(s.x * 10) / 10,
+                  Math.round(s.y * 10) / 10,
+                  Math.round(s.angle * 1000) / 1000,
+                  Math.max(0, Math.round(s.hp)),
+                  s.maxHp,
+                  flags,
+                  s.kills,
+                  Math.round(s.damageDealt),
+                  Math.round(s.rays[0] * 100) / 100,
+                  Math.round(s.rays[1] * 100) / 100,
+                  Math.round(s.rays[2] * 100) / 100,
+                  Math.round(s.rays[3] * 100) / 100,
+                  s.ammo,
+                  s.maxAmmo,
+                  s.grenadeQueue.length,
+                  Math.round(s.z * 10) / 10,
+                  s.streak,
+                  Math.round(s.fitness),
+                  s.aiState,
+                  s.aiPath && s.aiPath.length > 0
+                    ? s.aiPath.slice(0, 5).flatMap((pt) => [Math.round(pt.x), Math.round(pt.y)])
+                    : [],
+                  Math.round(s.vx * 10) / 10,
+                  Math.round(s.vy * 10) / 10,
+                ];
+              });
+
+              const compactProj = room.arenaEngine.projectiles.map((p) => [
+                p.id,
+                p.team,
+                PROJ_TO_IDX[p.kind],
+                Math.round(p.x * 10) / 10,
+                Math.round(p.y * 10) / 10,
+                Math.round(p.vx),
+                Math.round(p.vy),
+                p.kind === 'grenade' ? Math.round(p.fuse * 100) / 100 : 0,
+                p.grenadeType ? GRENADE_TO_IDX[p.grenadeType] : 0,
+                Math.round(p.z * 10) / 10,
+                Math.round(p.vz),
+              ]);
+
+              const compactSmoke = room.arenaEngine.smokeClouds.map((sm) => [
+                sm.id,
+                Math.round(sm.x),
+                Math.round(sm.y),
+                Math.round(sm.radius),
+                Math.round(sm.ttl * 10) / 10,
+                sm.team,
+              ]);
+
+              const compactDrones = room.arenaEngine.drones.map((dr) => [
+                dr.id,
+                dr.ownerId,
+                dr.team,
+                DRONE_TO_IDX[dr.kind],
+                Math.round(dr.x * 10) / 10,
+                Math.round(dr.y * 10) / 10,
+                Math.round(dr.z),
+                Math.round(dr.angle * 1000) / 1000,
+                Math.max(0, Math.round(dr.hp)),
+                dr.maxHp,
+                (dr.stunTimer > 0 ? 1 : 0) | (dr.firingTimer > 0 ? 2 : 0),
+              ]);
+
+              const compactAirstrikes = room.arenaEngine.airstrikes.map((as) => [
+                as.id,
+                as.ownerId,
+                as.team,
+                Math.round(as.startX),
+                Math.round(as.startY),
+                Math.round(as.endX),
+                Math.round(as.endY),
+                Math.round(as.radius),
+                as.phase === 'warning' ? 0 : 1,
+                Math.round(Math.max(0, Math.min(1, 1 - as.timer / Math.max(0.01, as.duration))) * 100) / 100,
+              ]);
+
+              const destroyedObstacles = room.arenaEngine.getDestroyedObstacleIds();
+
+              const drainedEvents = room.arenaEngine.drainEvents().map((e) => [
+                e.seq,
+                e.timeMs,
+                EV_TO_IDX[e.kind],
+                Math.round(e.x),
+                Math.round(e.y),
+                e.team,
+                Math.round(e.radius),
+                e.actorId,
+                e.targetId,
+                e.weapon ? WEAPON_TO_IDX[e.weapon] : 0,
+              ]);
+
+              this.broadcastToRoom(room, {
+                type: 'arena:frame',
+                gen: room.arenaGeneration,
+                t: Math.round(room.arenaEngine.elapsedTime * 1000),
+                mut: Math.round(room.arenaMutationRate * 100),
+                zr: Math.round(room.arenaEngine.zoneRadius),
+                s: compactSoldiers,
+                p: compactProj,
+                sm: compactSmoke,
+                dr: compactDrones,
+                as: compactAirstrikes,
+                do: destroyedObstacles,
+                ev: drainedEvents,
+              });
+            }
+          }
+        } catch (err) {
+          console.error(`[RoomManager] Error en tick de sala ${room.roomCode}:`, err);
         }
       }
     }, 1000 / 60);

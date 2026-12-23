@@ -1342,12 +1342,29 @@ export const Arena3DCanvas: React.FC<Arena3DCanvasProps> = ({
 
         let st = soldierInterp.get(s.id);
         const respawned = st && !st.alive && s.alive;
-        if (!st || Math.hypot(tx - st.x, tz - st.z) > 6 || phaseRef.current === 'LOBBY') {
+        if (!st || Math.hypot(tx - st.x, tz - st.z) > 6) {
           if (st?.ragdoll) {
             resetRagdoll(rig, st);
           }
           st = createSoldierMotionState(tx, tz, s.angle, s.crouching, s.hp, s.alive);
           soldierInterp.set(s.id, st);
+        } else if (phaseRef.current === 'LOBBY') {
+          if (st.ragdoll) {
+            resetRagdoll(rig, st);
+          }
+          st.x = THREE.MathUtils.damp(st.x, tx, 22, dt);
+          st.z = THREE.MathUtils.damp(st.z, tz, 22, dt);
+          let lobbyDiff = s.angle - st.angle;
+          while (lobbyDiff > Math.PI) lobbyDiff -= Math.PI * 2;
+          while (lobbyDiff < -Math.PI) lobbyDiff += Math.PI * 2;
+          st.angle += lobbyDiff * (1 - Math.exp(-22 * dt));
+          st.speed = THREE.MathUtils.damp(st.speed, 0, 14, dt);
+          st.fwdSpeed = THREE.MathUtils.damp(st.fwdSpeed, 0, 14, dt);
+          st.strafeSpeed = THREE.MathUtils.damp(st.strafeSpeed, 0, 14, dt);
+          st.accelFwd = 0;
+          st.turnVel = THREE.MathUtils.damp(st.turnVel, 0, 14, dt);
+          st.prevHp = s.hp;
+          st.hitFlinch = 0;
         } else {
           if (respawned) {
             resetRagdoll(rig, st);
@@ -2115,18 +2132,6 @@ export const Arena3DCanvas: React.FC<Arena3DCanvasProps> = ({
           sp.mesh.position.y + sp.vy,
           sp.mesh.position.z + sp.vz
         );
-      }
-
-      for (let i = 0; i < expFlashLights.length; i++) {
-        const fl = expFlashLights[i];
-        if (fl.life <= 0) continue;
-        fl.life -= dt;
-        if (fl.life <= 0) {
-          fl.light.visible = false;
-          fl.light.intensity = 0;
-        } else {
-          fl.light.intensity = 28 * (fl.life / fl.maxLife);
-        }
       }
 
       for (let i = 0; i < expFlashLights.length; i++) {
