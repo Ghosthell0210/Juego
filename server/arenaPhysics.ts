@@ -728,7 +728,7 @@ export class ArenaPhysicsEngine {
       vx: Math.cos(gAng) * horizSpd,
       vy: Math.sin(gAng) * horizSpd,
       vz: initVz,
-      damage: grenadeType === 'frag' ? 56 : grenadeType === 'emp' ? 18 : 0,
+      damage: grenadeType === 'frag' ? 135 : grenadeType === 'emp' ? 18 : 0,
       distLeft: 999,
       fuse,
     });
@@ -1107,7 +1107,7 @@ export class ArenaPhysicsEngine {
       return;
     }
 
-    this.triggerExplosion(p.x, p.y, p.team, 108, p.damage, p.ownerId, 'frag');
+    this.triggerExplosion(p.x, p.y, p.team, 122, p.damage, p.ownerId, 'frag');
   }
 
   private triggerExplosion(
@@ -1122,25 +1122,38 @@ export class ArenaPhysicsEngine {
     this.pushEvent('explosion', ex, ey, team, radius, ownerId, -1, weapon);
     const owner = ownerId >= 0 ? this.soldiers[ownerId] : null;
     const isEnvironmentalBarrel = weapon === 'barrel';
+    const isFrag = weapon === 'frag';
+    const allowsFriendlyFire = isEnvironmentalBarrel || isFrag;
 
     for (let sIdx = 0; sIdx < this.soldiers.length; sIdx++) {
       const target = this.soldiers[sIdx];
       if (!target.alive) continue;
-      // Las granadas tácticas, drones y ataques aéreos no causan fuego amigo ni autobajas
-      if (!isEnvironmentalBarrel && target.team === team) continue;
+      // Las granadas frag y barriles aplican fuego amigo realista; drones, PEM y ataques aéreos no
+      if (!allowsFriendlyFire && target.team === team) continue;
       const d = Math.hypot(target.x - ex, target.y - ey);
       if (d <= radius) {
-        const falloff = Math.max(0.25, 1 - d / (radius + 10));
-        const airMitigation = (target.z - target.groundZ) > 8 ? 0.65 : 1.0;
+        // Muros y pilares altos intactos protegen de la onda frag; la cobertura baja no la detiene
+        if (isFrag && hasTallObstacleBlocking(ex, ey, target.x, target.y, this.map.obstacles)) {
+          continue;
+        }
+        const falloff = isFrag
+          ? d <= 52
+            ? 1.0
+            : Math.max(0.3, 1 - ((d - 52) / Math.max(1, radius - 52)) * 0.7)
+          : Math.max(0.25, 1 - d / (radius + 10));
+        const airMitigation = isFrag ? 1.0 : (target.z - target.groundZ) > 8 ? 0.65 : 1.0;
         const dmg = Math.round(damage * falloff * airMitigation);
-        const armorAbsorb = target.armor > 0 ? Math.min(target.armor * 0.4, Math.round(dmg * 0.35)) : 0;
+        const armorAbsorbFactor = isFrag ? 0.16 : 0.35;
+        const armorAbsorb =
+          target.armor > 0 ? Math.min(target.armor * 0.4, Math.round(dmg * armorAbsorbFactor)) : 0;
         target.armor = Math.max(0, target.armor - armorAbsorb);
-        const netDmg = Math.max(4, dmg - Math.round(armorAbsorb * 0.6));
+        const armorReductionMult = isFrag ? 0.4 : 0.6;
+        const netDmg = Math.max(4, dmg - Math.round(armorAbsorb * armorReductionMult));
         target.hp -= netDmg;
-        target.suppression = Math.min(100, target.suppression + 55 * falloff);
-        target.flinchTimer = Math.max(target.flinchTimer, 0.25);
-        if (falloff > 0.55) {
-          target.bleedRate = Math.min(6, target.bleedRate + 1.4);
+        target.suppression = Math.min(100, target.suppression + (isFrag ? 75 : 55) * falloff);
+        target.flinchTimer = Math.max(target.flinchTimer, isFrag ? 0.35 : 0.25);
+        if (falloff > (isFrag ? 0.42 : 0.55)) {
+          target.bleedRate = Math.min(6, target.bleedRate + (isFrag ? 2.2 : 1.4));
           target.wounds.torso = true;
         }
         // Onda expansiva física radial
@@ -1149,12 +1162,13 @@ export class ArenaPhysicsEngine {
         const bLen = Math.hypot(bx, by);
         const nx = bLen > 0.001 ? bx / bLen : Math.cos(target.angle + Math.PI);
         const ny = bLen > 0.001 ? by / bLen : Math.sin(target.angle + Math.PI);
-        const blastImpulse = (weapon === 'airstrike' ? 240 : 195) * falloff * (target.crouching ? 0.72 : 1.0);
+        const blastImpulse = (weapon === 'airstrike' ? 240 : isFrag ? 235 : 195) * falloff * (target.crouching ? 0.72 : 1.0);
         target.vx += nx * blastImpulse;
         target.vy += ny * blastImpulse;
         if (owner && target.team !== owner.team) owner.damageDealt += netDmg;
         if (target.hp <= 0) {
-          const forceLethal = weapon === 'airstrike' || weapon === 'barrel' || falloff > 0.72;
+          const forceLethal =
+            weapon === 'airstrike' || weapon === 'barrel' || (isFrag && d <= 52) || falloff > 0.72;
           this.handleDefeatOrDowned(owner, target, weapon, team, forceLethal);
         }
       }
@@ -2430,12 +2444,16 @@ export class ArenaPhysicsEngine {
         );
         if (!tallBlockAhead && hasLineOfSight(s.x, s.y, leadTx, leadTy, this.map.obstacles, [])) {
           let allyTooClose = false;
+          let fragAllyTooClose = false;
           for (let j = 0; j < this.soldiers.length; j++) {
             const ally = this.soldiers[j];
             if (!ally.alive || ally.team !== s.team) continue;
-            if (Math.hypot(ally.x - leadTx, ally.y - leadTy) < 88) {
+            const allyDist = Math.hypot(ally.x - leadTx, ally.y - leadTy);
+            if (allyDist < 130) {
+              fragAllyTooClose = true;
+            }
+            if (allyDist < 88) {
               allyTooClose = true;
-              break;
             }
           }
           let preferredType: GrenadeKind | undefined;
@@ -2457,7 +2475,7 @@ export class ArenaPhysicsEngine {
             s.grenadeQueue.includes('emp')
           ) {
             preferredType = 'emp';
-          } else if (!allyTooClose && s.grenadeQueue.includes('frag')) {
+          } else if (!fragAllyTooClose && s.grenadeQueue.includes('frag')) {
             preferredType = 'frag';
           }
           if (preferredType && this.startGrenadeWindup(s, leadTx, leadTy, preferredType)) {

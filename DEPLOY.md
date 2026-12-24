@@ -1,7 +1,7 @@
 # Despliegue del Servidor y Compilación del APK Nativo (GitHub Actions)
 
 ## 1. Arquitectura real
-- **Cliente Android 100% nativo (`android-native/`)**: Escrito en **Kotlin + Jetpack Compose + OkHttp + Canvas acelerado por hardware + SoundPool** (sin WebView ni Capacitor).
+- **Cliente Android 100% nativo (`android-native/`)**: Escrito en **Kotlin + Jetpack Compose + OkHttp + Canvas acelerado por hardware + AudioTrack** (sin WebView ni Capacitor).
 - **Servidor autoritativo (`server.ts`)**: Node.js + Express + WebSocket (`/ws`) a 60 Hz.
 - **Compilación**: Como el contenedor web no incluye Android SDK, el binario `.apk` real se compila automáticamente en **GitHub Actions** (`.github/workflows/android-native-apk.yml`).
 
@@ -63,3 +63,9 @@ En tu repositorio de GitHub → **Settings → Secrets and variables → Actions
 ## 6. Tráfico HTTP local vs HTTPS producción
 - En producción usa siempre `https://` (`wss://` automático para `/ws`).
 - El APK incluye configuración de red Android que permite tráfico `http://` únicamente para pruebas locales si lo escribes manualmente en **Ajustes de servidor** (`127.0.0.1`, `10.0.2.2`, redes locales).
+
+## 7. Estado real de paridad Web vs. APK Nativo
+- **Incluido en `android-native/`**: Conexión WebSocket en tiempo real como invitado, vista táctica 2D nativa con zoom/paneo y toque para enfocar, puertas CQB, escudos balísticos, linternas, humo, drones, desplegables, ataques aéreos, audio procedural básico, cambio de sala/mapa/clima, apuestas por escuadrón, bono diario, velocidades `1x/2x/4x`, diálogo de ganador y ajustes editables de servidor con prueba `/api/health`.
+- **Pendiente de portar (solo en web `src/` por ahora)**: Vista 3D (`Arena3DCanvas`/Three.js y cámara POV de casco), inicio de sesión con Google/Firebase (`AuthModal`), historial de rondas (`HistoryModal`), registro de combate detallado (`CombatLog`), tabla de clasificación completa (`ArenaLeaderboard`), gráficas de evolución neuronal (`FitnessTrendChart`), informe y modo entrenamiento turbo (`TrainingReportModal` / `ModeSelectScreen` / velocidades `25x–100x`) y reproducción de los clips WAV/MP3 grabados en `public/audio/`.
+- **Estado de compilación**: La generación del binario `.apk` **no** se ha ejecutado todavía en GitHub Actions ni en este entorno (sin Android SDK); tras corregir la caché del workflow para usar `bun.lock` en lugar de `npm`, el siguiente paso es subir a GitHub y verificar el primer run real de `Build Native Android APK`.
+

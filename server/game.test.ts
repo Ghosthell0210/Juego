@@ -392,32 +392,43 @@ test('RoomManager stops training batch strictly at targetRounds and single train
   }
 });
 
-test('ArenaPhysicsEngine killstreaks deploy recon/hunter drones and airstrikes, EMP stuns drones, and frags spare squadmates', () => {
+test('ArenaPhysicsEngine killstreaks deploy recon/hunter drones and airstrikes, EMP stuns drones, and frags deal realistic friendly fire', () => {
   const map = generateArenaMap('bunker', 4201);
-  const engine = new ArenaPhysicsEngine(map, 'dry', undefined, 'training');
+  const ffEngine = new ArenaPhysicsEngine(generateArenaMap('bunker', 4201), 'dry', undefined, 'training');
+  const ffHero = ffEngine.soldiers[0];
+  const ffMate = ffEngine.soldiers[1];
+  for (const s of ffEngine.soldiers) {
+    if (s.id !== ffHero.id && s.id !== ffMate.id) s.alive = false;
+  }
+  ffHero.x = 300;
+  ffHero.y = 300;
+  ffMate.x = 310;
+  ffMate.y = 300;
+  const fragOk = ffEngine.throwGrenade(ffHero, 305, 300, 'frag');
+  assert.equal(fragOk, 'frag');
+  const thrownProj = ffEngine.projectiles.find((p) => p.kind === 'grenade' && p.grenadeType === 'frag');
+  assert.ok(thrownProj, 'throwGrenade should spawn a frag projectile');
+  assert.equal(thrownProj.damage, 135, 'frag base damage should be 135');
+  thrownProj.x = 305;
+  thrownProj.y = 300;
+  thrownProj.z = 0;
+  thrownProj.vx = 0;
+  thrownProj.vy = 0;
+  thrownProj.vz = 0;
+  thrownProj.fuse = 0.01;
+  ffEngine.step();
+  assert.equal(ffMate.alive, false, 'close friendly frag should eliminate squadmate');
+  assert.equal(ffHero.alive, false, 'close friendly frag should self-eliminate thrower');
+  assert.equal(ffHero.kills, 0, 'friendly fire / self-kill must not award kills');
+  assert.equal(ffHero.streak, 0, 'friendly fire / self-kill must not increment streak');
 
+  const engine = new ArenaPhysicsEngine(map, 'dry', undefined, 'training');
   const hero = engine.soldiers[0];
-  const teammate = engine.soldiers[1];
   const enemy0 = engine.soldiers[5];
   const enemy1 = engine.soldiers[6];
   const enemy2 = engine.soldiers[7];
   const enemy3 = engine.soldiers[8];
   const enemy4 = engine.soldiers[9];
-
-  // 1. Frag grenade thrown by team 0 must NOT damage/kill squadmate or thrower
-  hero.x = 300;
-  hero.y = 300;
-  teammate.x = 310;
-  teammate.y = 300;
-  const teammateHpBefore = teammate.hp;
-  const heroHpBefore = hero.hp;
-  const fragOk = engine.throwGrenade(hero, 305, 300, 'frag');
-  assert.equal(fragOk, 'frag');
-  for (let t = 0; t < 75; t++) {
-    engine.step();
-  }
-  assert.equal(teammate.hp, teammateHpBefore, 'friendly frag should not hurt teammate');
-  assert.equal(hero.hp, heroHpBefore, 'friendly frag should not self-damage thrower');
   engine.drainEvents();
 
   // 2. Killstreak 2 -> recon drone, Killstreak 3 -> hunter drone, Killstreak 4 -> airstrike
@@ -2319,3 +2330,144 @@ test('server CORS allowlist permits native clients without Origin and allowliste
   assert.equal(isOriginAllowed('https://play.evorace.gg', allowlist), true);
   assert.equal(isOriginAllowed('https://evil.example.net', allowlist), false);
 });
+
+test('Frag grenades deal lethal inner-core damage through armor, block behind tall walls/pillars, and penetrate low cover', () => {
+  const baseMap = generateArenaMap('bunker', 4201);
+  const testMap = {
+    ...baseMap,
+    elevationZones: [],
+    doors: [],
+    obstacles: [
+      {
+        id: 1,
+        kind: 'wall' as const,
+        x: 520,
+        y: 350,
+        w: 24,
+        h: 120,
+        hp: 400,
+        maxHp: 400,
+        destroyed: false,
+      },
+      {
+        id: 2,
+        kind: 'pillar' as const,
+        x: 520,
+        y: 520,
+        w: 26,
+        h: 26,
+        hp: 400,
+        maxHp: 400,
+        destroyed: false,
+      },
+      {
+        id: 3,
+        kind: 'cover' as const,
+        x: 520,
+        y: 620,
+        w: 24,
+        h: 80,
+        hp: 150,
+        maxHp: 150,
+        destroyed: false,
+      },
+    ],
+  };
+
+  const engine = new ArenaPhysicsEngine(testMap, 'dry', undefined, 'training');
+  const thrower = engine.soldiers[0];
+  const openTarget = engine.soldiers[5];
+  const wallTarget = engine.soldiers[6];
+  const pillarTarget = engine.soldiers[7];
+  const lowCoverTarget = engine.soldiers[8];
+  const allyAtRange = engine.soldiers[1];
+
+  for (const s of engine.soldiers) {
+    if (![thrower.id, openTarget.id, wallTarget.id, pillarTarget.id, lowCoverTarget.id, allyAtRange.id].includes(s.id)) {
+      s.alive = false;
+    }
+  }
+
+  // Keep thrower safely distant
+  thrower.x = 180;
+  thrower.y = 180;
+  allyAtRange.x = 490;
+  allyAtRange.y = 280;
+  allyAtRange.hp = 100;
+  allyAtRange.armor = 0;
+
+  // 1. Open target inside inner lethal core (d = 35 <= 52) with full HP + armor must die outright (not downed)
+  openTarget.x = 500;
+  openTarget.y = 215;
+  openTarget.hp = 100;
+  openTarget.maxHp = 100;
+  openTarget.armor = 60;
+  openTarget.vx = 0;
+  openTarget.vy = 0;
+
+  // 2. Target shielded by tall wall at x=520..544 from blast at x=495,y=400
+  wallTarget.x = 560;
+  wallTarget.y = 400;
+  wallTarget.hp = 100;
+  wallTarget.armor = 0;
+  wallTarget.vx = 0;
+  wallTarget.vy = 0;
+  wallTarget.stunTimer = 0.5;
+
+  // 3. Target shielded by tall pillar at x=520..546,y=520..546 from blast at x=495,y=533
+  pillarTarget.x = 560;
+  pillarTarget.y = 533;
+  pillarTarget.hp = 100;
+  pillarTarget.armor = 0;
+  pillarTarget.vx = 0;
+  pillarTarget.vy = 0;
+  pillarTarget.stunTimer = 0.5;
+
+  // 4. Target behind low cover at x=520..544,y=620..700 from blast at x=505,y=660 (d = 40 <= 52)
+  lowCoverTarget.x = 545;
+  lowCoverTarget.y = 660;
+  lowCoverTarget.hp = 100;
+  lowCoverTarget.maxHp = 100;
+  lowCoverTarget.armor = 60;
+
+  // Inject simultaneous frag detonations (using real 135 dmg from throwGrenade value)
+  const spawnFrag = (id: number, x: number, y: number) => {
+    engine.projectiles.push({
+      id,
+      ownerId: thrower.id,
+      team: thrower.team,
+      kind: 'grenade',
+      grenadeType: 'frag',
+      weapon: 'frag',
+      x,
+      y,
+      z: 0,
+      vx: 0,
+      vy: 0,
+      vz: 0,
+      damage: 135,
+      distLeft: 999,
+      fuse: 0.01,
+    });
+  };
+  spawnFrag(99001, 500, 180); // kills openTarget (d=35) and spares allyAtRange (d=100.5 -> takes damage)
+  spawnFrag(99002, 495, 400); // blocked by wall for wallTarget
+  spawnFrag(99003, 495, 533); // blocked by pillar for pillarTarget
+  spawnFrag(99004, 505, 660); // NOT blocked by low cover for lowCoverTarget
+
+  engine.step();
+
+  assert.equal(openTarget.alive, false, 'full-HP armored enemy inside 52px core must die immediately');
+  assert.equal(openTarget.downed, false, 'core frag kill must be direct lethal, not downed');
+  assert.ok(allyAtRange.hp < 100, 'ally inside frag blast radius (100px) must take friendly-fire damage');
+  assert.equal(wallTarget.hp, 100, 'tall wall must protect operator from frag damage');
+  assert.equal(wallTarget.suppression, 0, 'tall wall must protect operator from frag suppression');
+  assert.equal(wallTarget.bleedRate, 0, 'tall wall must protect operator from frag shrapnel bleed');
+  assert.ok(wallTarget.vx < 80, `tall wall must prevent frag blast knockback (~195), got vx=${wallTarget.vx.toFixed(1)}`);
+  assert.equal(pillarTarget.hp, 100, 'tall pillar must protect operator from frag damage');
+  assert.equal(pillarTarget.suppression, 0, 'tall pillar must protect operator from frag suppression');
+  assert.equal(pillarTarget.bleedRate, 0, 'tall pillar must protect operator from frag shrapnel bleed');
+  assert.ok(pillarTarget.vx < 80, `tall pillar must prevent frag blast knockback (~195), got vx=${pillarTarget.vx.toFixed(1)}`);
+  assert.equal(lowCoverTarget.alive, false, 'low cover must NOT shield operator from lethal frag blast');
+});
+
