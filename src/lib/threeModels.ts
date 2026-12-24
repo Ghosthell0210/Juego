@@ -644,6 +644,7 @@ export interface SoldierRig3D {
   intentSprite: THREE.Sprite;
   lastIntentText: string;
   flashlightCone: THREE.Mesh | null;
+  shieldGroup: THREE.Group;
   hitbox: THREE.Mesh;
   aliveMats: { mat: THREE.MeshStandardMaterial; baseColor: number }[];
 }
@@ -1900,25 +1901,60 @@ export function createSoldier3D(
   muzzleFlash.visible = false;
   weaponPivot.add(muzzleFlash);
 
-  // Optional weapon-mounted flashlight cone in wet/night storm
-  let flashlightCone: THREE.Mesh | null = null;
-  if (isWet) {
-    const coneGeo = new THREE.ConeGeometry(1.35, 6.4, 16, 1, true);
-    coneGeo.rotateZ(Math.PI / 2);
-    coneGeo.translate(3.2, 0, 0);
-    flashlightCone = new THREE.Mesh(
-      coneGeo,
-      new THREE.MeshBasicMaterial({
-        color: 0xe0f2fe,
-        transparent: true,
-        opacity: 0.08,
-        depthWrite: false,
-        side: THREE.DoubleSide,
-      })
-    );
-    flashlightCone.position.set(muzX - 0.1, muzY, -0.04);
-    weaponPivot.add(flashlightCone);
-  }
+  // Weapon-mounted flashlight cone (toggled dynamically in dark interiors & wet/night storm)
+  const coneGeo = new THREE.ConeGeometry(1.25, 6.0, 14, 1, true);
+  coneGeo.rotateZ(Math.PI / 2);
+  coneGeo.translate(3.0, 0, 0);
+  const flashlightCone = new THREE.Mesh(
+    coneGeo,
+    new THREE.MeshBasicMaterial({
+      color: 0xe0f2fe,
+      transparent: true,
+      opacity: isWet ? 0.085 : 0.058,
+      depthWrite: false,
+      side: THREE.DoubleSide,
+    })
+  );
+  flashlightCone.position.set(muzX - 0.1, muzY, -0.04);
+  flashlightCone.visible = isWet;
+  weaponPivot.add(flashlightCone);
+
+  // CQB Ballistic Shield assembly (AR500 steel plate + armored viewport glass strip)
+  const shieldGroup = new THREE.Group();
+  const shieldPlateMat = new THREE.MeshStandardMaterial({
+    color: 0x1e293b,
+    roughness: 0.42,
+    metalness: 0.62,
+  });
+  const shieldPlate = new THREE.Mesh(new THREE.BoxGeometry(0.06, 1.18, 0.72), shieldPlateMat);
+  shieldPlate.castShadow = true;
+  shieldPlate.receiveShadow = true;
+  const shieldVisor = new THREE.Mesh(
+    new THREE.BoxGeometry(0.072, 0.16, 0.42),
+    new THREE.MeshStandardMaterial({
+      color: 0x7dd3fc,
+      roughness: 0.14,
+      metalness: 0.25,
+      transparent: true,
+      opacity: 0.68,
+    })
+  );
+  shieldVisor.position.set(0.005, 0.34, 0);
+  const shieldTrimTop = new THREE.Mesh(
+    new THREE.BoxGeometry(0.075, 0.035, 0.64),
+    new THREE.MeshStandardMaterial({
+      color: squadColorHex,
+      emissive: squadColorHex,
+      emissiveIntensity: 0.22,
+      roughness: 0.45,
+      metalness: 0.2,
+    })
+  );
+  shieldTrimTop.position.set(0.006, 0.54, 0);
+  shieldGroup.add(shieldPlate, shieldVisor, shieldTrimTop);
+  shieldGroup.position.set(0.56, 0.14, 0.12);
+  shieldGroup.visible = role === 'cqb';
+  torsoPivot.add(shieldGroup);
 
   // Floating HP bar + Unit Tag billboard above helmet (compact for close-up camera clarity)
   const hpBarGroup = new THREE.Group();
@@ -1997,6 +2033,7 @@ export function createSoldier3D(
     intentSprite,
     lastIntentText: 'Avance',
     flashlightCone,
+    shieldGroup,
     hitbox,
     aliveMats,
   };

@@ -8,6 +8,7 @@ import {
   ArenaEventSnapshot,
   ArenaMapData,
   DeployableSnapshot,
+  DoorSnapshot,
   DroneSnapshot,
   GraphicsQualitySetting,
   GraphicsQualityTier,
@@ -75,6 +76,7 @@ interface Arena3DCanvasProps {
   smokeCloudsRef: React.MutableRefObject<SmokeCloudSnapshot[]>;
   dronesRef: React.MutableRefObject<DroneSnapshot[]>;
   deployablesRef?: React.MutableRefObject<DeployableSnapshot[]>;
+  doorsRef?: React.MutableRefObject<DoorSnapshot[]>;
   airstrikesRef: React.MutableRefObject<AirstrikeSnapshot[]>;
   destroyedObstaclesRef: React.MutableRefObject<number[]>;
   arenaEventsRef: React.MutableRefObject<ArenaEventSnapshot[]>;
@@ -89,8 +91,8 @@ interface Arena3DCanvasProps {
   onResolvedQuality?: (tier: GraphicsQualityTier) => void;
 }
 
-type ArenaCameraView3D = 'orbit' | 'follow' | 'action' | 'tactical';
-const CAMERA_MODE_ORDER: ArenaCameraView3D[] = ['orbit', 'follow', 'action', 'tactical'];
+type ArenaCameraView3D = 'orbit' | 'follow' | 'helmet' | 'action' | 'tactical';
+const CAMERA_MODE_ORDER: ArenaCameraView3D[] = ['orbit', 'follow', 'helmet', 'action', 'tactical'];
 
 interface PulseEffect3D {
   mesh: THREE.Mesh;
@@ -197,6 +199,7 @@ export const Arena3DCanvas: React.FC<Arena3DCanvasProps> = ({
   smokeCloudsRef,
   dronesRef,
   deployablesRef,
+  doorsRef,
   airstrikesRef,
   destroyedObstaclesRef,
   arenaEventsRef,
@@ -893,6 +896,105 @@ export const Arena3DCanvas: React.FC<Arena3DCanvasProps> = ({
       });
     }
 
+    // Hinged CQB 3D doors
+    const doorRigs = new Map<
+      number,
+      {
+        pivot: THREE.Group;
+        leaf: THREE.Mesh;
+        splinter: THREE.Mesh;
+        baseAngle: number;
+        swingDir: 1 | -1;
+        curOpenAngle: number;
+      }
+    >();
+    const woodDoorMat = new THREE.MeshStandardMaterial({
+      color: 0x92400e,
+      roughness: 0.78,
+      metalness: 0.08,
+    });
+    const steelDoorMat = new THREE.MeshStandardMaterial({
+      color: 0x475569,
+      roughness: 0.44,
+      metalness: 0.68,
+    });
+    const doorTrimMat = new THREE.MeshStandardMaterial({
+      color: 0x1e293b,
+      roughness: 0.55,
+      metalness: 0.5,
+    });
+    for (const d of arenaMap.doors ?? []) {
+      const len = d.length * WORLD_SCALE;
+      const h = 2.45;
+      const pivot = new THREE.Group();
+      pivot.position.set(
+        to3DX(d.x, arenaMap.width),
+        d.elevation * WORLD_SCALE,
+        to3DZ(d.y, arenaMap.height)
+      );
+      pivot.rotation.y = -d.baseAngle;
+
+      const leaf = new THREE.Mesh(
+        new THREE.BoxGeometry(len, h, 0.14),
+        d.material === 'steel' ? steelDoorMat : woodDoorMat
+      );
+      leaf.position.set(len * 0.5, h * 0.5, 0);
+      leaf.castShadow = true;
+      leaf.receiveShadow = true;
+
+      const handle = new THREE.Mesh(new THREE.BoxGeometry(0.18, 0.06, 0.24), doorTrimMat);
+      handle.position.set(len * 0.85, 1.05, 0);
+      leaf.add(handle);
+
+      const splinter = new THREE.Mesh(
+        new THREE.BoxGeometry(len * 0.28, h * 0.75, 0.12),
+        d.material === 'steel' ? steelDoorMat : woodDoorMat
+      );
+      splinter.position.set(len * 0.14, h * 0.37, 0);
+      splinter.rotation.z = 0.22;
+      splinter.visible = false;
+
+      pivot.add(leaf, splinter);
+      scene.add(pivot);
+      doorRigs.set(d.id, {
+        pivot,
+        leaf,
+        splinter,
+        baseAngle: d.baseAngle,
+        swingDir: d.swingDir,
+        curOpenAngle: d.openAngle,
+      });
+    }
+
+    // Interior CQB roof slabs (auto-cutaway in overhead/orbit, solid in Helmet POV)
+    const roofMaterials: THREE.MeshStandardMaterial[] = [];
+    for (const rz of arenaMap.roofZones ?? []) {
+      const rw = rz.w * WORLD_SCALE;
+      const rd = rz.h * WORLD_SCALE;
+      const rh = Math.max(3.6, rz.height * WORLD_SCALE);
+      const rMat = new THREE.MeshStandardMaterial({
+        color:
+          rz.material === 'cyber'
+            ? 0x0f172a
+            : rz.material === 'metal'
+              ? 0x1e293b
+              : 0x262930,
+        roughness: 0.86,
+        metalness: rz.material === 'metal' || rz.material === 'cyber' ? 0.35 : 0.06,
+        transparent: true,
+        opacity: 0.08,
+        depthWrite: false,
+      });
+      roofMaterials.push(rMat);
+      const roof = new THREE.Mesh(new THREE.BoxGeometry(rw, 0.22, rd), rMat);
+      roof.position.set(
+        to3DX(rz.x + rz.w * 0.5, arenaMap.width),
+        rh,
+        to3DZ(rz.y + rz.h * 0.5, arenaMap.height)
+      );
+      scene.add(roof);
+    }
+
     // Sudden Death closing zone barrier cylinder + ground ring
     const zoneWallMat = new THREE.MeshBasicMaterial({
       color: 0xf43f5e,
@@ -1501,10 +1603,16 @@ export const Arena3DCanvas: React.FC<Arena3DCanvasProps> = ({
 
           rig.focusRing.visible = s.id === focusedIdRef.current;
           rig.healRing.visible = Boolean(s.healing || s.downed || (s.bleedRate ?? 0) > 0);
-          if (rig.flashlightCone) rig.flashlightCone.visible = !s.downed;
+          rig.shieldGroup.visible = Boolean(s.hasShield && (s.shieldHp ?? 0) > 0 && !s.downed);
+          if (rig.flashlightCone) {
+            rig.flashlightCone.visible = Boolean(!s.downed && (s.lightOn || isWet));
+          }
+          const isFocusedHelmet =
+            camModeRef.current === 'helmet' && s.id === focusedIdRef.current && s.alive;
+          rig.headGroup.visible = !isFocusedHelmet;
           const camDist = camera.position.distanceTo(rig.root.position);
           const hideNearFollow =
-            camModeRef.current === 'follow' &&
+            (camModeRef.current === 'follow' || camModeRef.current === 'helmet') &&
             (s.id === focusedIdRef.current || camDist < 7.0);
           rig.hpBarGroup.visible = !hideNearFollow;
           if (!hideNearFollow) {
@@ -1593,6 +1701,8 @@ export const Arena3DCanvas: React.FC<Arena3DCanvasProps> = ({
           rig.stunRing.visible = false;
           rig.focusRing.visible = false;
           rig.healRing.visible = false;
+          rig.shieldGroup.visible = false;
+          rig.headGroup.visible = true;
           if (rig.flashlightCone) rig.flashlightCone.visible = false;
           rig.hpBarGroup.visible = false;
           rig.intentSprite.visible = false;
@@ -1948,10 +2058,17 @@ export const Arena3DCanvas: React.FC<Arena3DCanvasProps> = ({
             );
             continue;
           }
-          if (ev.kind === 'destroy') {
+          if (ev.kind === 'destroy' || ev.kind === 'door_breach') {
             emitSparks(ex, evFloorY + 0.9, ez, 0, 0, Math.max(4, Math.round(10 * quality.particleScale)));
             const distC = Math.hypot(camera.position.x - ex, camera.position.z - ez);
             camTrauma = Math.min(1, camTrauma + Math.max(0.08, 0.32 * (1 - Math.min(1, distC / 55))));
+            continue;
+          }
+          if (ev.kind === 'shield_block') {
+            emitSparks(ex, evFloorY + 1.15, ez, (Math.random() - 0.5) * 3.0, (Math.random() - 0.5) * 3.0, 5);
+            if (ev.targetId === focusedIdRef.current && (camModeRef.current === 'helmet' || camModeRef.current === 'follow')) {
+              camTrauma = Math.min(1, camTrauma + 0.14);
+            }
             continue;
           }
 
@@ -2321,6 +2438,25 @@ export const Arena3DCanvas: React.FC<Arena3DCanvasProps> = ({
         attr.needsUpdate = true;
       }
 
+      // Sync dynamic CQB doors and interior roof cutaway opacity
+      const liveDoors = doorsRef?.current ?? [];
+      for (let i = 0; i < liveDoors.length; i++) {
+        const ds = liveDoors[i];
+        const dr = doorRigs.get(ds.id);
+        if (!dr) continue;
+        dr.curOpenAngle = THREE.MathUtils.damp(dr.curOpenAngle, ds.openAngle, 12, dt);
+        const breached = ds.state === 'breached';
+        dr.leaf.visible = !breached;
+        dr.splinter.visible = breached;
+        dr.pivot.rotation.y = -(dr.baseAngle + dr.swingDir * dr.curOpenAngle * (Math.PI * 0.56));
+      }
+      const targetRoofOpacity = camModeRef.current === 'helmet' ? 0.92 : 0.06;
+      for (let i = 0; i < roofMaterials.length; i++) {
+        const rm = roofMaterials[i];
+        rm.opacity = THREE.MathUtils.damp(rm.opacity, targetRoofOpacity, 8, dt);
+        rm.visible = rm.opacity > 0.025;
+      }
+
       // Tactical Multi-Mode Camera System + Spring-Arm Obstacle Avoidance + Trauma Shake
       camTrauma = Math.max(0, camTrauma - dt * 1.85);
       const mode = camModeRef.current;
@@ -2328,7 +2464,26 @@ export const Arena3DCanvas: React.FC<Arena3DCanvasProps> = ({
       prevCamMode = mode;
       let targetFov = 50;
 
-      if (mode === 'follow') {
+      if (mode === 'helmet') {
+        const target = raySoldier || soldiers.find((sol) => sol.alive) || soldiers[0];
+        if (target) {
+          const st = soldierInterp.get(target.id);
+          const cx = st ? st.x : to3DX(target.x, arenaMap.width);
+          const cz = st ? st.z : to3DZ(target.y, arenaMap.height);
+          const cyBase = getClientMapElevationAt(arenaMap, target.x, target.y) * WORLD_SCALE;
+          const ang = st ? st.angle : target.angle;
+          const cosA = Math.cos(ang);
+          const sinA = Math.sin(ang);
+          const swayY = Math.sin(now * 0.008) * ((st ? st.speed : 0) * 0.028 + 0.012);
+          const eyeY = cyBase + (target.crouching ? 1.18 : 1.56) + swayY;
+          camera.position.set(cx + cosA * 0.16, eyeY, cz + sinA * 0.16);
+          _targetGoal.set(cx + cosA * 12, eyeY - 0.1, cz + sinA * 12);
+          controls.target.copy(_targetGoal);
+          camera.lookAt(_targetGoal);
+          targetFov = target.aiming ? 56 : 74;
+          controls.enabled = false;
+        }
+      } else if (mode === 'follow') {
         const target = raySoldier || soldiers[0];
         if (target) {
           const st = soldierInterp.get(target.id);
@@ -2632,7 +2787,7 @@ export const Arena3DCanvas: React.FC<Arena3DCanvasProps> = ({
         container.removeChild(renderer.domElement);
       }
     };
-  }, [sceneVersionKey, soldiersRef, projectilesRef, smokeCloudsRef, dronesRef, airstrikesRef, destroyedObstaclesRef, arenaEventsRef, zoneRadiusRef]);
+  }, [sceneVersionKey, soldiersRef, projectilesRef, smokeCloudsRef, dronesRef, deployablesRef, doorsRef, airstrikesRef, destroyedObstaclesRef, arenaEventsRef, zoneRadiusRef]);
 
   return (
     <div className="relative flex-1 w-full min-h-[360px] bg-[#06080D] rounded-xl border border-[#243044] overflow-hidden select-none">
@@ -2670,6 +2825,19 @@ export const Arena3DCanvas: React.FC<Arena3DCanvasProps> = ({
         >
           <Video className="w-3.5 h-3.5" aria-hidden="true" />
           Seguimiento
+        </button>
+        <button
+          type="button"
+          aria-pressed={camMode === 'helmet'}
+          onClick={() => setCamMode('helmet')}
+          className={`min-h-[34px] px-2.5 py-1 rounded-md text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400 ${
+            camMode === 'helmet'
+              ? 'bg-cyan-400 text-slate-950 font-bold'
+              : 'text-slate-200 hover:text-white'
+          }`}
+        >
+          <Eye className="w-3.5 h-3.5" aria-hidden="true" />
+          Casco POV
         </button>
         <button
           type="button"

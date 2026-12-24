@@ -1,9 +1,11 @@
 import {
+  ArenaDoor,
   ArenaMapData,
   ArenaMapKey,
   ArenaObstacle,
   ElevationZone,
   MapProp,
+  RoofZone,
   Vec2,
 } from '../shared/types.ts';
 
@@ -165,6 +167,8 @@ export function generateArenaMap(key: ArenaMapKey, seed = 4201): ArenaMapData {
   let rawObstacles: RawObstacle[] = [];
   let elevationZones: ElevationZone[] = [];
   let props: MapProp[] = [];
+  let doors: ArenaDoor[] = [];
+  let roofZones: RoofZone[] = [];
 
   if (key === 'bunker') {
     // BÚNKER CENTRAL: complejo fortificado con cámara interior (4 entradas), plataformas de tiro elevadas E/O y trincheras perimetrales
@@ -252,6 +256,15 @@ export function generateArenaMap(key: ArenaMapKey, seed = 4201): ArenaMapData {
       { id: 7, x: 350, y: 840, w: 20, h: 20, z: 0, kind: 'lamp' },
       { id: 8, x: 1230, y: 840, w: 20, h: 20, z: 0, kind: 'lamp' },
     ];
+    doors = [
+      { id: 1, x: 750, y: 389, length: 100, baseAngle: 0, swingDir: 1, openAngle: 0, targetAngle: 0, state: 'closed', material: 'steel', hp: 110, maxHp: 110, elevation: 18 },
+      { id: 2, x: 750, y: 611, length: 100, baseAngle: 0, swingDir: -1, openAngle: 0, targetAngle: 0, state: 'closed', material: 'steel', hp: 110, maxHp: 110, elevation: 18 },
+      { id: 3, x: 659, y: 461, length: 78, baseAngle: Math.PI / 2, swingDir: -1, openAngle: 0, targetAngle: 0, state: 'closed', material: 'wood', hp: 65, maxHp: 65, elevation: 18 },
+      { id: 4, x: 941, y: 461, length: 78, baseAngle: Math.PI / 2, swingDir: 1, openAngle: 0, targetAngle: 0, state: 'closed', material: 'wood', hp: 65, maxHp: 65, elevation: 18 },
+    ];
+    roofZones = [
+      { id: 1, x: 645, y: 375, w: 310, h: 250, height: 84, material: 'concrete' },
+    ];
   } else if (key === 'ruins') {
     // RUINAS CRUZADAS: ciudadela antigua fracturada, arcos rotos, cornisas altas y vegetación táctica
     elevationZones = [
@@ -327,6 +340,13 @@ export function generateArenaMap(key: ArenaMapKey, seed = 4201): ArenaMapData {
       { id: 6, x: 1100, y: 740, w: 46, h: 46, z: 0, kind: 'rubble' },
       { id: 7, x: 645, y: 445, w: 36, h: 36, z: 0, kind: 'rubble' },
       { id: 8, x: 920, y: 445, w: 36, h: 36, z: 0, kind: 'rubble' },
+    ];
+    doors = [
+      { id: 1, x: 560, y: 505, length: 85, baseAngle: Math.PI / 2, swingDir: 1, openAngle: 0, targetAngle: 0, state: 'closed', material: 'wood', hp: 60, maxHp: 60, elevation: 0 },
+      { id: 2, x: 1040, y: 505, length: 85, baseAngle: Math.PI / 2, swingDir: -1, openAngle: 0, targetAngle: 0, state: 'closed', material: 'wood', hp: 60, maxHp: 60, elevation: 0 },
+    ];
+    roofZones = [
+      { id: 1, x: 545, y: 375, w: 510, h: 215, height: 78, material: 'stone' },
     ];
   } else if (key === 'compound') {
     // COMPLEJO URBANO: almacenes interiores con puertas reales, callejones CQB y pasarelas metálicas elevadas
@@ -411,6 +431,17 @@ export function generateArenaMap(key: ArenaMapKey, seed = 4201): ArenaMapData {
       { id: 5, x: 540, y: 740, w: 38, h: 26, z: 0, kind: 'rubble' },
       { id: 6, x: 1020, y: 740, w: 38, h: 26, z: 0, kind: 'rubble' },
     ];
+    doors = [
+      { id: 1, x: 750, y: 379, length: 100, baseAngle: 0, swingDir: 1, openAngle: 0, targetAngle: 0, state: 'closed', material: 'steel', hp: 105, maxHp: 105, elevation: 0 },
+      { id: 2, x: 750, y: 621, length: 100, baseAngle: 0, swingDir: -1, openAngle: 0, targetAngle: 0, state: 'closed', material: 'steel', hp: 105, maxHp: 105, elevation: 0 },
+      { id: 3, x: 629, y: 465, length: 70, baseAngle: Math.PI / 2, swingDir: -1, openAngle: 0, targetAngle: 0, state: 'closed', material: 'wood', hp: 62, maxHp: 62, elevation: 0 },
+      { id: 4, x: 971, y: 465, length: 70, baseAngle: Math.PI / 2, swingDir: 1, openAngle: 0, targetAngle: 0, state: 'closed', material: 'wood', hp: 62, maxHp: 62, elevation: 0 },
+    ];
+    roofZones = [
+      { id: 1, x: 615, y: 365, w: 370, h: 270, height: 88, material: 'metal' },
+      { id: 2, x: 350, y: 270, w: 155, h: 223, height: 74, material: 'concrete' },
+      { id: 3, x: 1095, y: 270, w: 155, h: 223, height: 74, material: 'concrete' },
+    ];
   } else if (key === 'nexus') {
     // NEXO TÁCTICO: complejo cibernético de reactor simétrico con núcleo elevado, corredores laterales y racks blindados
     elevationZones = [
@@ -484,6 +515,15 @@ export function generateArenaMap(key: ArenaMapKey, seed = 4201): ArenaMapData {
       { id: 4, x: 1263, y: 488, w: 22, h: 22, z: 24, kind: 'antenna' },
       { id: 5, x: 640, y: 200, w: 24, h: 24, z: 0, kind: 'banner' },
       { id: 6, x: 940, y: 200, w: 24, h: 24, z: 0, kind: 'banner' },
+    ];
+    doors = [
+      { id: 1, x: 575, y: 324, length: 120, baseAngle: 0, swingDir: 1, openAngle: 0, targetAngle: 0, state: 'closed', material: 'steel', hp: 120, maxHp: 120, elevation: 0 },
+      { id: 2, x: 905, y: 324, length: 120, baseAngle: 0, swingDir: 1, openAngle: 0, targetAngle: 0, state: 'closed', material: 'steel', hp: 120, maxHp: 120, elevation: 0 },
+      { id: 3, x: 575, y: 676, length: 120, baseAngle: 0, swingDir: -1, openAngle: 0, targetAngle: 0, state: 'closed', material: 'steel', hp: 120, maxHp: 120, elevation: 0 },
+      { id: 4, x: 905, y: 676, length: 120, baseAngle: 0, swingDir: -1, openAngle: 0, targetAngle: 0, state: 'closed', material: 'steel', hp: 120, maxHp: 120, elevation: 0 },
+    ];
+    roofZones = [
+      { id: 1, x: 560, y: 310, w: 480, h: 380, height: 92, material: 'cyber' },
     ];
   } else {
     // ARENA PROCEDURAL: elevaciones simétricas + obstáculos con pasillos validados (>= 58px)
@@ -647,6 +687,8 @@ export function generateArenaMap(key: ArenaMapKey, seed = 4201): ArenaMapData {
     obstacles,
     elevationZones,
     props,
+    doors,
+    roofZones,
     teamSpawns,
   };
 }

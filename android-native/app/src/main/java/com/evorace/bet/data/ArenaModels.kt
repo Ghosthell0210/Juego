@@ -1,0 +1,295 @@
+package com.evorace.bet.data
+
+data class ArenaObstacle(
+    val id: Int,
+    val x: Float,
+    val y: Float,
+    val w: Float,
+    val h: Float,
+    val kind: String,
+    val material: String,
+    val elevation: Float
+)
+
+data class ElevationZone(
+    val id: Int,
+    val x: Float,
+    val y: Float,
+    val w: Float,
+    val h: Float,
+    val elevation: Float,
+    val kind: String
+)
+
+data class RoofZone(
+    val id: Int,
+    val x: Float,
+    val y: Float,
+    val w: Float,
+    val h: Float,
+    val material: String
+)
+
+data class ArenaDoorDef(
+    val id: Int,
+    val x: Float,
+    val y: Float,
+    val length: Float,
+    val baseAngle: Float,
+    val swingDir: Int,
+    val material: String,
+    val state: String,
+    val openAngle: Float
+)
+
+data class DoorSnap(
+    val id: Int,
+    val openAngle: Float,
+    val state: String,
+    val hp: Int
+)
+
+data class ArenaMapInfo(
+    val key: String,
+    val name: String,
+    val seed: Int,
+    val width: Float,
+    val height: Float,
+    val obstacles: List<ArenaObstacle>,
+    val elevationZones: List<ElevationZone>,
+    val roofZones: List<RoofZone>,
+    val doors: List<ArenaDoorDef>
+)
+
+data class SquadMeta(
+    val index: Int,
+    val code: String,
+    val name: String,
+    val colorHex: String,
+    val accentHex: String
+)
+
+data class RoomParticipant(
+    val clientId: String,
+    val displayName: String,
+    val isHost: Boolean,
+    val credits: Int
+)
+
+data class RoomBetSummary(
+    val clientId: String,
+    val displayName: String,
+    val carIndex: Int,
+    val amount: Int
+)
+
+data class RaceFinishInfo(
+    val winnerCarIndex: Int,
+    val winnerCarName: String,
+    val mvpName: String,
+    val generationReached: Int,
+    val finishTimeMs: Long,
+    val totalPool: Int
+)
+
+data class RoomUiState(
+    val roomCode: String = "GLOBAL",
+    val isGlobal: Boolean = true,
+    val arenaSubMode: String = "rookie",
+    val phase: String = "LOBBY",
+    val arenaMapKey: String = "bunker",
+    val weather: String = "dry",
+    val simSpeed: Int = 1,
+    val showSensorsRoom: Boolean = false,
+    val arenaGeneration: Int = 1,
+    val arenaMutationRate: Double = 0.0,
+    val elapsedMs: Long = 0L,
+    val zoneRadius: Float = 960f,
+    val rolloverPot: Int = 0,
+    val hostClientId: String? = null,
+    val participants: List<RoomParticipant> = emptyList(),
+    val bets: List<RoomBetSummary> = emptyList(),
+    val carPools: List<Int> = listOf(0, 0, 0),
+    val squadsMeta: List<SquadMeta> = DEFAULT_SQUADS,
+    val arenaMap: ArenaMapInfo? = null,
+    val lastFinish: RaceFinishInfo? = null,
+    val trainingActive: Boolean = false,
+    val trainingCompletedRounds: Int = 0,
+    val trainingTargetRounds: Int = 0
+)
+
+data class SoldierSnap(
+    val id: Int,
+    val team: Int,
+    val role: String,
+    val weaponId: String,
+    val x: Float,
+    val y: Float,
+    val z: Float,
+    val vx: Float,
+    val vy: Float,
+    val angle: Float,
+    val hp: Int,
+    val maxHp: Int,
+    val armor: Int,
+    val maxArmor: Int,
+    val helmet: Int,
+    val maxHelmet: Int,
+    val stamina: Int,
+    val suppression: Int,
+    val bleedRate: Float,
+    val alive: Boolean,
+    val firing: Boolean,
+    val meleeing: Boolean,
+    val healing: Boolean,
+    val inCover: Boolean,
+    val aiming: Boolean,
+    val crouching: Boolean,
+    val reloading: Boolean,
+    val stunned: Boolean,
+    val downed: Boolean,
+    val flashed: Boolean,
+    val hasShield: Boolean,
+    val shieldHp: Int,
+    val maxShieldHp: Int,
+    val lightOn: Boolean,
+    val woundsHead: Boolean,
+    val woundsTorso: Boolean,
+    val woundsArms: Boolean,
+    val woundsLegs: Boolean,
+    val ammo: Int,
+    val maxAmmo: Int,
+    val kills: Int,
+    val streak: Int,
+    val damageDealt: Int,
+    val aiState: String,
+    val tacticalAction: String,
+    val opticKind: String
+)
+
+data class ProjectileSnap(
+    val id: Int,
+    val team: Int,
+    val kind: String,
+    val grenadeType: String?,
+    val x: Float,
+    val y: Float,
+    val z: Float,
+    val vx: Float,
+    val vy: Float,
+    val ricocheted: Boolean,
+    val penetrated: Boolean
+)
+
+data class SmokeSnap(
+    val id: Int,
+    val x: Float,
+    val y: Float,
+    val radius: Float,
+    val ttl: Float
+)
+
+data class DroneSnap(
+    val id: Int,
+    val team: Int,
+    val kind: String,
+    val x: Float,
+    val y: Float,
+    val angle: Float,
+    val hp: Int,
+    val maxHp: Int,
+    val firing: Boolean,
+    val stunned: Boolean
+)
+
+data class DeployableSnap(
+    val id: Int,
+    val team: Int,
+    val kind: String,
+    val x: Float,
+    val y: Float,
+    val angle: Float,
+    val active: Boolean
+)
+
+data class AirstrikeSnap(
+    val id: Int,
+    val team: Int,
+    val startX: Float,
+    val startY: Float,
+    val endX: Float,
+    val endY: Float,
+    val radius: Float,
+    val phase: String,
+    val progress: Float
+)
+
+data class ArenaEventSnap(
+    val seq: Int,
+    val kind: String,
+    val x: Float,
+    val y: Float,
+    val team: Int,
+    val radius: Float,
+    val actorId: Int,
+    val targetId: Int
+)
+
+data class ArenaLiveFrame(
+    val soldiers: List<SoldierSnap> = emptyList(),
+    val projectiles: List<ProjectileSnap> = emptyList(),
+    val smokeClouds: List<SmokeSnap> = emptyList(),
+    val drones: List<DroneSnap> = emptyList(),
+    val deployables: List<DeployableSnap> = emptyList(),
+    val airstrikes: List<AirstrikeSnap> = emptyList(),
+    val doors: List<DoorSnap> = emptyList(),
+    val destroyedObstacleIds: Set<Int> = emptySet(),
+    val events: List<ArenaEventSnap> = emptyList(),
+    val zoneRadius: Float = 960f,
+    val elapsedMs: Long = 0L,
+    val generation: Int = 1
+)
+
+sealed interface ConnectionStatus {
+    data object Disconnected : ConnectionStatus
+    data object Connecting : ConnectionStatus
+    data object Connected : ConnectionStatus
+    data class Error(val message: String) : ConnectionStatus
+}
+
+data class HealthCheckResult(
+    val ok: Boolean,
+    val latencyMs: Long,
+    val message: String
+)
+
+val DEFAULT_SQUADS = listOf(
+    SquadMeta(0, "A", "Escuadrón Cian", "#06B6D4", "#67E8F9"),
+    SquadMeta(1, "B", "Escuadrón Ámbar", "#F59E0B", "#FDE68A"),
+    SquadMeta(2, "C", "Escuadrón Carmesí", "#F43F5E", "#FDA4AF")
+)
+
+fun roleLabelEs(role: String): String = when (role) {
+    "assault" -> "Asalto"
+    "sniper" -> "Francotirador"
+    "medic" -> "Médico"
+    "cqb" -> "Vanguardia CQB"
+    else -> role
+}
+
+fun roleShortEs(role: String): String = when (role) {
+    "assault" -> "AS"
+    "sniper" -> "SN"
+    "medic" -> "MD"
+    "cqb" -> "CQ"
+    else -> "OP"
+}
+
+fun mapNameEs(key: String): String = when (key) {
+    "bunker" -> "Búnker Central"
+    "ruins" -> "Ruinas Cruzadas"
+    "compound" -> "Complejo Urbano"
+    "nexus" -> "Nexo Táctico"
+    "arena_proc" -> "Procedural"
+    else -> key
+}

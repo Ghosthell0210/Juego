@@ -5,6 +5,7 @@ import {
   Bomb,
   CloudFog,
   Crosshair,
+  DoorOpen,
   Flame,
   HeartPulse,
   Package,
@@ -51,6 +52,7 @@ const LOG_KINDS = new Set<ArenaEventSnapshot['kind']>([
   'streak_supply',
   'streak_jammer',
   'streak_airstrike',
+  'door_breach',
 ]);
 
 const WEAPON_NAMES: Record<ArenaWeaponKind, string> = {
@@ -72,6 +74,7 @@ const WEAPON_NAMES: Record<ArenaWeaponKind, string> = {
   airstrike: 'Ataque aéreo',
   barrel: 'Barril explosivo',
   bleed: 'Hemorragia',
+  shield: 'Escudo balístico',
 };
 
 function describeSoldier(id: number, squadsMeta: SquadMeta[]) {
@@ -351,6 +354,17 @@ export const CombatLog: React.FC<CombatLogProps> = React.memo(({
                     Médico {actor?.code ?? '?'}
                   </strong>{' '}
                   activó curación táctica
+                </span>
+              );
+            } else if (ev.kind === 'door_breach') {
+              icon = <DoorOpen className="w-3.5 h-3.5 text-amber-300 shrink-0" aria-hidden="true" />;
+              accentColor = actor ? actor.color : '#FCD34D';
+              summary = (
+                <span>
+                  <strong style={{ color: actor?.color ?? '#FCD34D' }}>
+                    {actor ? `${actor.code} (${actor.roleShort})` : 'Operador'}
+                  </strong>{' '}
+                  abrió paso derribando puerta
                 </span>
               );
             } else if (ev.kind === 'melee') {

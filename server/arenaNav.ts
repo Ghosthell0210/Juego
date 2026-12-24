@@ -1,4 +1,4 @@
-import { ArenaMapData, ArenaObstacle, ElevationZone, Vec2 } from '../shared/types.ts';
+import { ArenaDoor, ArenaMapData, ArenaObstacle, ElevationZone, Vec2 } from '../shared/types.ts';
 import { getMapElevationAt, RAMP_RUN_PX } from './arenaMaps.ts';
 
 /**
@@ -87,6 +87,7 @@ export class ArenaNavGrid {
   public readonly cellSize: number;
 
   private readonly blocked: Uint8Array;
+  private readonly doorBlocked: Uint8Array;
   private readonly cellElevation: Float32Array;
   private readonly cellRamp: Uint8Array;
   private readonly wallPenalty: Float32Array;
@@ -101,6 +102,7 @@ export class ArenaNavGrid {
   private runId = 1;
 
   private map: ArenaMapData;
+  private doors: ArenaDoor[] = [];
 
   constructor(map: ArenaMapData, cellSize = NAV_CELL_SIZE) {
     this.map = map;
@@ -112,6 +114,7 @@ export class ArenaNavGrid {
     const total = this.cols * this.rows;
 
     this.blocked = new Uint8Array(total);
+    this.doorBlocked = new Uint8Array(total);
     this.cellElevation = new Float32Array(total);
     this.cellRamp = new Uint8Array(total);
     this.wallPenalty = new Float32Array(total);
@@ -173,6 +176,27 @@ export class ArenaNavGrid {
         }
       }
     }
+    this.updateDoors(this.doors.length > 0 ? this.doors : map.doors ?? []);
+  }
+
+  public updateDoors(doors: ArenaDoor[]): void {
+    this.doors = doors;
+    this.doorBlocked.fill(0);
+    for (let i = 0; i < doors.length; i++) {
+      const d = doors[i];
+      if (d.state === 'open' || d.state === 'breached' || d.openAngle >= 0.45) continue;
+      const ang = d.baseAngle + d.swingDir * d.openAngle * (Math.PI * 0.56);
+      const ex = d.x + Math.cos(ang) * d.length;
+      const ey = d.y + Math.sin(ang) * d.length;
+      const steps = Math.max(4, Math.ceil(d.length / 10));
+      for (let s = 0; s <= steps; s++) {
+        const t = s / steps;
+        const px = d.x + (ex - d.x) * t;
+        const py = d.y + (ey - d.y) * t;
+        const cell = this.worldToCell(px, py);
+        this.doorBlocked[cell.r * this.cols + cell.c] = 1;
+      }
+    }
   }
 
   public clearHazards(): void {
@@ -214,7 +238,13 @@ export class ArenaNavGrid {
 
   public isBlocked(c: number, r: number): boolean {
     if (c < 0 || c >= this.cols || r < 0 || r >= this.rows) return true;
-    return this.blocked[r * this.cols + c] === 1;
+    const idx = r * this.cols + c;
+    return this.blocked[idx] === 1 || this.doorBlocked[idx] === 1;
+  }
+
+  public isWorldWalkable(x: number, y: number): boolean {
+    const cell = this.worldToCell(x, y);
+    return !this.isBlocked(cell.c, cell.r);
   }
 
   private canStepBetweenCells(fromIdx: number, toIdx: number): boolean {
@@ -254,6 +284,24 @@ export class ArenaNavGrid {
       if (segmentHitsRect(x1, y1, x2, y2, ob.x - pad, ob.y - pad, ob.w + pad * 2, ob.h + pad * 2)) {
         return false;
       }
+    }
+    for (let i = 0; i < this.doors.length; i++) {
+      const d = this.doors[i];
+      if (d.state === 'open' || d.state === 'breached' || d.openAngle >= 0.45) continue;
+      const ang = d.baseAngle + d.swingDir * d.openAngle * (Math.PI * 0.56);
+      const dx2 = d.x + Math.cos(ang) * d.length;
+      const dy2 = d.y + Math.sin(ang) * d.length;
+      const rdx = x2 - x1;
+      const rdy = y2 - y1;
+      const sdx = dx2 - d.x;
+      const sdy = dy2 - d.y;
+      const denom = rdx * sdy - rdy * sdx;
+      if (Math.abs(denom) < 1e-6) continue;
+      const qpx = d.x - x1;
+      const qpy = d.y - y1;
+      const t = (qpx * sdy - qpy * sdx) / denom;
+      const u = (qpx * rdy - qpy * rdx) / denom;
+      if (t >= 0 && t <= 1 && u >= 0 && u <= 1) return false;
     }
     // Verificar que el atajo no cruce un borde abrupto de plataforma sin rampa
     const zones = this.map.elevationZones;

@@ -23,7 +23,7 @@ import { ArenaNavGrid } from './arenaNav';
 import { ArenaPhysicsEngine, hasLineOfSight } from './arenaPhysics';
 import { EconomyStore } from './economyStore';
 import { RoomManager } from './rooms';
-import { WsRateLimiter } from '../server';
+import { WsRateLimiter, isOriginAllowed, parseAllowedOrigins } from '../server';
 import {
   AI_STATE_LABELS,
   AMMO_CATALOG,
@@ -510,6 +510,7 @@ test('ArenaNavGrid routes around L-shaped wall and reopens direct path after obs
   const baseMap = generateArenaMap('bunker', 4201);
   const testMap = {
     ...baseMap,
+    doors: [],
     obstacles: [
       { id: 1, kind: 'wall' as const, x: 760, y: 360, w: 60, h: 280, hp: 100, maxHp: 100, destructible: true, destroyed: false },
       { id: 2, kind: 'wall' as const, x: 760, y: 360, w: 180, h: 50, hp: 100, maxHp: 100, destructible: true, destroyed: false },
@@ -2021,4 +2022,300 @@ test('Exiting Turbo Training or switching to rookie mode resets simSpeed to 1x a
   }
 });
 
+test('CQB tactical maps generate doors and roofZones clear of all squad spawns', () => {
+  for (const key of ['bunker', 'ruins', 'compound', 'nexus'] as const) {
+    const map = generateArenaMap(key, 4201);
+    assert.ok(Array.isArray(map.doors) && map.doors.length >= 2, `${key} should define CQB doors`);
+    assert.ok(
+      Array.isArray(map.roofZones) && map.roofZones.length >= 1,
+      `${key} should define interior roofZones`
+    );
+    for (const d of map.doors!) {
+      const mx = d.x + Math.cos(d.baseAngle) * d.length * 0.5;
+      const my = d.y + Math.sin(d.baseAngle) * d.length * 0.5;
+      for (const team of map.teamSpawns) {
+        for (const sp of team) {
+          assert.ok(
+            Math.hypot(sp.x - mx, sp.y - my) >= 24,
+            `${key} spawn (${sp.x},${sp.y}) overlaps door #${d.id}`
+          );
+        }
+      }
+    }
+  }
+});
 
+test('Closed doors block LoS and nav until breached by gunfire', () => {
+  const baseMap = generateArenaMap('bunker', 4201);
+  const doorMap = {
+    ...baseMap,
+    elevationZones: [],
+    obstacles: [
+      {
+        id: 301,
+        kind: 'wall' as const,
+        material: 'concrete' as const,
+        x: 492,
+        y: 200,
+        w: 20,
+        h: 160,
+        hp: 800,
+        maxHp: 800,
+        destroyed: false,
+      },
+      {
+        id: 302,
+        kind: 'wall' as const,
+        material: 'concrete' as const,
+        x: 492,
+        y: 428,
+        w: 20,
+        h: 160,
+        hp: 800,
+        maxHp: 800,
+        destroyed: false,
+      },
+    ],
+    doors: [
+      {
+        id: 1,
+        x: 502,
+        y: 360,
+        length: 68,
+        baseAngle: Math.PI / 2,
+        swingDir: 1 as const,
+        openAngle: 0,
+        targetAngle: 0,
+        state: 'closed' as const,
+        material: 'wood' as const,
+        hp: 60,
+        maxHp: 60,
+        elevation: 0,
+      },
+    ],
+  };
+
+  const engine = new ArenaPhysicsEngine(doorMap, 'dry', undefined, 'training');
+  for (const s of engine.soldiers) {
+    s.alive = false;
+    s.hp = 0;
+  }
+
+  assert.equal(
+    hasLineOfSight(420, 394, 580, 394, engine.map.obstacles, [], engine.doors),
+    false,
+    'closed door must block line of sight'
+  );
+  assert.equal(
+    engine.navGrid.isWorldWalkable(502, 394),
+    false,
+    'closed door leaf should block navigation grid'
+  );
+
+  // Rifle fire damages wood door until breached
+  for (let i = 0; i < 4; i++) {
+    engine.projectiles.push({
+      id: 9500 + i,
+      ownerId: 0,
+      team: 0,
+      kind: 'bullet',
+      ammoType: 'fmj',
+      weaponId: 'scar_h',
+      weapon: 'rifle',
+      penetration: 0.72,
+      bleedChance: 0.3,
+      ricocheted: false,
+      penetrated: false,
+      x: 486,
+      y: 394,
+      z: 18,
+      vx: 950,
+      vy: 0,
+      vz: 0,
+      damage: 34,
+      distLeft: 400,
+      fuse: 0,
+    });
+  }
+  engine.step();
+  engine.step();
+
+  const evs = engine.drainEvents();
+  assert.equal(engine.doors[0].state, 'breached', 'heavy hits must breach the wood door');
+  assert.ok(evs.some((e) => e.kind === 'door_breach'), 'door breach event must be emitted');
+  assert.equal(
+    hasLineOfSight(420, 394, 580, 394, engine.map.obstacles, [], engine.doors),
+    true,
+    'breached door must restore line of sight'
+  );
+  assert.equal(
+    engine.navGrid.isWorldWalkable(502, 394),
+    true,
+    'breached door must reopen pathfinding grid'
+  );
+  assert.equal(engine.getDoorSnapshots()[0].state, 'breached');
+});
+
+test('CQB ballistic shield absorbs frontal pistol hits, bleeds AP sniper hits, and stays exposed from behind', () => {
+  const baseMap = generateArenaMap('bunker', 4201);
+  const cleanMap = { ...baseMap, elevationZones: [], obstacles: [], doors: [] };
+  const engine = new ArenaPhysicsEngine(cleanMap, 'dry', undefined, 'training');
+  for (const s of engine.soldiers) {
+    s.alive = false;
+    s.hp = 0;
+  }
+
+  const shieldOp = engine.soldiers.find((s) => s.role === 'cqb')!;
+  shieldOp.alive = true;
+  shieldOp.hp = 132;
+  shieldOp.maxHp = 132;
+  shieldOp.hasShield = true;
+  shieldOp.shieldHp = 180;
+  shieldOp.maxShieldHp = 180;
+  shieldOp.armor = 75;
+  shieldOp.helmet = 45;
+  shieldOp.x = 500;
+  shieldOp.y = 400;
+  shieldOp.angle = 0; // facing right (+X)
+  shieldOp.reloading = false;
+  shieldOp.throwTimer = 0;
+  shieldOp.stunTimer = 0;
+  shieldOp.kickTimer = 0;
+
+  // 1) Frontal pistol round (low armor pen) is absorbed cleanly by ballistic shield
+  engine.projectiles.push({
+    id: 9601,
+    ownerId: 5,
+    team: 1,
+    kind: 'bullet',
+    ammoType: 'fmj',
+    weaponId: 'usp45',
+    weapon: 'pistol',
+    penetration: 0.25,
+    bleedChance: 0.12,
+    ricocheted: false,
+    penetrated: false,
+    x: 522,
+    y: 400,
+    z: 18,
+    vx: -900,
+    vy: 0,
+    vz: 0,
+    damage: 28,
+    distLeft: 300,
+    fuse: 0,
+  });
+  engine.step();
+  const evsFront = engine.drainEvents();
+  assert.ok(evsFront.some((e) => e.kind === 'shield_block' && e.targetId === shieldOp.id));
+  assert.ok(shieldOp.shieldHp < 180, 'frontal hit must drain shield durability');
+  assert.equal(shieldOp.hp, 132, 'frontal pistol round must not penetrate CQB ballistic shield');
+
+  // 2) Frontal AP sniper round bleeds partial damage through the visor/shield
+  const shieldBeforeSniper = shieldOp.shieldHp;
+  engine.projectiles.push({
+    id: 9602,
+    ownerId: 7,
+    team: 1,
+    kind: 'sniper',
+    ammoType: 'ap',
+    weaponId: 'awm',
+    weapon: 'sniper',
+    penetration: 0.95,
+    bleedChance: 0.55,
+    ricocheted: false,
+    penetrated: false,
+    x: 526,
+    y: 400,
+    z: 18,
+    vx: -1320,
+    vy: 0,
+    vz: 0,
+    damage: 85,
+    distLeft: 400,
+    fuse: 0,
+  });
+  engine.step();
+  engine.drainEvents();
+  assert.ok(shieldOp.shieldHp < shieldBeforeSniper, 'sniper hit must heavily damage shield');
+  assert.ok(shieldOp.hp < 132, 'AP sniper round must bleed partial damage past shield');
+
+  // 3) Rear flank shot bypasses frontal shield completely
+  shieldOp.angle = 0;
+  const hpBeforeRear = shieldOp.hp;
+  const shieldBeforeRear = shieldOp.shieldHp;
+  engine.projectiles.push({
+    id: 9603,
+    ownerId: 8,
+    team: 1,
+    kind: 'bullet',
+    ammoType: 'fmj',
+    weaponId: 'mk18',
+    weapon: 'rifle',
+    penetration: 0.5,
+    bleedChance: 0.25,
+    ricocheted: false,
+    penetrated: false,
+    x: 478,
+    y: 400,
+    z: 18,
+    vx: 950,
+    vy: 0,
+    vz: 0,
+    damage: 28,
+    distLeft: 300,
+    fuse: 0,
+  });
+  engine.step();
+  const evsRear = engine.drainEvents();
+  assert.equal(
+    evsRear.some((e) => e.kind === 'shield_block'),
+    false,
+    'rear shot must not trigger frontal shield_block'
+  );
+  assert.equal(shieldOp.shieldHp, shieldBeforeRear, 'rear shot must not hit shield');
+  assert.ok(shieldOp.hp < hpBeforeRear, 'rear shot must directly damage operator');
+});
+
+test('RoomManager arena:soldiers_init and arena:frame include doors and CQB shield/optic fields', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'evorace-cqb-pack-'));
+  const sentMessages: any[] = [];
+  const rm = new RoomManager(
+    path.join(tmpDir, 'evo.json'),
+    path.join(tmpDir, 'econ.json')
+  );
+  try {
+    const fakeWs = {
+      readyState: 1,
+      bufferedAmount: 0,
+      send: (raw: string) => {
+        try {
+          sentMessages.push(JSON.parse(raw));
+        } catch {
+          // ignore
+        }
+      },
+    } as any;
+    const session = rm.registerConnection(fakeWs);
+    rm.authenticateGuest(session, 'CqbPackTester');
+    const initMsg = [...sentMessages].reverse().find((m) => m.type === 'arena:soldiers_init');
+    assert.ok(initMsg, 'should send arena:soldiers_init on auth');
+    assert.ok(Array.isArray(initMsg.doors) && initMsg.doors.length >= 2, 'initMsg.doors must be populated');
+
+    const cqbSnap = initMsg.soldiers.find((s: any) => s.role === 'cqb');
+    assert.ok(cqbSnap?.hasShield, 'CQB soldier snapshot must have ballistic shield');
+    assert.ok((cqbSnap?.shieldHp ?? 0) > 0, 'CQB soldier snapshot must have positive shieldHp');
+  } finally {
+    rm.stop();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('server CORS allowlist permits native clients without Origin and allowlisted hosts while blocking untrusted origins', () => {
+  const allowlist = parseAllowedOrigins('https://app.example.com, https://play.evorace.gg/');
+  assert.equal(isOriginAllowed(undefined, allowlist), true, 'native OkHttp clients omit Origin');
+  assert.equal(isOriginAllowed('http://localhost:3000', allowlist), true);
+  assert.equal(isOriginAllowed('https://app.example.com', allowlist), true);
+  assert.equal(isOriginAllowed('https://play.evorace.gg', allowlist), true);
+  assert.equal(isOriginAllowed('https://evil.example.net', allowlist), false);
+});

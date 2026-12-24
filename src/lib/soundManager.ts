@@ -1,5 +1,8 @@
 import {
+  ArenaDoor,
   ArenaEventSnapshot,
+  ArenaObstacle,
+  DoorSnapshot,
   DroneSnapshot,
   RoomPhase,
   SoldierRole,
@@ -281,8 +284,12 @@ export class SoundManager {
   private lastFlashAt = 0;
   private lastRicochetAt = 0;
   private lastPenetrationAt = 0;
+  private lastDoorCreakAt = 0;
+  private lastDoorBreachAt = 0;
+  private lastShieldBlockAt = 0;
   private lastSimSpeed = 1;
   private prevDroneFiring = new Map<number, boolean>();
+  private reusableDestroyedSet = new Set<number>();
   private lifecycleBound = false;
 
   private handleVisibilityLifecycle = (): void => {
@@ -437,6 +444,30 @@ export class SoundManager {
     this.rainSource = src;
   }
 
+  private connectSpatialNode(
+    ctx: AudioContext,
+    baseDest: AudioNode,
+    pan = 0,
+    occluded = false
+  ): AudioNode {
+    let tail: AudioNode = baseDest;
+    if (Math.abs(pan) > 0.03 && typeof ctx.createStereoPanner === 'function') {
+      const panner = ctx.createStereoPanner();
+      panner.pan.value = Math.max(-0.88, Math.min(0.88, pan));
+      panner.connect(tail);
+      tail = panner;
+    }
+    if (occluded) {
+      const lp = ctx.createBiquadFilter();
+      lp.type = 'lowpass';
+      lp.frequency.value = 920;
+      lp.Q.value = 0.7;
+      lp.connect(tail);
+      tail = lp;
+    }
+    return tail;
+  }
+
   private playSampled(
     key: AudioAssetKey,
     options?: {
@@ -444,6 +475,8 @@ export class SoundManager {
       delaySec?: number;
       playbackRate?: number;
       maxDurationSec?: number;
+      pan?: number;
+      occluded?: boolean;
     }
   ): boolean {
     if (!this.ctx || !this.compressor || this.muted) return false;
@@ -468,7 +501,8 @@ export class SoundManager {
     const picked = readyEntries[pickIdx];
     const ctx = this.ctx;
     const when = ctx.currentTime + (options?.delaySec ?? 0);
-    const amp = Math.max(0.08, Math.min(1.2, options?.intensity ?? 1));
+    const occluded = Boolean(options?.occluded);
+    const amp = Math.max(0.08, Math.min(1.2, options?.intensity ?? 1)) * (occluded ? 0.62 : 1.0);
     const jitter = spec.pitchJitter > 0 ? 1 + (Math.random() * 2 - 1) * spec.pitchJitter : 1;
     const rate = (options?.playbackRate ?? 1) * jitter;
 
@@ -479,7 +513,8 @@ export class SoundManager {
     const gainNode = ctx.createGain();
     gainNode.gain.setValueAtTime(spec.baseGain * amp, when);
 
-    const dest = spec.saturate && this.gunSaturator ? this.gunSaturator : this.compressor;
+    const baseDest = spec.saturate && this.gunSaturator ? this.gunSaturator : this.compressor;
+    const dest = this.connectSpatialNode(ctx, baseDest, options?.pan ?? 0, occluded);
     src.connect(gainNode);
     gainNode.connect(dest);
 
@@ -657,6 +692,105 @@ export class SoundManager {
     return Math.max(0.22, Math.min(1.0, 1.05 - dist / 950));
   }
 
+  private spatialPan(x: number, lx: number): number {
+    return Math.max(-0.88, Math.min(0.88, (x - lx) / 420));
+  }
+
+  private segmentHitsRect(
+    x1: number,
+    y1: number,
+    x2: number,
+    y2: number,
+    rx: number,
+    ry: number,
+    rw: number,
+    rh: number
+  ): boolean {
+    const dx = x2 - x1;
+    const dy = y2 - y1;
+    let tmin = 0;
+    let tmax = 1;
+    if (Math.abs(dx) < 1e-6) {
+      if (x1 < rx || x1 > rx + rw) return false;
+    } else {
+      const inv = 1 / dx;
+      let t1 = (rx - x1) * inv;
+      let t2 = (rx + rw - x1) * inv;
+      if (t1 > t2) {
+        const tmp = t1;
+        t1 = t2;
+        t2 = tmp;
+      }
+      tmin = Math.max(tmin, t1);
+      tmax = Math.min(tmax, t2);
+      if (tmin > tmax) return false;
+    }
+    if (Math.abs(dy) < 1e-6) {
+      if (y1 < ry || y1 > ry + rh) return false;
+    } else {
+      const inv = 1 / dy;
+      let t1 = (ry - y1) * inv;
+      let t2 = (ry + rh - y1) * inv;
+      if (t1 > t2) {
+        const tmp = t1;
+        t1 = t2;
+        t2 = tmp;
+      }
+      tmin = Math.max(tmin, t1);
+      tmax = Math.min(tmax, t2);
+      if (tmin > tmax) return false;
+    }
+    return true;
+  }
+
+  private isAudioOccluded(
+    ex: number,
+    ey: number,
+    lx: number,
+    ly: number,
+    obstacles?: ArenaObstacle[],
+    doors?: ArenaDoor[],
+    doorSnapshots?: DoorSnapshot[]
+  ): boolean {
+    if (Math.hypot(ex - lx, ey - ly) < 42) return false;
+    if (obstacles) {
+      for (let i = 0; i < obstacles.length; i++) {
+        const ob = obstacles[i];
+        if (ob.destroyed || this.reusableDestroyedSet.has(ob.id)) continue;
+        if (ob.kind !== 'wall' && ob.kind !== 'pillar') continue;
+        if (this.segmentHitsRect(lx, ly, ex, ey, ob.x, ob.y, ob.w, ob.h)) {
+          return true;
+        }
+      }
+    }
+    if (doors && doors.length > 0) {
+      for (let i = 0; i < doors.length; i++) {
+        const d = doors[i];
+        const snap = doorSnapshots?.find((ds) => ds.id === d.id);
+        const state = snap ? snap.state : d.state;
+        const openAngle = snap ? snap.openAngle : d.openAngle;
+        if (state === 'breached' || openAngle >= 0.55) continue;
+        const ang = d.baseAngle + d.swingDir * openAngle * (Math.PI * 0.56);
+        const dx2 = d.x + Math.cos(ang) * d.length;
+        const dy2 = d.y + Math.sin(ang) * d.length;
+        const rdx = ex - lx;
+        const rdy = ey - ly;
+        const sdx = dx2 - d.x;
+        const sdy = dy2 - d.y;
+        const denom = rdx * sdy - rdy * sdx;
+        if (Math.abs(denom) < 1e-6) continue;
+        const qpx = d.x - lx;
+        const qpy = d.y - ly;
+        const t = (qpx * sdy - qpy * sdx) / denom;
+        const u = (qpx * rdy - qpy * rdx) / denom;
+        if (t > 0.05 && t < 0.95 && u >= 0 && u <= 1) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
   public updateFromArenaSnapshots(
     soldiers: SoldierSnapshot[],
     events: ArenaEventSnapshot[],
@@ -665,7 +799,13 @@ export class SoundManager {
     weather: WeatherMode,
     zoneRadius = 960,
     drones: DroneSnapshot[] = [],
-    simSpeed = 1
+    simSpeed = 1,
+    spatialContext?: {
+      obstacles?: ArenaObstacle[];
+      doors?: ArenaDoor[];
+      doorSnapshots?: DoorSnapshot[];
+      destroyedObstacleIds?: number[];
+    }
   ): void {
     this.lastSimSpeed = simSpeed;
     if (!this.ctx || this.ctx.state !== 'running') return;
@@ -686,6 +826,14 @@ export class SoundManager {
       return;
     }
 
+    this.reusableDestroyedSet.clear();
+    const destroyedIds = spatialContext?.destroyedObstacleIds;
+    if (destroyedIds) {
+      for (let i = 0; i < destroyedIds.length; i++) {
+        this.reusableDestroyedSet.add(destroyedIds[i]);
+      }
+    }
+
     let listener = soldiers.find((s) => s.id === focusedSoldierId && s.alive);
     if (!listener) {
       let bestFit = -Infinity;
@@ -700,17 +848,37 @@ export class SoundManager {
     }
     const lx = listener ? listener.x : 800;
     const ly = listener ? listener.y : 500;
+    const obstacles = spatialContext?.obstacles;
+    const doors = spatialContext?.doors;
+    const doorSnaps = spatialContext?.doorSnapshots;
 
     // Prioridad espacial en disparos para que el operador enfocado nunca quede bloqueado por disparos lejanos
-    const queuedShots: { role: SoldierRole; weaponId?: WeaponId; gain: number; isFocused: boolean }[] = [];
+    const queuedShots: {
+      role: SoldierRole;
+      weaponId?: WeaponId;
+      gain: number;
+      isFocused: boolean;
+      pan: number;
+      occluded: boolean;
+    }[] = [];
     for (let i = 0; i < soldiers.length; i++) {
       const s = soldiers[i];
       const wasFiring = this.prevSoldierFiring.get(s.id) ?? false;
       this.prevSoldierFiring.set(s.id, s.firing);
       if (!isTurbo && s.firing && !wasFiring) {
         const isFocused = s.id === focusedSoldierId;
+        const occluded = isFocused
+          ? false
+          : this.isAudioOccluded(s.x, s.y, lx, ly, obstacles, doors, doorSnaps);
         const gain = isFocused ? 0.96 : this.spatialAttenuation(s.x, s.y, lx, ly) * 0.72;
-        queuedShots.push({ role: s.role, weaponId: s.weaponId, gain, isFocused });
+        queuedShots.push({
+          role: s.role,
+          weaponId: s.weaponId,
+          gain,
+          isFocused,
+          pan: isFocused ? 0 : this.spatialPan(s.x, lx),
+          occluded,
+        });
       }
     }
     if (!isTurbo && queuedShots.length > 0) {
@@ -722,7 +890,9 @@ export class SoundManager {
           queuedShots[i].gain,
           queuedShots[i].isFocused || queuedShots[i].gain >= 0.72,
           i * 0.008,
-          queuedShots[i].weaponId
+          queuedShots[i].weaponId,
+          queuedShots[i].pan,
+          queuedShots[i].occluded
         );
       }
     }
@@ -732,16 +902,21 @@ export class SoundManager {
       const wasFiring = this.prevDroneFiring.get(dr.id) ?? false;
       this.prevDroneFiring.set(dr.id, dr.firing);
       if (!isTurbo && dr.firing && !wasFiring) {
-        this.triggerDroneShot(this.spatialAttenuation(dr.x, dr.y, lx, ly) * 0.7);
+        this.triggerDroneShot(
+          this.spatialAttenuation(dr.x, dr.y, lx, ly) * 0.7,
+          this.spatialPan(dr.x, lx)
+        );
       }
     }
 
     for (let i = 0; i < newEvents.length; i++) {
       const ev = newEvents[i];
       const atten = this.spatialAttenuation(ev.x, ev.y, lx, ly);
+      const pan = this.spatialPan(ev.x, lx);
+      const occluded = this.isAudioOccluded(ev.x, ev.y, lx, ly, obstacles, doors, doorSnaps);
       if (isTurbo) {
         if (ev.kind === 'explosion' || ev.kind === 'flash') {
-          this.triggerExplosion(Math.max(0.28, atten * 0.48), 460);
+          this.triggerExplosion(Math.max(0.28, atten * 0.48), 460, false, pan, occluded);
         } else if (ev.kind === 'kill') {
           this.triggerKillStinger(0.35, 450);
         } else if (ev.kind === 'streak_airstrike') {
@@ -757,20 +932,34 @@ export class SoundManager {
               ? Math.max(0.75, atten)
               : Math.max(0.45, atten),
             130,
-            ev.weapon === 'airstrike' || ev.weapon === 'barrel'
+            ev.weapon === 'airstrike' || ev.weapon === 'barrel',
+            pan,
+            occluded
           );
           break;
         case 'flash':
-          this.triggerFlashbang(Math.max(0.4, atten));
+          this.triggerFlashbang(Math.max(0.4, atten), pan, occluded);
           break;
         case 'ricochet':
-          this.triggerRicochetPing(atten * 0.75);
+          this.triggerRicochetPing(atten * 0.75, pan, occluded);
           break;
         case 'penetration':
-          this.triggerPenetrationThud(atten * 0.7);
+          this.triggerPenetrationThud(atten * 0.7, pan, occluded);
+          break;
+        case 'door_peek':
+          this.triggerDoorCreak(atten * 0.65, pan, occluded);
+          break;
+        case 'door_open':
+          this.triggerDoorCreak(atten * 0.85, pan, occluded);
+          break;
+        case 'door_breach':
+          this.triggerDoorBreach(Math.max(0.55, atten), pan, occluded);
+          break;
+        case 'shield_block':
+          this.triggerShieldRicochet(Math.max(0.42, atten), pan, occluded);
           break;
         case 'grenade':
-          this.triggerGrenadeThrow(atten);
+          this.triggerGrenadeThrow(atten, pan, occluded);
           break;
         case 'heal':
         case 'revive':
@@ -778,13 +967,18 @@ export class SoundManager {
           this.triggerHealChime(ev.kind === 'revive' ? Math.max(0.55, atten) : atten);
           break;
         case 'downed':
-          this.triggerArmorHit(Math.max(0.45, atten), ev.targetId === focusedSoldierId);
+          this.triggerArmorHit(Math.max(0.45, atten), ev.targetId === focusedSoldierId, pan, occluded);
           break;
         case 'melee':
-          this.triggerMeleeStrike(atten);
+          this.triggerMeleeStrike(atten, pan, occluded);
           break;
         case 'hit':
-          this.triggerArmorHit(atten * 0.8, ev.targetId === focusedSoldierId || ev.actorId === focusedSoldierId);
+          this.triggerArmorHit(
+            atten * 0.8,
+            ev.targetId === focusedSoldierId || ev.actorId === focusedSoldierId,
+            pan,
+            occluded
+          );
           break;
         case 'kill':
           this.triggerKillStinger(ev.actorId === focusedSoldierId ? 0.9 : atten * 0.65);
@@ -796,13 +990,13 @@ export class SoundManager {
           }
           break;
         case 'emp':
-          this.triggerEmpShock(Math.max(0.4, atten));
+          this.triggerEmpShock(Math.max(0.4, atten), pan, occluded);
           break;
         case 'smoke':
-          this.triggerSmokeHiss(Math.max(0.35, atten));
+          this.triggerSmokeHiss(Math.max(0.35, atten), pan, occluded);
           break;
         case 'destroy':
-          this.triggerStructureDestroy(Math.max(0.38, atten));
+          this.triggerStructureDestroy(Math.max(0.38, atten), pan, occluded);
           break;
         case 'streak_drone':
         case 'streak_sentry':
@@ -812,7 +1006,7 @@ export class SoundManager {
           this.triggerHealChime(Math.max(0.55, atten));
           break;
         case 'streak_jammer':
-          this.triggerEmpShock(Math.max(0.45, atten));
+          this.triggerEmpShock(Math.max(0.45, atten), pan, occluded);
           break;
         case 'streak_airstrike':
           this.triggerAirstrikeWarning(0.85);
@@ -836,7 +1030,9 @@ export class SoundManager {
     intensity: number,
     highPriority = false,
     delayOffsetSec = 0,
-    weaponId?: WeaponId
+    weaponId?: WeaponId,
+    pan = 0,
+    occluded = false
   ): void {
     if (!this.ctx || !this.compressor || !this.crackBuffer || this.muted) return;
     const nowMs = performance.now();
@@ -844,7 +1040,7 @@ export class SoundManager {
     if (delayOffsetSec === 0 && nowMs - this.lastShotAt < minCooldown) return;
     this.lastShotAt = nowMs;
 
-    const amp = Math.max(0.18, Math.min(1, intensity));
+    const amp = Math.max(0.18, Math.min(1, intensity)) * (occluded ? 0.65 : 1.0);
     const wClass = weaponId ? WEAPON_CATALOG[weaponId]?.weaponClass : undefined;
     const sampleKey: AudioAssetKey =
       wClass === 'sniper' || role === 'sniper'
@@ -861,6 +1057,8 @@ export class SoundManager {
         intensity: wClass === 'shotgun' ? Math.min(1.15, amp * 1.12) : amp,
         delaySec: delayOffsetSec,
         playbackRate: rate,
+        pan,
+        occluded,
       })
     ) {
       return;
@@ -964,14 +1162,14 @@ export class SoundManager {
     }
   }
 
-  private triggerArmorHit(intensity: number, highPriority = false): void {
+  private triggerArmorHit(intensity: number, highPriority = false, pan = 0, occluded = false): void {
     if (!this.ctx || !this.compressor || this.muted) return;
     const nowMs = performance.now();
     if (nowMs - this.lastHitAt < (highPriority ? 35 : 65)) return;
     this.lastHitAt = nowMs;
 
     const amp = Math.max(0.15, Math.min(1, intensity));
-    if (this.playSampled('armor_hit', { intensity: amp })) return;
+    if (this.playSampled('armor_hit', { intensity: amp, pan, occluded })) return;
 
     const ctx = this.ctx;
     const now = ctx.currentTime;
@@ -990,20 +1188,21 @@ export class SoundManager {
     g.gain.exponentialRampToValueAtTime(0.001, now + 0.045);
     thud.connect(lp);
     lp.connect(g);
-    g.connect(this.compressor);
+    g.connect(this.connectSpatialNode(ctx, this.compressor, pan, occluded));
     thud.start(now, Math.random() * 0.5, 0.05);
   }
 
-  private triggerGrenadeThrow(intensity: number): void {
+  private triggerGrenadeThrow(intensity: number, pan = 0, occluded = false): void {
     if (!this.ctx || !this.compressor || this.muted) return;
     const nowMs = performance.now();
     if (nowMs - this.lastGrenadeThrowAt < 180) return;
     this.lastGrenadeThrowAt = nowMs;
 
     const amp = Math.max(0.2, Math.min(1, intensity));
-    if (this.playSampled('grenade_throw', { intensity: amp })) return;
+    if (this.playSampled('grenade_throw', { intensity: amp, pan, occluded })) return;
 
     const now = this.ctx.currentTime;
+    const dest = this.connectSpatialNode(this.ctx, this.compressor, pan, occluded);
 
     // Clic mecánico de espoleta + ráfaga de lanzamiento
     const buf = this.crackBuffer || this.noiseBuffer;
@@ -1019,7 +1218,7 @@ export class SoundManager {
       pg.gain.exponentialRampToValueAtTime(0.001, now + 0.025);
       pin.connect(hp);
       hp.connect(pg);
-      pg.connect(this.compressor);
+      pg.connect(dest);
       pin.start(now, 0.1, 0.03);
     }
 
@@ -1036,13 +1235,19 @@ export class SoundManager {
       wg.gain.exponentialRampToValueAtTime(0.001, now + 0.16);
       whoosh.connect(bp);
       bp.connect(wg);
-      wg.connect(this.compressor);
+      wg.connect(dest);
       whoosh.start(now);
       whoosh.stop(now + 0.17);
     }
   }
 
-  private triggerExplosion(intensity = 0.85, minCooldownMs = 130, heavyBlast = false): void {
+  private triggerExplosion(
+    intensity = 0.85,
+    minCooldownMs = 130,
+    heavyBlast = false,
+    pan = 0,
+    occluded = false
+  ): void {
     if (!this.ctx || !this.compressor || this.muted) return;
     const nowMs = performance.now();
     if (nowMs - this.lastExplosionAt < minCooldownMs) return;
@@ -1053,6 +1258,8 @@ export class SoundManager {
       this.playSampled('explosion', {
         intensity: heavyBlast ? Math.min(1.15, amp * 1.12) : amp,
         playbackRate: heavyBlast ? 0.86 : 1.0,
+        pan,
+        occluded,
       })
     ) {
       return;
@@ -1060,7 +1267,8 @@ export class SoundManager {
 
     const ctx = this.ctx;
     const now = ctx.currentTime;
-    const satTarget = this.gunSaturator || this.compressor;
+    const satTarget = this.connectSpatialNode(ctx, this.gunSaturator || this.compressor, pan, occluded);
+    const compTarget = this.connectSpatialNode(ctx, this.compressor, pan, occluded);
 
     // Detonación real sin onda sinusoidal descendente caricaturesca:
     // 1) Estallido seco de onda expansiva saturada
@@ -1095,23 +1303,24 @@ export class SoundManager {
 
       blast.connect(lp);
       lp.connect(nGain);
-      nGain.connect(this.compressor);
+      nGain.connect(compTarget);
       blast.start(now);
       blast.stop(now + 0.6);
     }
   }
 
-  private triggerMeleeStrike(intensity = 0.7): void {
+  private triggerMeleeStrike(intensity = 0.7, pan = 0, occluded = false): void {
     if (!this.ctx || !this.compressor || this.muted) return;
     const nowMs = performance.now();
     if (nowMs - this.lastMeleeAt < 110) return;
     this.lastMeleeAt = nowMs;
 
     const amp = Math.max(0.2, Math.min(1, intensity));
-    if (this.playSampled('melee_hit', { intensity: amp })) return;
+    if (this.playSampled('melee_hit', { intensity: amp, pan, occluded })) return;
 
     const ctx = this.ctx;
     const now = ctx.currentTime;
+    const dest = this.connectSpatialNode(ctx, this.compressor, pan, occluded);
 
     // Golpe seco grave en cuerpo/equipo
     const osc = ctx.createOscillator();
@@ -1122,7 +1331,7 @@ export class SoundManager {
     g.gain.setValueAtTime(0.28 * amp, now);
     g.gain.exponentialRampToValueAtTime(0.001, now + 0.12);
     osc.connect(g);
-    g.connect(this.compressor);
+    g.connect(dest);
     osc.start(now);
     osc.stop(now + 0.125);
 
@@ -1140,22 +1349,23 @@ export class SoundManager {
       cg.gain.exponentialRampToValueAtTime(0.001, now + 0.065);
       crunch.connect(bp);
       bp.connect(cg);
-      cg.connect(this.compressor);
+      cg.connect(dest);
       crunch.start(now, Math.random() * 0.4, 0.075);
     }
   }
 
-  private triggerStructureDestroy(intensity = 0.65): void {
+  private triggerStructureDestroy(intensity = 0.65, pan = 0, occluded = false): void {
     if (!this.ctx || !this.compressor || this.muted) return;
     const nowMs = performance.now();
     if (nowMs - this.lastDestroyAt < 120) return;
     this.lastDestroyAt = nowMs;
 
     const amp = Math.max(0.2, Math.min(1, intensity));
-    if (this.playSampled('structure_destroy', { intensity: amp })) return;
+    if (this.playSampled('structure_destroy', { intensity: amp, pan, occluded })) return;
 
     const ctx = this.ctx;
     const now = ctx.currentTime;
+    const dest = this.connectSpatialNode(ctx, this.compressor, pan, occluded);
     const buf = this.crackBuffer || this.noiseBuffer;
     if (buf) {
       const shatter = ctx.createBufferSource();
@@ -1170,7 +1380,7 @@ export class SoundManager {
       sg.gain.exponentialRampToValueAtTime(0.001, now + 0.19);
       shatter.connect(bp);
       bp.connect(sg);
-      sg.connect(this.compressor);
+      sg.connect(dest);
       shatter.start(now, Math.random() * 0.4, 0.2);
     }
     if (this.noiseBuffer) {
@@ -1185,7 +1395,7 @@ export class SoundManager {
       cg.gain.exponentialRampToValueAtTime(0.001, now + 0.26);
       collapse.connect(lp);
       lp.connect(cg);
-      cg.connect(this.compressor);
+      cg.connect(dest);
       collapse.start(now, 0, 0.28);
     }
   }
@@ -1295,13 +1505,14 @@ export class SoundManager {
     }
   }
 
-  private triggerEmpShock(intensity = 0.8): void {
+  private triggerEmpShock(intensity = 0.8, pan = 0, occluded = false): void {
     if (!this.ctx || !this.compressor || this.muted) return;
     const amp = Math.max(0.2, Math.min(1, intensity));
-    if (this.playSampled('emp_shock', { intensity: amp })) return;
+    if (this.playSampled('emp_shock', { intensity: amp, pan, occluded })) return;
 
     const ctx = this.ctx;
     const now = ctx.currentTime;
+    const dest = this.connectSpatialNode(ctx, this.compressor, pan, occluded);
 
     const osc = ctx.createOscillator();
     const g = ctx.createGain();
@@ -1311,7 +1522,7 @@ export class SoundManager {
     g.gain.setValueAtTime(0.22 * amp, now);
     g.gain.exponentialRampToValueAtTime(0.001, now + 0.3);
     osc.connect(g);
-    g.connect(this.compressor);
+    g.connect(dest);
     osc.start(now);
     osc.stop(now + 0.31);
 
@@ -1327,14 +1538,14 @@ export class SoundManager {
       ag.gain.exponentialRampToValueAtTime(0.001, now + 0.22);
       arc.connect(hp);
       hp.connect(ag);
-      ag.connect(this.compressor);
+      ag.connect(dest);
       arc.start(now, Math.random() * 0.4, 0.24);
     }
   }
 
-  private triggerSmokeHiss(intensity = 0.7): void {
+  private triggerSmokeHiss(intensity = 0.7, pan = 0, occluded = false): void {
     if (!this.ctx || !this.compressor || this.muted) return;
-    if (this.playSampled('smoke_hiss', { intensity })) return;
+    if (this.playSampled('smoke_hiss', { intensity, pan, occluded })) return;
     if (!this.noiseBuffer) return;
 
     const now = this.ctx.currentTime;
@@ -1348,7 +1559,7 @@ export class SoundManager {
     g.gain.exponentialRampToValueAtTime(0.001, now + 0.45);
     src.connect(bp);
     bp.connect(g);
-    g.connect(this.compressor);
+    g.connect(this.connectSpatialNode(this.ctx, this.compressor, pan, occluded));
     src.start(now);
     src.stop(now + 0.46);
   }
@@ -1371,18 +1582,18 @@ export class SoundManager {
     osc.stop(now + 0.27);
   }
 
-  private triggerDroneShot(intensity = 0.65): void {
+  private triggerDroneShot(intensity = 0.65, pan = 0): void {
     if (!this.ctx || !this.compressor || !this.crackBuffer || this.muted) return;
     const nowMs = performance.now();
     if (nowMs - this.lastDroneShotAt < 58) return;
     this.lastDroneShotAt = nowMs;
 
     const amp = Math.max(0.2, Math.min(1, intensity));
-    if (this.playSampled('drone_shot', { intensity: amp })) return;
+    if (this.playSampled('drone_shot', { intensity: amp, pan })) return;
 
     const ctx = this.ctx;
     const now = ctx.currentTime;
-    const satTarget = this.gunSaturator || this.compressor;
+    const satTarget = this.connectSpatialNode(ctx, this.gunSaturator || this.compressor, pan, false);
 
     // Estampido balístico corto de torreta ligera (respaldo procedural)
     const src = ctx.createBufferSource();
@@ -1576,16 +1787,17 @@ export class SoundManager {
     }
   }
 
-  private triggerFlashbang(intensity = 0.85): void {
+  private triggerFlashbang(intensity = 0.85, pan = 0, occluded = false): void {
     if (!this.ctx || !this.compressor || this.muted) return;
     const nowMs = performance.now();
     if (nowMs - this.lastFlashAt < 220) return;
     this.lastFlashAt = nowMs;
 
-    const amp = Math.max(0.25, Math.min(1, intensity));
+    const amp = Math.max(0.25, Math.min(1, intensity)) * (occluded ? 0.55 : 1);
     const ctx = this.ctx;
     const now = ctx.currentTime;
-    const satTarget = this.gunSaturator || this.compressor;
+    const satTarget = this.connectSpatialNode(ctx, this.gunSaturator || this.compressor, pan, occluded);
+    const compTarget = this.connectSpatialNode(ctx, this.compressor, pan, occluded);
 
     if (this.crackBuffer) {
       const pop = ctx.createBufferSource();
@@ -1611,21 +1823,22 @@ export class SoundManager {
       rg.gain.setValueAtTime(0.045 * amp, now + 0.02);
       rg.gain.exponentialRampToValueAtTime(0.0005, now + 0.65);
       ringOsc.connect(rg);
-      rg.connect(this.compressor);
+      rg.connect(compTarget);
       ringOsc.start(now + 0.02);
       ringOsc.stop(now + 0.68);
     }
   }
 
-  private triggerRicochetPing(intensity = 0.55): void {
+  private triggerRicochetPing(intensity = 0.55, pan = 0, occluded = false): void {
     if (!this.ctx || !this.compressor || this.muted) return;
     const nowMs = performance.now();
     if (nowMs - this.lastRicochetAt < 90) return;
     this.lastRicochetAt = nowMs;
 
-    const amp = Math.max(0.15, Math.min(0.9, intensity));
+    const amp = Math.max(0.15, Math.min(0.9, intensity)) * (occluded ? 0.6 : 1);
     const ctx = this.ctx;
     const now = ctx.currentTime;
+    const dest = this.connectSpatialNode(ctx, this.compressor, pan, occluded);
     const osc = ctx.createOscillator();
     const g = ctx.createGain();
     osc.type = 'triangle';
@@ -1635,18 +1848,18 @@ export class SoundManager {
     g.gain.setValueAtTime(0.12 * amp, now);
     g.gain.exponentialRampToValueAtTime(0.0008, now + 0.12);
     osc.connect(g);
-    g.connect(this.compressor);
+    g.connect(dest);
     osc.start(now);
     osc.stop(now + 0.13);
   }
 
-  private triggerPenetrationThud(intensity = 0.5): void {
+  private triggerPenetrationThud(intensity = 0.5, pan = 0, occluded = false): void {
     if (!this.ctx || !this.compressor || this.muted) return;
     const nowMs = performance.now();
     if (nowMs - this.lastPenetrationAt < 85) return;
     this.lastPenetrationAt = nowMs;
 
-    const amp = Math.max(0.15, Math.min(0.85, intensity));
+    const amp = Math.max(0.15, Math.min(0.85, intensity)) * (occluded ? 0.68 : 1);
     const buf = this.crackBuffer || this.noiseBuffer;
     if (!buf) return;
     const ctx = this.ctx;
@@ -1662,8 +1875,141 @@ export class SoundManager {
     g.gain.exponentialRampToValueAtTime(0.001, now + 0.055);
     src.connect(lp);
     lp.connect(g);
-    g.connect(this.compressor);
+    g.connect(this.connectSpatialNode(ctx, this.compressor, pan, occluded));
     src.start(now, Math.random() * 0.4, 0.06);
+  }
+
+  private triggerDoorCreak(intensity = 0.6, pan = 0, occluded = false): void {
+    if (!this.ctx || !this.compressor || this.muted) return;
+    const nowMs = performance.now();
+    if (nowMs - this.lastDoorCreakAt < 180) return;
+    this.lastDoorCreakAt = nowMs;
+
+    const amp = Math.max(0.14, Math.min(0.9, intensity)) * (occluded ? 0.65 : 1);
+    const ctx = this.ctx;
+    const now = ctx.currentTime;
+    const dest = this.connectSpatialNode(ctx, this.compressor, pan, occluded);
+
+    // Chasquido metálico del pestillo + leve crujido de bisagra
+    const buf = this.crackBuffer || this.noiseBuffer;
+    if (buf) {
+      const latch = ctx.createBufferSource();
+      latch.buffer = buf;
+      const bp = ctx.createBiquadFilter();
+      bp.type = 'bandpass';
+      bp.frequency.value = 2100 + Math.random() * 350;
+      bp.Q.value = 3.2;
+      const lg = ctx.createGain();
+      lg.gain.setValueAtTime(0.16 * amp, now);
+      lg.gain.exponentialRampToValueAtTime(0.001, now + 0.036);
+      latch.connect(bp);
+      bp.connect(lg);
+      lg.connect(dest);
+      latch.start(now, 0.08, 0.04);
+    }
+
+    const hinge = ctx.createOscillator();
+    const hg = ctx.createGain();
+    hinge.type = 'sawtooth';
+    hinge.frequency.setValueAtTime(210 + Math.random() * 50, now + 0.02);
+    hinge.frequency.exponentialRampToValueAtTime(145, now + 0.19);
+    const lp = ctx.createBiquadFilter();
+    lp.type = 'lowpass';
+    lp.frequency.value = 540;
+    hg.gain.setValueAtTime(0.055 * amp, now + 0.02);
+    hg.gain.exponentialRampToValueAtTime(0.0008, now + 0.2);
+    hinge.connect(lp);
+    lp.connect(hg);
+    hg.connect(dest);
+    hinge.start(now + 0.02);
+    hinge.stop(now + 0.21);
+  }
+
+  private triggerDoorBreach(intensity = 0.85, pan = 0, occluded = false): void {
+    if (!this.ctx || !this.compressor || this.muted) return;
+    const nowMs = performance.now();
+    if (nowMs - this.lastDoorBreachAt < 140) return;
+    this.lastDoorBreachAt = nowMs;
+
+    const amp = Math.max(0.25, Math.min(1.05, intensity)) * (occluded ? 0.68 : 1);
+    const ctx = this.ctx;
+    const now = ctx.currentTime;
+    const dest = this.connectSpatialNode(ctx, this.gunSaturator || this.compressor, pan, occluded);
+
+    // Golpe seco de bota táctica + astillamiento del marco
+    if (this.noiseBuffer) {
+      const kick = ctx.createBufferSource();
+      kick.buffer = this.noiseBuffer;
+      const lp = ctx.createBiquadFilter();
+      lp.type = 'lowpass';
+      lp.frequency.setValueAtTime(360, now);
+      lp.frequency.exponentialRampToValueAtTime(75, now + 0.16);
+      const kg = ctx.createGain();
+      kg.gain.setValueAtTime(0.55 * amp, now);
+      kg.gain.exponentialRampToValueAtTime(0.001, now + 0.17);
+      kick.connect(lp);
+      lp.connect(kg);
+      kg.connect(dest);
+      kick.start(now, 0, 0.18);
+    }
+    if (this.crackBuffer) {
+      const splinter = ctx.createBufferSource();
+      splinter.buffer = this.crackBuffer;
+      const bp = ctx.createBiquadFilter();
+      bp.type = 'bandpass';
+      bp.frequency.setValueAtTime(1420, now + 0.012);
+      bp.frequency.exponentialRampToValueAtTime(420, now + 0.22);
+      bp.Q.value = 1.05;
+      const sg = ctx.createGain();
+      sg.gain.setValueAtTime(0.46 * amp, now + 0.012);
+      sg.gain.exponentialRampToValueAtTime(0.001, now + 0.23);
+      splinter.connect(bp);
+      bp.connect(sg);
+      sg.connect(dest);
+      splinter.start(now + 0.012, Math.random() * 0.4, 0.24);
+    }
+  }
+
+  private triggerShieldRicochet(intensity = 0.65, pan = 0, occluded = false): void {
+    if (!this.ctx || !this.compressor || this.muted) return;
+    const nowMs = performance.now();
+    if (nowMs - this.lastShieldBlockAt < 65) return;
+    this.lastShieldBlockAt = nowMs;
+
+    const amp = Math.max(0.18, Math.min(0.95, intensity)) * (occluded ? 0.62 : 1);
+    const ctx = this.ctx;
+    const now = ctx.currentTime;
+    const dest = this.connectSpatialNode(ctx, this.compressor, pan, occluded);
+
+    // Impacto metálico sobre placa balística AR500 del escudo
+    const ping = ctx.createOscillator();
+    const pg = ctx.createGain();
+    ping.type = 'triangle';
+    ping.frequency.setValueAtTime(1850 + Math.random() * 480, now);
+    ping.frequency.exponentialRampToValueAtTime(760, now + 0.09);
+    pg.gain.setValueAtTime(0.16 * amp, now);
+    pg.gain.exponentialRampToValueAtTime(0.0008, now + 0.1);
+    ping.connect(pg);
+    pg.connect(dest);
+    ping.start(now);
+    ping.stop(now + 0.11);
+
+    const buf = this.crackBuffer || this.noiseBuffer;
+    if (buf) {
+      const thud = ctx.createBufferSource();
+      thud.buffer = buf;
+      const bp = ctx.createBiquadFilter();
+      bp.type = 'bandpass';
+      bp.frequency.value = 520;
+      bp.Q.value = 1.6;
+      const tg = ctx.createGain();
+      tg.gain.setValueAtTime(0.24 * amp, now);
+      tg.gain.exponentialRampToValueAtTime(0.001, now + 0.045);
+      thud.connect(bp);
+      bp.connect(tg);
+      tg.connect(dest);
+      thud.start(now, Math.random() * 0.4, 0.05);
+    }
   }
 
   public dispose(): void {

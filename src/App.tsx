@@ -21,17 +21,21 @@ import {
   AMMO_CATALOG,
   AmmoType,
   ArenaEventSnapshot,
+  ArenaMapData,
   ArenaMapKey,
   ArenaSubMode,
   ArenaWeaponKind,
   DeployableKind,
   DeployableSnapshot,
+  DoorSnapshot,
+  DoorState,
   DroneKind,
   DroneSnapshot,
   FitnessHistoryPoint,
   GraphicsQualitySetting,
   GraphicsQualityTier,
   GrenadeKind,
+  OpticKind,
   ProjectileSnapshot,
   RaceFinishPayload,
   ROLE_LABELS,
@@ -42,6 +46,7 @@ import {
   SoldierRole,
   SoldierSnapshot,
   SQUAD_ROSTER,
+  TacticalActionKind,
   TrainingReportPayload,
   WEAPON_CATALOG,
   WeaponId,
@@ -93,6 +98,15 @@ const IDX_TO_WEAPON_ID: WeaponId[] = [
   'vector',
   'usp45',
 ];
+const IDX_TO_DOOR_STATE: DoorState[] = ['closed', 'ajar', 'open', 'breached'];
+const IDX_TO_OPTIC: OpticKind[] = ['holo', 'acog', 'scope', 'iron'];
+const IDX_TO_TACTICAL_ACTION: TacticalActionKind[] = [
+  'none',
+  'kick_door',
+  'peek_door',
+  'pie_corner',
+  'shield_advance',
+];
 const IDX_TO_EV = [
   'kill',
   'grenade',
@@ -115,6 +129,10 @@ const IDX_TO_EV = [
   'streak_sentry',
   'streak_supply',
   'streak_jammer',
+  'door_peek',
+  'door_open',
+  'door_breach',
+  'shield_block',
 ] as const;
 const IDX_TO_WEAPON: ArenaWeaponKind[] = [
   'rifle',
@@ -135,6 +153,7 @@ const IDX_TO_WEAPON: ArenaWeaponKind[] = [
   'sentry',
   'jammer',
   'bleed',
+  'shield',
 ];
 
 function mergeHistoryPoints(
@@ -160,6 +179,8 @@ function EvoRaceApp() {
   const smokeCloudsRef = useRef<SmokeCloudSnapshot[]>([]);
   const dronesRef = useRef<DroneSnapshot[]>([]);
   const deployablesRef = useRef<DeployableSnapshot[]>([]);
+  const doorsRef = useRef<DoorSnapshot[]>([]);
+  const arenaMapRef = useRef<ArenaMapData | null>(null);
   const airstrikesRef = useRef<AirstrikeSnapshot[]>([]);
   const destroyedObstaclesRef = useRef<number[]>([]);
   const arenaEventsRef = useRef<ArenaEventSnapshot[]>([]);
@@ -510,6 +531,7 @@ function EvoRaceApp() {
               weatherRef.current = st.weather;
               simSpeedRef.current = st.simSpeed;
               zoneRadiusRef.current = st.zoneRadius;
+              arenaMapRef.current = st.arenaMap;
               if (prevPhase !== 'RACING' && st.phase === 'RACING') {
                 soundManager.playRoundStart();
               }
@@ -534,6 +556,7 @@ function EvoRaceApp() {
               smokeCloudsRef.current = msg.smokeClouds || [];
               dronesRef.current = msg.drones || [];
               deployablesRef.current = msg.deployables || [];
+              doorsRef.current = msg.doors || [];
               airstrikesRef.current = msg.airstrikes || [];
               destroyedObstaclesRef.current = msg.destroyedObstacleIds || [];
               arenaEventsRef.current = [];
@@ -553,7 +576,13 @@ function EvoRaceApp() {
                 weatherRef.current,
                 zr,
                 msg.drones || [],
-                simSpeedRef.current
+                simSpeedRef.current,
+                {
+                  obstacles: arenaMapRef.current?.obstacles,
+                  doors: arenaMapRef.current?.doors,
+                  doorSnapshots: doorsRef.current,
+                  destroyedObstacleIds: destroyedObstaclesRef.current,
+                }
               );
               break;
             }
@@ -610,6 +639,8 @@ function EvoRaceApp() {
                   reloading: Boolean(flags & 256),
                   stunned: Boolean(flags & 512),
                   throwing: Boolean(flags & 1024),
+                  hasShield: Boolean(flags & 262144),
+                  lightOn: Boolean(flags & 524288),
                   ammo: arr[15] ?? 0,
                   maxAmmo: arr[16] ?? 20,
                   grenadesLeft: arr[17] ?? 0,
@@ -622,6 +653,11 @@ function EvoRaceApp() {
                   rays: [arr[11], arr[12], arr[13], arr[14]],
                   aiState: typeof arr[21] === 'string' ? (arr[21] as SoldierSnapshot['aiState']) : undefined,
                   aiPath: aiPath.length > 0 ? aiPath : undefined,
+                  shieldHp: arr[35] ?? 0,
+                  maxShieldHp: arr[36] ?? 0,
+                  tacticalAction:
+                    typeof arr[37] === 'number' ? IDX_TO_TACTICAL_ACTION[arr[37]] ?? 'none' : 'none',
+                  opticKind: typeof arr[38] === 'number' ? IDX_TO_OPTIC[arr[38]] ?? 'iron' : 'iron',
                 };
               });
 
@@ -700,6 +736,15 @@ function EvoRaceApp() {
                 progress: arr[9],
               }));
 
+              const decodedDoors: DoorSnapshot[] = Array.isArray(msg.drs)
+                ? msg.drs.map((arr: number[]) => ({
+                    id: arr[0],
+                    openAngle: (arr[1] ?? 0) / 100,
+                    state: IDX_TO_DOOR_STATE[arr[2]] ?? 'closed',
+                    hp: arr[3] ?? 0,
+                  }))
+                : doorsRef.current;
+
               const decodedEvents: ArenaEventSnapshot[] = (msg.ev || []).map((arr: number[]) => ({
                 seq: arr[0],
                 timeMs: arr[1],
@@ -718,6 +763,7 @@ function EvoRaceApp() {
               smokeCloudsRef.current = decodedSmoke;
               dronesRef.current = decodedDrones;
               deployablesRef.current = decodedDeployables;
+              doorsRef.current = decodedDoors;
               airstrikesRef.current = decodedAirstrikes;
               destroyedObstaclesRef.current = Array.isArray(msg.do) ? msg.do : [];
               if (decodedEvents.length > 0) {
@@ -725,7 +771,7 @@ function EvoRaceApp() {
                 if (arenaEventsRef.current.length > 80) {
                   arenaEventsRef.current.splice(0, arenaEventsRef.current.length - 80);
                 }
-                if (decodedEvents.some((e) => e.kind !== 'hit')) {
+                if (decodedEvents.some((e) => e.kind !== 'hit' && e.kind !== 'shield_block')) {
                   setCombatLogVersion((v) => v + 1);
                 }
               }
@@ -738,7 +784,13 @@ function EvoRaceApp() {
                 weatherRef.current,
                 msg.zr,
                 decodedDrones,
-                simSpeedRef.current
+                simSpeedRef.current,
+                {
+                  obstacles: arenaMapRef.current?.obstacles,
+                  doors: arenaMapRef.current?.doors,
+                  doorSnapshots: decodedDoors,
+                  destroyedObstacleIds: destroyedObstaclesRef.current,
+                }
               );
 
               const now = performance.now();
@@ -1042,6 +1094,8 @@ function EvoRaceApp() {
     smokeCloudsRef.current = [];
     dronesRef.current = [];
     deployablesRef.current = [];
+    doorsRef.current = [];
+    arenaMapRef.current = null;
     airstrikesRef.current = [];
     destroyedObstaclesRef.current = [];
     arenaEventsRef.current = [];
@@ -1447,10 +1501,13 @@ function EvoRaceApp() {
 
           <button
             type="button"
-            onClick={() => setRoomsOpen(true)}
+            onClick={() => {
+              soundManager.playUiClick();
+              setRoomsOpen(true);
+            }}
             disabled={!room}
             title="Salas multijugador y saldo"
-            className={`min-h-[38px] px-2 sm:px-2.5 rounded-lg bg-[#090D16] hover:bg-slate-800 border border-[#243044] text-xs font-mono font-bold tabular-nums text-amber-300 flex items-center gap-1.5 ${focusRing}`}
+            className={`min-h-[40px] px-2.5 rounded-lg bg-[#090D16] hover:bg-slate-800 border border-[#243044] text-xs font-mono font-bold tabular-nums text-amber-300 flex items-center gap-1.5 ${focusRing}`}
           >
             <Users className="w-3.5 h-3.5 text-cyan-400" aria-hidden="true" />
             <span>
@@ -1463,7 +1520,7 @@ function EvoRaceApp() {
             <button
               type="button"
               onClick={() => sendWs({ type: 'user:claim_bonus' })}
-              className={`min-h-[38px] px-2.5 bg-emerald-400 hover:bg-emerald-300 text-slate-950 font-bold text-xs rounded-lg flex items-center gap-1 whitespace-nowrap ${focusRing}`}
+              className={`min-h-[40px] px-2.5 bg-emerald-400 hover:bg-emerald-300 text-slate-950 font-bold text-xs rounded-lg flex items-center gap-1 whitespace-nowrap ${focusRing}`}
             >
               <Gift className="w-3.5 h-3.5" aria-hidden="true" />
               +500
@@ -1476,7 +1533,7 @@ function EvoRaceApp() {
               onClick={toggleFullscreen}
               aria-label={isFullscreen ? 'Salir de pantalla completa' : 'Pantalla completa'}
               title={isFullscreen ? 'Salir de pantalla completa' : 'Pantalla completa'}
-              className={`min-h-[38px] px-2 rounded-lg bg-[#090D16] hover:bg-slate-800 border border-[#243044] text-slate-300 hover:text-white flex items-center justify-center ${focusRing}`}
+              className={`min-h-[40px] px-2.5 rounded-lg bg-[#090D16] hover:bg-slate-800 border border-[#243044] text-slate-300 hover:text-white flex items-center justify-center ${focusRing}`}
             >
               {isFullscreen ? (
                 <Minimize2 className="w-3.5 h-3.5" aria-hidden="true" />
@@ -1668,6 +1725,32 @@ function EvoRaceApp() {
                       </div>
                     </div>
                   </div>
+                  {focusedSoldier.hasShield && (
+                    <div className="text-[10px]">
+                      <div className="flex justify-between text-sky-300">
+                        <span>ESCUDO BALÍSTICO</span>
+                        <span>{focusedSoldier.shieldHp ?? 0}</span>
+                      </div>
+                      <div className="h-1 bg-slate-900 rounded-full overflow-hidden mt-0.5">
+                        <div
+                          className="h-full bg-sky-400"
+                          style={{
+                            width: `${Math.max(
+                              0,
+                              Math.min(
+                                100,
+                                Math.round(
+                                  ((focusedSoldier.shieldHp ?? 0) /
+                                    Math.max(1, focusedSoldier.maxShieldHp ?? 1)) *
+                                    100
+                                )
+                              )
+                            )}%`,
+                          }}
+                        />
+                      </div>
+                    </div>
+                  )}
 
                   {(focusedSoldier.wounds?.head ||
                     focusedSoldier.wounds?.torso ||
@@ -1705,6 +1788,7 @@ function EvoRaceApp() {
                 smokeCloudsRef={smokeCloudsRef}
                 dronesRef={dronesRef}
                 deployablesRef={deployablesRef}
+                doorsRef={doorsRef}
                 airstrikesRef={airstrikesRef}
                 destroyedObstaclesRef={destroyedObstaclesRef}
                 arenaEventsRef={arenaEventsRef}
@@ -1727,6 +1811,7 @@ function EvoRaceApp() {
                 smokeCloudsRef={smokeCloudsRef}
                 dronesRef={dronesRef}
                 deployablesRef={deployablesRef}
+                doorsRef={doorsRef}
                 airstrikesRef={airstrikesRef}
                 destroyedObstaclesRef={destroyedObstaclesRef}
                 arenaEventsRef={arenaEventsRef}

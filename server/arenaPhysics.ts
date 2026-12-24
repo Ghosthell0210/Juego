@@ -2,6 +2,7 @@ import {
   AMMO_CATALOG,
   AmmoType,
   AirstrikeSnapshot,
+  ArenaDoor,
   ArenaEventKind,
   ArenaEventSnapshot,
   ArenaMapData,
@@ -10,9 +11,11 @@ import {
   ArenaWeaponKind,
   DeployableKind,
   DeployableSnapshot,
+  DoorSnapshot,
   DroneKind,
   DroneSnapshot,
   GrenadeKind,
+  OpticKind,
   ProjectileSnapshot,
   ROLE_WEAPONS,
   SmokeCloudSnapshot,
@@ -22,6 +25,7 @@ import {
   SoldierWounds,
   SQUAD_ROLE_PATTERN,
   StreakKind,
+  TacticalActionKind,
   Vec2,
   WEAPON_CATALOG,
   WeaponId,
@@ -170,6 +174,13 @@ export interface PhysicsSoldier {
   aiGoalY: number;
   repathTimer: number;
   recoilBloom: number;
+  hasShield: boolean;
+  shieldHp: number;
+  maxShieldHp: number;
+  lightOn: boolean;
+  tacticalAction: TacticalActionKind;
+  opticKind: OpticKind;
+  kickTimer: number;
   pendingGrenade?: {
     targetX: number;
     targetY: number;
@@ -376,17 +387,71 @@ function segmentIntersectsCircle(
   return Math.hypot(cx - closestX, cy - closestY) <= radius;
 }
 
+function getDoorSegment(d: ArenaDoor): { x1: number; y1: number; x2: number; y2: number; nx: number; ny: number } {
+  const ang = d.baseAngle + d.swingDir * d.openAngle * (Math.PI * 0.56);
+  const cos = Math.cos(ang);
+  const sin = Math.sin(ang);
+  return {
+    x1: d.x,
+    y1: d.y,
+    x2: d.x + cos * d.length,
+    y2: d.y + sin * d.length,
+    nx: -sin,
+    ny: cos,
+  };
+}
+
+function segmentsIntersectT(
+  x1: number,
+  y1: number,
+  x2: number,
+  y2: number,
+  x3: number,
+  y3: number,
+  x4: number,
+  y4: number
+): number | null {
+  const rdx = x2 - x1;
+  const rdy = y2 - y1;
+  const sdx = x4 - x3;
+  const sdy = y4 - y3;
+  const denom = rdx * sdy - rdy * sdx;
+  if (Math.abs(denom) < 1e-6) return null;
+  const qpx = x3 - x1;
+  const qpy = y3 - y1;
+  const t = (qpx * sdy - qpy * sdx) / denom;
+  const u = (qpx * rdy - qpy * rdx) / denom;
+  if (t >= 0 && t <= 1 && u >= 0 && u <= 1) return t;
+  return null;
+}
+
+function getOpticKindForWeapon(weaponId: WeaponId): OpticKind {
+  if (weaponId === 'awm' || weaponId === 'm24' || weaponId === 'mk14') return 'scope';
+  if (weaponId === 'mk18' || weaponId === 'scar_h' || weaponId === 'ak103') return 'acog';
+  if (weaponId === 'usp45') return 'iron';
+  return 'holo';
+}
+
 export function hasLineOfSight(
   x1: number,
   y1: number,
   x2: number,
   y2: number,
   obstacles: ArenaObstacle[],
-  smokeClouds: ActiveSmokeCloud[] = []
+  smokeClouds: ActiveSmokeCloud[] = [],
+  doors: ArenaDoor[] = []
 ): boolean {
   for (let i = 0; i < obstacles.length; i++) {
     if (obstacles[i].destroyed) continue;
     if (segmentIntersectsRect(x1, y1, x2, y2, obstacles[i]) !== null) {
+      return false;
+    }
+  }
+  for (let i = 0; i < doors.length; i++) {
+    const d = doors[i];
+    if (d.state === 'open' || d.state === 'breached' || d.openAngle >= 0.45) continue;
+    const seg = getDoorSegment(d);
+    if (segmentsIntersectT(x1, y1, x2, y2, seg.x1, seg.y1, seg.x2, seg.y2) !== null) {
       return false;
     }
   }
@@ -495,6 +560,7 @@ export class ArenaPhysicsEngine {
   public drones: ActiveDrone[] = [];
   public deployables: ActiveDeployable[] = [];
   public airstrikes: ActiveAirstrike[] = [];
+  public doors: ArenaDoor[] = [];
   public pendingEvents: ArenaEventSnapshot[] = [];
   public map: ArenaMapData;
   public weather: WeatherMode;
@@ -502,6 +568,7 @@ export class ArenaPhysicsEngine {
   public zoneRadius = 960;
   public navGrid: ArenaNavGrid;
   private navDirty = false;
+  private doorNavDirty = false;
   private nextProjId = 1;
   private nextSmokeId = 1;
   private nextDroneId = 1;
@@ -1132,6 +1199,24 @@ export class ArenaPhysicsEngine {
         }
       }
     }
+
+    for (let dIdx = 0; dIdx < this.doors.length; dIdx++) {
+      const d = this.doors[dIdx];
+      if (d.state === 'breached') continue;
+      const seg = getDoorSegment(d);
+      const mx = (seg.x1 + seg.x2) * 0.5;
+      const my = (seg.y1 + seg.y2) * 0.5;
+      if (Math.hypot(mx - ex, my - ey) <= radius + d.length * 0.5) {
+        d.hp = Math.max(0, d.hp - Math.round(damage * 1.45));
+        if (d.hp <= 0) {
+          d.state = 'breached';
+          d.openAngle = 0.92;
+          d.targetAngle = 0.92;
+          this.doorNavDirty = true;
+          this.pushEvent('door_breach', mx, my, team, d.length, ownerId, -1, weapon);
+        }
+      }
+    }
   }
 
   private selectWeaponAndAmmo(
@@ -1184,8 +1269,11 @@ export class ArenaPhysicsEngine {
       ob.hp = ob.maxHp;
       ob.destroyed = false;
     }
+    this.doors = (map.doors ?? []).map((d) => ({ ...d }));
     this.navGrid = new ArenaNavGrid(map);
+    this.navGrid.updateDoors(this.doors);
     this.navDirty = false;
+    this.doorNavDirty = false;
 
     const cx = map.width * 0.5;
     const cy = map.height * 0.5;
@@ -1276,6 +1364,13 @@ export class ArenaPhysicsEngine {
           aiGoalY: cy,
           repathTimer: 0.04 + (slot % 5) * 0.045,
           recoilBloom: 0,
+          hasShield: role === 'cqb',
+          shieldHp: role === 'cqb' ? 180 : 0,
+          maxShieldHp: role === 'cqb' ? 180 : 0,
+          lightOn: this.weather === 'wet' || this.isInsideRoofZone(pos.x, pos.y),
+          tacticalAction: role === 'cqb' ? 'shield_advance' : 'none',
+          opticKind: getOpticKindForWeapon(weaponId),
+          kickTimer: 0,
           pendingGrenade: undefined,
         });
         idCounter++;
@@ -1313,11 +1408,17 @@ export class ArenaPhysicsEngine {
     this.stepDeployables();
     this.stepAirstrikes();
 
-    // Reconstruir malla A* si se destruyó algún muro/cobertura
+    // Reconstruir malla A* si se destruyó algún muro/cobertura o cambió una puerta
     if (this.navDirty) {
       this.navGrid.rebuild(this.map);
+      this.navGrid.updateDoors(this.doors);
       this.navDirty = false;
+      this.doorNavDirty = false;
+    } else if (this.doorNavDirty) {
+      this.navGrid.updateDoors(this.doors);
+      this.doorNavDirty = false;
     }
+    this.stepDoors();
 
     // Mapa dinámico de zonas de peligro (granadas + corredores de ataque aéreo)
     this.navGrid.clearHazards();
@@ -1428,6 +1529,17 @@ export class ArenaPhysicsEngine {
       const wSpec = this.getWeaponSpec(s);
       const aSpec = AMMO_CATALOG[s.ammoType];
       s.fireCd = Math.max(0, s.fireCd - DT);
+      s.kickTimer = Math.max(0, s.kickTimer - DT);
+      s.lightOn = this.weather === 'wet' || this.isInsideRoofZone(s.x, s.y);
+      if (s.kickTimer > 0) {
+        s.tacticalAction = 'kick_door';
+      } else if (s.hasShield && s.shieldHp > 0) {
+        s.tacticalAction = 'shield_advance';
+      } else if (s.aiState === 'hold_angle' || s.aiming) {
+        s.tacticalAction = 'pie_corner';
+      } else {
+        s.tacticalAction = 'none';
+      }
       s.meleeCd = Math.max(0, s.meleeCd - DT);
       s.specialCd = Math.max(0, s.specialCd - DT);
       s.grenadeCd = Math.max(0, s.grenadeCd - DT);
@@ -2673,6 +2785,38 @@ export class ArenaPhysicsEngine {
       const dirX = p.vx / pSpeed;
       const dirY = p.vy / pSpeed;
 
+      // Comprobar impacto contra puertas CQB cerradas o entreabiertas
+      let hitDoorBlocked = false;
+      for (let dIdx = 0; dIdx < this.doors.length; dIdx++) {
+        const d = this.doors[dIdx];
+        if (d.state === 'open' || d.state === 'breached' || d.openAngle >= 0.45) continue;
+        const seg = getDoorSegment(d);
+        const dtHit = segmentsIntersectT(p.x, p.y, nextPx, nextPy, seg.x1, seg.y1, seg.x2, seg.y2);
+        if (dtHit === null) continue;
+        const dHx = p.x + (nextPx - p.x) * dtHit;
+        const dHy = p.y + (nextPy - p.y) * dtHit;
+        const effDoorPen = basePen * aSpec.coverPenMult;
+        d.hp = Math.max(0, d.hp - Math.round(p.damage * (d.material === 'wood' ? 1.0 : 0.72)));
+        if (d.hp <= 0) {
+          d.state = 'breached';
+          d.openAngle = 0.92;
+          d.targetAngle = 0.92;
+          this.navGrid.updateDoors(this.doors);
+          this.doorNavDirty = false;
+          this.pushEvent('door_breach', dHx, dHy, p.team, d.length, p.ownerId, -1, p.weapon);
+        } else if (d.material === 'wood' && !p.penetrated && effDoorPen > 0.62) {
+          p.penetrated = true;
+          p.vx *= 0.72;
+          p.vy *= 0.72;
+          p.damage = Math.max(4, Math.round(p.damage * 0.68));
+          this.pushEvent('penetration', dHx, dHy, p.team, 14, p.ownerId, -1, p.weapon);
+        } else {
+          hitDoorBlocked = true;
+          break;
+        }
+      }
+      if (hitDoorBlocked) continue;
+
       // Comprobar impacto contra obstáculos: rebote superficial o penetración balística
       let hitWall = false;
       let hitObstacle: ArenaObstacle | null = null;
@@ -2848,6 +2992,41 @@ export class ArenaPhysicsEngine {
         }
 
         const effArmorPen = basePen * aSpec.armorPen * (p.penetrated ? 0.68 : 1.0) * (p.ricocheted ? 0.58 : 1.0);
+
+        // Escudo balístico frontal CQB: absorbe proyectiles frontales ligeros; AP/francotirador filtra daño parcial
+        if (hitSoldier.hasShield && hitSoldier.shieldHp > 0 && !hitSoldier.downed) {
+          const pvShield = Math.hypot(p.vx, p.vy) || 1;
+          const incomingX = -p.vx / pvShield;
+          const incomingY = -p.vy / pvShield;
+          const faceX = Math.cos(hitSoldier.angle);
+          const faceY = Math.sin(hitSoldier.angle);
+          const shieldDot = incomingX * faceX + incomingY * faceY;
+          if (shieldDot > 0.55) {
+            const shieldDmg = Math.max(4, Math.round(p.damage * (0.65 + effArmorPen * 0.55)));
+            hitSoldier.shieldHp = Math.max(0, hitSoldier.shieldHp - shieldDmg);
+            hitSoldier.suppression = Math.min(100, hitSoldier.suppression + (p.kind === 'sniper' ? 22 : 10));
+            hitSoldier.vx += (p.vx / pvShield) * (p.kind === 'sniper' ? 46 : 16);
+            hitSoldier.vy += (p.vy / pvShield) * (p.kind === 'sniper' ? 46 : 16);
+            this.pushEvent('shield_block', hitSoldier.x + faceX * 14, hitSoldier.y + faceY * 14, p.team, 14, p.ownerId, hitSoldier.id, 'shield');
+            if (effArmorPen < 0.45 && p.kind !== 'sniper') {
+              continue;
+            }
+            const bleedDmg = Math.max(4, Math.round(p.damage * Math.min(0.45, Math.max(0.18, effArmorPen * 0.55))));
+            hitSoldier.hp -= bleedDmg;
+            hitSoldier.flinchTimer = Math.max(hitSoldier.flinchTimer, 0.22);
+            if (owner && owner.team !== hitSoldier.team) {
+              owner.damageDealt += bleedDmg;
+              if (p.kind !== 'drone') owner.shotsHit += 1;
+              hitSoldier.downedById = owner.id;
+              hitSoldier.downedWeapon = p.weapon;
+            }
+            if (hitSoldier.hp <= 0) {
+              this.handleDefeatOrDowned(owner ?? null, hitSoldier, p.weapon, p.team, false);
+            }
+            continue;
+          }
+        }
+
         let hpDmg = rawDmg;
         let lethalHeadshot = false;
 
@@ -3356,6 +3535,76 @@ export class ArenaPhysicsEngine {
         s.aiPath.length > 0
           ? s.aiPath.slice(0, 5).map((pt) => ({ x: Math.round(pt.x), y: Math.round(pt.y) }))
           : undefined,
+      hasShield: s.hasShield,
+      shieldHp: Math.max(0, Math.round(s.shieldHp)),
+      maxShieldHp: s.maxShieldHp,
+      lightOn: s.lightOn,
+      tacticalAction: s.tacticalAction,
+      opticKind: s.opticKind,
+    }));
+  }
+
+  private isInsideRoofZone(x: number, y: number): boolean {
+    const zones = this.map.roofZones;
+    if (!zones || zones.length === 0) return false;
+    for (let i = 0; i < zones.length; i++) {
+      const rz = zones[i];
+      if (x >= rz.x && x <= rz.x + rz.w && y >= rz.y && y <= rz.y + rz.h) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private stepDoors(): void {
+    for (let i = 0; i < this.doors.length; i++) {
+      const d = this.doors[i];
+      if (d.state === 'breached') continue;
+      const prevBlocking = d.openAngle < 0.45;
+      const diff = d.targetAngle - d.openAngle;
+      if (Math.abs(diff) > 0.005) {
+        d.openAngle += Math.sign(diff) * Math.min(Math.abs(diff), DT * 2.6);
+        const nowBlocking = d.openAngle < 0.45;
+        if (prevBlocking !== nowBlocking) {
+          this.doorNavDirty = true;
+        }
+      }
+      if (d.state === 'closed') {
+        const seg = getDoorSegment(d);
+        const mx = (seg.x1 + seg.x2) * 0.5;
+        const my = (seg.y1 + seg.y2) * 0.5;
+        for (let sIdx = 0; sIdx < this.soldiers.length; sIdx++) {
+          const s = this.soldiers[sIdx];
+          if (!s.alive || s.downed) continue;
+          const dist = Math.hypot(s.x - mx, s.y - my);
+          if (dist < 42) {
+            if (s.role === 'cqb') {
+              d.state = 'open';
+              d.targetAngle = 0.94;
+              d.openAngle = Math.max(d.openAngle, 0.55);
+              s.kickTimer = 0.35;
+              s.tacticalAction = 'kick_door';
+              this.doorNavDirty = true;
+              this.pushEvent('door_breach', mx, my, s.team, d.length, s.id, -1);
+            } else {
+              d.state = 'ajar';
+              d.targetAngle = 0.85;
+              s.tacticalAction = 'peek_door';
+              this.pushEvent('door_open', mx, my, s.team, d.length, s.id, -1);
+            }
+            break;
+          }
+        }
+      }
+    }
+  }
+
+  public getDoorSnapshots(): DoorSnapshot[] {
+    return this.doors.map((d) => ({
+      id: d.id,
+      openAngle: Math.round(d.openAngle * 100) / 100,
+      state: d.state,
+      hp: Math.max(0, Math.round(d.hp)),
     }));
   }
 

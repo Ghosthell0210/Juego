@@ -50,6 +50,48 @@ export interface MapProp {
   kind: 'antenna' | 'vent' | 'rubble' | 'foliage' | 'conduit' | 'banner' | 'lamp';
 }
 
+export type DoorState = 'closed' | 'ajar' | 'open' | 'breached';
+export type OpticKind = 'holo' | 'acog' | 'scope' | 'iron';
+export type TacticalActionKind =
+  | 'none'
+  | 'kick_door'
+  | 'peek_door'
+  | 'pie_corner'
+  | 'shield_advance';
+
+export interface ArenaDoor {
+  id: number;
+  x: number;
+  y: number;
+  length: number;
+  baseAngle: number;
+  swingDir: 1 | -1;
+  openAngle: number;
+  targetAngle: number;
+  state: DoorState;
+  material: 'wood' | 'steel';
+  hp: number;
+  maxHp: number;
+  elevation: number;
+}
+
+export interface DoorSnapshot {
+  id: number;
+  openAngle: number;
+  state: DoorState;
+  hp: number;
+}
+
+export interface RoofZone {
+  id: number;
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  height: number;
+  material: 'concrete' | 'metal' | 'cyber' | 'stone';
+}
+
 export interface ArenaMapData {
   key: ArenaMapKey;
   name: string;
@@ -59,6 +101,8 @@ export interface ArenaMapData {
   obstacles: ArenaObstacle[];
   elevationZones?: ElevationZone[];
   props?: MapProp[];
+  doors?: ArenaDoor[];
+  roofZones?: RoofZone[];
   teamSpawns: Vec2[][];
 }
 
@@ -252,6 +296,12 @@ export interface SoldierSnapshot {
   rays: [number, number, number, number];
   aiState?: SoldierAIState;
   aiPath?: Vec2[];
+  hasShield?: boolean;
+  shieldHp?: number;
+  maxShieldHp?: number;
+  lightOn?: boolean;
+  tacticalAction?: TacticalActionKind;
+  opticKind?: OpticKind;
 }
 
 export interface ProjectileSnapshot {
@@ -290,7 +340,8 @@ export type ArenaWeaponKind =
   | 'jammer'
   | 'airstrike'
   | 'barrel'
-  | 'bleed';
+  | 'bleed'
+  | 'shield';
 export type ArenaEventKind =
   | 'kill'
   | 'grenade'
@@ -312,7 +363,11 @@ export type ArenaEventKind =
   | 'streak_sentry'
   | 'streak_supply'
   | 'streak_jammer'
-  | 'streak_airstrike';
+  | 'streak_airstrike'
+  | 'door_peek'
+  | 'door_open'
+  | 'door_breach'
+  | 'shield_block';
 
 export interface ArenaEventSnapshot {
   seq: number;

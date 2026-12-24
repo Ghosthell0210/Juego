@@ -56,14 +56,62 @@ function safeWsSend(ws: WebSocket, payload: unknown): void {
   }
 }
 
+export function parseAllowedOrigins(raw = process.env.ALLOWED_ORIGINS || ''): Set<string> {
+  const allowed = new Set<string>([
+    'http://localhost:3000',
+    'http://127.0.0.1:3000',
+    'http://localhost:5173',
+    'http://127.0.0.1:5173',
+  ]);
+  for (const part of raw.split(',')) {
+    const trimmed = part.trim().replace(/\/+$/, '');
+    if (trimmed) {
+      allowed.add(trimmed);
+    }
+  }
+  if (process.env.APP_URL) {
+    const appOrigin = process.env.APP_URL.trim().replace(/\/+$/, '');
+    if (appOrigin) {
+      allowed.add(appOrigin);
+    }
+  }
+  return allowed;
+}
+
+export function isOriginAllowed(origin: string | undefined, allowlist: Set<string>): boolean {
+  if (!origin) return true; // Native clients (OkHttp / Android APK) omit Origin header
+  const normalized = origin.trim().replace(/\/+$/, '');
+  return allowlist.has(normalized);
+}
+
 async function startServer() {
   const app = express();
   app.use(express.json({ limit: '64kb' }));
 
+  const allowedOrigins = parseAllowedOrigins();
+  app.use((req, res, next) => {
+    const origin = typeof req.headers.origin === 'string' ? req.headers.origin : undefined;
+    if (origin && isOriginAllowed(origin, allowedOrigins)) {
+      res.setHeader('Access-Control-Allow-Origin', origin);
+      res.setHeader('Vary', 'Origin');
+      res.setHeader('Access-Control-Allow-Headers', 'Authorization, Content-Type');
+      res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+    }
+    if (req.method === 'OPTIONS') {
+      if (!origin || isOriginAllowed(origin, allowedOrigins)) {
+        res.status(204).end();
+      } else {
+        res.status(403).json({ error: 'Origen no permitido' });
+      }
+      return;
+    }
+    next();
+  });
+
   const roomManager = new RoomManager();
 
   app.get('/api/health', (_req, res) => {
-    res.json({ status: 'ok', service: 'EvoRace Bet' });
+    res.json({ status: 'ok', service: 'EvoRace Bet', wsPath: '/ws', ts: Date.now() });
   });
 
   app.get('/api/public/summary', (_req, res) => {

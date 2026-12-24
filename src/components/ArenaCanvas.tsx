@@ -2,10 +2,12 @@ import React, { useEffect, useRef } from 'react';
 import {
   AI_STATE_LABELS,
   AirstrikeSnapshot,
+  ArenaDoor,
   ArenaEventSnapshot,
   ArenaMapData,
   ArenaObstacle,
   DeployableSnapshot,
+  DoorSnapshot,
   DroneSnapshot,
   ProjectileSnapshot,
   ROLE_LABELS,
@@ -25,6 +27,7 @@ interface ArenaCanvasProps {
   smokeCloudsRef: React.MutableRefObject<SmokeCloudSnapshot[]>;
   dronesRef: React.MutableRefObject<DroneSnapshot[]>;
   deployablesRef?: React.MutableRefObject<DeployableSnapshot[]>;
+  doorsRef?: React.MutableRefObject<DoorSnapshot[]>;
   airstrikesRef: React.MutableRefObject<AirstrikeSnapshot[]>;
   destroyedObstaclesRef: React.MutableRefObject<number[]>;
   arenaEventsRef: React.MutableRefObject<ArenaEventSnapshot[]>;
@@ -267,6 +270,21 @@ function buildStaticArenaCanvas(arenaMap: ArenaMapData, weather: WeatherMode): H
       ctx.fillStyle = 'rgba(226, 232, 240, 0.32)';
       ctx.fillText(ez.label.toUpperCase(), ez.x + rampRun + 6, ez.y + 18);
     }
+    ctx.restore();
+  }
+
+  // Zonas interiores techadas (plano táctico CQB en 2D)
+  for (const rz of arenaMap.roofZones ?? []) {
+    ctx.save();
+    ctx.fillStyle =
+      rz.material === 'cyber' ? 'rgba(14, 116, 144, 0.10)' : 'rgba(15, 23, 42, 0.24)';
+    ctx.fillRect(rz.x, rz.y, rz.w, rz.h);
+    ctx.strokeStyle =
+      rz.material === 'cyber' ? 'rgba(34, 211, 238, 0.25)' : 'rgba(148, 163, 184, 0.22)';
+    ctx.lineWidth = 1.2;
+    ctx.setLineDash([8, 6]);
+    ctx.strokeRect(rz.x, rz.y, rz.w, rz.h);
+    ctx.setLineDash([]);
     ctx.restore();
   }
 
@@ -515,6 +533,76 @@ function drawArenaObstacles(
       ctx.fillRect(ob.x + ob.w - 8, ob.y + ob.h - 8, 3, 3);
     }
 
+    ctx.restore();
+  }
+}
+
+function drawArenaDoors2D(
+  ctx: CanvasRenderingContext2D,
+  mapDoors: ArenaDoor[] | undefined,
+  doorSnaps: DoorSnapshot[]
+) {
+  if (!mapDoors || mapDoors.length === 0) return;
+  for (let i = 0; i < mapDoors.length; i++) {
+    const d = mapDoors[i];
+    const snap = doorSnaps.find((ds) => ds.id === d.id);
+    const state = snap ? snap.state : d.state;
+    const openAngle = snap ? snap.openAngle : d.openAngle;
+
+    const ex = d.x + Math.cos(d.baseAngle) * d.length;
+    const ey = d.y + Math.sin(d.baseAngle) * d.length;
+
+    ctx.save();
+    // Marco de bisagra y cerradura
+    ctx.fillStyle = d.material === 'steel' ? '#94A3B8' : '#78350F';
+    ctx.beginPath();
+    ctx.arc(d.x, d.y, 3.2, 0, Math.PI * 2);
+    ctx.arc(ex, ey, 2.8, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Arco sutil de apertura
+    ctx.strokeStyle = 'rgba(148, 163, 184, 0.22)';
+    ctx.lineWidth = 1;
+    ctx.setLineDash([3, 4]);
+    ctx.beginPath();
+    ctx.moveTo(d.x, d.y);
+    ctx.lineTo(ex, ey);
+    ctx.stroke();
+    ctx.setLineDash([]);
+
+    if (state === 'breached') {
+      ctx.strokeStyle = 'rgba(245, 158, 11, 0.55)';
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.moveTo(d.x, d.y);
+      ctx.lineTo(d.x + Math.cos(d.baseAngle + d.swingDir * 0.45) * (d.length * 0.3), d.y + Math.sin(d.baseAngle + d.swingDir * 0.45) * (d.length * 0.3));
+      ctx.stroke();
+      ctx.restore();
+      continue;
+    }
+
+    const leafAng = d.baseAngle + d.swingDir * openAngle * (Math.PI * 0.56);
+    const lx2 = d.x + Math.cos(leafAng) * d.length;
+    const ly2 = d.y + Math.sin(leafAng) * d.length;
+
+    ctx.strokeStyle = 'rgba(0, 0, 0, 0.45)';
+    ctx.lineWidth = 6.5;
+    ctx.lineCap = 'round';
+    ctx.beginPath();
+    ctx.moveTo(d.x + 2, d.y + 3);
+    ctx.lineTo(lx2 + 2, ly2 + 3);
+    ctx.stroke();
+
+    ctx.strokeStyle = d.material === 'steel' ? '#CBD5E1' : '#D97706';
+    ctx.lineWidth = 4.2;
+    ctx.beginPath();
+    ctx.moveTo(d.x, d.y);
+    ctx.lineTo(lx2, ly2);
+    ctx.stroke();
+
+    ctx.strokeStyle = d.material === 'steel' ? '#38BDF8' : '#78350F';
+    ctx.lineWidth = 1.4;
+    ctx.stroke();
     ctx.restore();
   }
 }
@@ -906,16 +994,16 @@ function drawDetailedSoldier(
     ctx.globalAlpha = 0.78;
   }
 
-  // Cono de linterna táctica en Tormenta Nocturna
-  if (s.alive && weather === 'wet') {
-    const beam = ctx.createLinearGradient(12, 0, 185, 0);
-    beam.addColorStop(0, 'rgba(224, 242, 254, 0.25)');
+  // Cono de linterna táctica (interiores CQB y Tormenta Nocturna)
+  if (s.alive && !s.downed && (s.lightOn || weather === 'wet')) {
+    const beam = ctx.createLinearGradient(12, 0, weather === 'wet' ? 185 : 145, 0);
+    beam.addColorStop(0, weather === 'wet' ? 'rgba(224, 242, 254, 0.25)' : 'rgba(224, 242, 254, 0.16)');
     beam.addColorStop(1, 'rgba(224, 242, 254, 0)');
     ctx.fillStyle = beam;
     ctx.beginPath();
     ctx.moveTo(11, -5);
-    ctx.lineTo(185, -52);
-    ctx.lineTo(185, 52);
+    ctx.lineTo(weather === 'wet' ? 185 : 145, weather === 'wet' ? -52 : -38);
+    ctx.lineTo(weather === 'wet' ? 185 : 145, weather === 'wet' ? 52 : 38);
     ctx.lineTo(11, 5);
     ctx.closePath();
     ctx.fill();
@@ -1103,6 +1191,24 @@ function drawDetailedSoldier(
   ctx.restore();
   ctx.restore();
 
+  // Escudo balístico frontal del operador CQB
+  if (s.alive && s.hasShield && (s.shieldHp ?? 0) > 0 && !s.downed) {
+    ctx.save();
+    ctx.strokeStyle = '#1E293B';
+    ctx.lineWidth = 6.2;
+    ctx.lineCap = 'round';
+    ctx.beginPath();
+    ctx.arc(4, 0, 15, -0.78, 0.78);
+    ctx.stroke();
+
+    ctx.strokeStyle = '#38BDF8';
+    ctx.lineWidth = 2.1;
+    ctx.beginPath();
+    ctx.arc(4, 0, 15, -0.35, 0.35);
+    ctx.stroke();
+    ctx.restore();
+  }
+
   // Arco de golpe cuerpo a cuerpo
   if (s.alive && s.meleeing) {
     ctx.strokeStyle = 'rgba(248, 250, 252, 0.92)';
@@ -1191,6 +1297,7 @@ export const ArenaCanvas: React.FC<ArenaCanvasProps> = ({
   smokeCloudsRef,
   dronesRef,
   deployablesRef,
+  doorsRef,
   airstrikesRef,
   destroyedObstaclesRef,
   arenaEventsRef,
@@ -1300,9 +1407,10 @@ export const ArenaCanvas: React.FC<ArenaCanvasProps> = ({
       ctx.translate(offsetX, offsetY);
       ctx.scale(scale, scale);
 
-      // Escenario pre-renderizado (suelo, losas, perímetro) + obstáculos destructibles dinámicos
+      // Escenario pre-renderizado (suelo, losas, perímetro) + obstáculos destructibles y puertas dinámicas
       ctx.drawImage(mapCacheRef.current.canvas, 0, 0);
       drawArenaObstacles(ctx, arenaMap.obstacles, destroyedObstaclesRef.current);
+      drawArenaDoors2D(ctx, arenaMap.doors, doorsRef?.current ?? []);
 
       // Puntos de despliegue de los 3 escuadrones en fase LOBBY
       if (phase === 'LOBBY') {
@@ -1577,7 +1685,7 @@ export const ArenaCanvas: React.FC<ArenaCanvasProps> = ({
                 rgb: '251, 113, 133',
               });
             }
-          } else if (ev.kind === 'destroy') {
+          } else if (ev.kind === 'destroy' || ev.kind === 'door_breach') {
             for (let p = 0; p < 12; p++) {
               const ang = Math.random() * Math.PI * 2;
               const spd = 50 + Math.random() * 145;
@@ -1590,6 +1698,21 @@ export const ArenaCanvas: React.FC<ArenaCanvasProps> = ({
                 maxLife: 18 + Math.random() * 10,
                 size: 2.5 + Math.random() * 2.5,
                 rgb: p % 2 === 0 ? '251, 191, 36' : '148, 163, 184',
+              });
+            }
+          } else if (ev.kind === 'shield_block') {
+            for (let p = 0; p < 6; p++) {
+              const ang = Math.random() * Math.PI * 2;
+              const spd = 65 + Math.random() * 115;
+              particlesRef.current.push({
+                x: ev.x,
+                y: ev.y,
+                vx: Math.cos(ang) * spd,
+                vy: Math.sin(ang) * spd,
+                life: 0,
+                maxLife: 10,
+                size: 2.0,
+                rgb: '103, 232, 249',
               });
             }
           }
@@ -1772,6 +1895,12 @@ export const ArenaCanvas: React.FC<ArenaCanvasProps> = ({
             cur.rays = t.rays;
             cur.aiState = t.aiState;
             cur.aiPath = t.aiPath;
+            cur.hasShield = t.hasShield;
+            cur.shieldHp = t.shieldHp;
+            cur.maxShieldHp = t.maxShieldHp;
+            cur.lightOn = t.lightOn;
+            cur.tacticalAction = t.tacticalAction;
+            cur.opticKind = t.opticKind;
           }
         }
       }
@@ -2176,6 +2305,8 @@ export const ArenaCanvas: React.FC<ArenaCanvasProps> = ({
     projectilesRef,
     smokeCloudsRef,
     dronesRef,
+    deployablesRef,
+    doorsRef,
     airstrikesRef,
     destroyedObstaclesRef,
     arenaEventsRef,

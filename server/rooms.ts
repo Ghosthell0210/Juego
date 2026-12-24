@@ -135,6 +135,25 @@ const WEAPON_ID_TO_IDX = {
   vector: 10,
   usp45: 11,
 } as const;
+const DOOR_STATE_TO_IDX = {
+  closed: 0,
+  ajar: 1,
+  open: 2,
+  breached: 3,
+} as const;
+const OPTIC_TO_IDX = {
+  holo: 0,
+  acog: 1,
+  scope: 2,
+  iron: 3,
+} as const;
+const TACTICAL_ACTION_TO_IDX = {
+  none: 0,
+  kick_door: 1,
+  peek_door: 2,
+  pie_corner: 3,
+  shield_advance: 4,
+} as const;
 const EV_TO_IDX = {
   kill: 0,
   grenade: 1,
@@ -157,6 +176,10 @@ const EV_TO_IDX = {
   streak_sentry: 18,
   streak_supply: 19,
   streak_jammer: 20,
+  door_peek: 21,
+  door_open: 22,
+  door_breach: 23,
+  shield_block: 24,
 } as const;
 const WEAPON_TO_IDX = {
   rifle: 0,
@@ -177,6 +200,7 @@ const WEAPON_TO_IDX = {
   sentry: 15,
   jammer: 16,
   bleed: 17,
+  shield: 18,
 } as const;
 
 const GLOBAL_ROOM_CODE = 'GLOBAL';
@@ -517,7 +541,9 @@ export class RoomManager {
                   (s.wounds.head ? 16384 : 0) |
                   (s.wounds.torso ? 32768 : 0) |
                   (s.wounds.arms ? 65536 : 0) |
-                  (s.wounds.legs ? 131072 : 0);
+                  (s.wounds.legs ? 131072 : 0) |
+                  (s.hasShield ? 262144 : 0) |
+                  (s.lightOn ? 524288 : 0);
                 return [
                   s.id,
                   s.team,
@@ -556,6 +582,10 @@ export class RoomManager {
                   Math.round(s.suppression),
                   Math.round(s.bleedRate * 10),
                   s.downed ? Math.max(0, Math.round(s.downedTimer * 10)) : 0,
+                  Math.max(0, Math.round(s.shieldHp)),
+                  s.maxShieldHp,
+                  TACTICAL_ACTION_TO_IDX[s.tacticalAction],
+                  OPTIC_TO_IDX[s.opticKind],
                 ];
               });
 
@@ -643,6 +673,13 @@ export class RoomManager {
                 e.weapon ? WEAPON_TO_IDX[e.weapon] : -1,
               ]);
 
+              const compactDoors = room.arenaEngine.doors.map((d) => [
+                d.id,
+                Math.round(d.openAngle * 100),
+                DOOR_STATE_TO_IDX[d.state],
+                Math.max(0, Math.round(d.hp)),
+              ]);
+
               this.broadcastToRoom(room, {
                 type: 'arena:frame',
                 gen: room.arenaGeneration,
@@ -655,6 +692,7 @@ export class RoomManager {
                 dr: compactDrones,
                 dp: compactDeployables,
                 as: compactAirstrikes,
+                drs: compactDoors,
                 do: destroyedObstacles,
                 ev: drainedEvents,
               });
@@ -1596,6 +1634,7 @@ export class RoomManager {
       smokeClouds: room.arenaEngine.getSmokeSnapshots(),
       drones: room.arenaEngine.getDroneSnapshots(),
       deployables: room.arenaEngine.getDeployableSnapshots(),
+      doors: room.arenaEngine.getDoorSnapshots(),
       airstrikes: room.arenaEngine.getAirstrikeSnapshots(),
       destroyedObstacleIds: room.arenaEngine.getDestroyedObstacleIds(),
       zoneRadius: Math.round(room.arenaEngine.zoneRadius),
