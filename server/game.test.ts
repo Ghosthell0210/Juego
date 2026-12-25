@@ -1559,7 +1559,7 @@ test('WEAPON_CATALOG, AMMO_CATALOG, and m870 multi-pellet shotgun discharge beha
   }
 
   const baseMap = generateArenaMap('bunker', 4201);
-  const openMap = { ...baseMap, elevationZones: [], obstacles: [] };
+  const openMap = { ...baseMap, elevationZones: [], obstacles: [], doors: [] };
   const engine = new ArenaPhysicsEngine(openMap, 'dry', undefined, 'training');
   for (const s of engine.soldiers) {
     s.alive = false;
@@ -1570,6 +1570,7 @@ test('WEAPON_CATALOG, AMMO_CATALOG, and m870 multi-pellet shotgun discharge beha
   const target = engine.soldiers.find((s) => s.team === 1)!;
   shooter.alive = true;
   shooter.hp = 120;
+  shooter.brain = new ArenaBrain(shooter.role, new Float64Array(ARENA_GENOME_SIZE));
   shooter.weaponId = 'm870';
   shooter.ammoType = 'jhp';
   shooter.ammo = 6;
