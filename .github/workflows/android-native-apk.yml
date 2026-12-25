@@ -109,7 +109,7 @@ jobs:
           distribution: temurin
           java-version: "17"
 
-      - name: Setup Android SDK (API 35)
+      - name: Setup Android SDK (API 37)
         run: |
           SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
           if [ ! -d "$SDK_ROOT" ]; then
@@ -134,17 +134,27 @@ jobs:
           yes | "$SDKMANAGER" --sdk_root="$SDK_ROOT" --licenses > /dev/null
           set -o pipefail
 
+          PLATFORM_PKG="platforms;android-37.0"
+          BUILD_TOOLS_PKG="build-tools;36.0.0"
+          SDK_LIST="$("$SDKMANAGER" --sdk_root="$SDK_ROOT" --list 2>/dev/null || true)"
+          if ! printf '%s\n' "$SDK_LIST" | grep -qE '^[[:space:]]*platforms;android-37\.0([[:space:]]|$)'; then
+            if printf '%s\n' "$SDK_LIST" | grep -qE '^[[:space:]]*platforms;android-37([[:space:]]|$)'; then
+              PLATFORM_PKG="platforms;android-37"
+            fi
+          fi
+          echo "Installing SDK packages: platform-tools $PLATFORM_PKG $BUILD_TOOLS_PKG"
+
           "$SDKMANAGER" --sdk_root="$SDK_ROOT" \
             "platform-tools" \
-            "platforms;android-35" \
-            "build-tools;35.0.0"
+            "$PLATFORM_PKG" \
+            "$BUILD_TOOLS_PKG"
 
           ls -la "$SDK_ROOT/platforms" "$SDK_ROOT/build-tools"
 
-      - name: Setup Gradle 8.10.2
+      - name: Setup Gradle 9.4.1
         uses: gradle/actions/setup-gradle@v4
         with:
-          gradle-version: "8.10.2"
+          gradle-version: "9.4.1"
 
       - name: Build Debug APK
         env:
