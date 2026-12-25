@@ -125,7 +125,118 @@ object ArenaProtocolDecoder {
             lastFinish = lastFinish,
             trainingActive = tbObj?.optBoolean("active", false) ?: false,
             trainingCompletedRounds = tbObj?.optInt("completedRounds", 0) ?: 0,
-            trainingTargetRounds = tbObj?.optInt("targetRounds", 0) ?: 0
+            trainingTargetRounds = tbObj?.optInt("targetRounds", 0) ?: 0,
+            arenaFitnessHistory = decodeFitnessHistory(obj.optJSONArray("arenaFitnessHistory"))
+        )
+    }
+
+    fun decodeFitnessHistory(arr: JSONArray?): List<FitnessHistoryPoint> = buildList {
+        if (arr == null) return@buildList
+        for (i in 0 until arr.length()) {
+            val pt = arr.optJSONObject(i) ?: continue
+            add(
+                FitnessHistoryPoint(
+                    generation = pt.optInt("generation", i + 1),
+                    avgFitness = pt.optDouble("avgFitness", 0.0),
+                    bestFitness = pt.optDouble("bestFitness", 0.0),
+                    mutationRate = pt.optDouble("mutationRate", 0.0)
+                )
+            )
+        }
+    }
+
+    fun decodeTrainingReport(obj: JSONObject): TrainingReport {
+        val winsArr = obj.optJSONArray("squadWins")
+        val wins = listOf(
+            winsArr?.optInt(0, 0) ?: 0,
+            winsArr?.optInt(1, 0) ?: 0,
+            winsArr?.optInt(2, 0) ?: 0
+        )
+        val roleArr = obj.optJSONArray("roleStats")
+        val roleStats = buildList {
+            if (roleArr != null) {
+                for (i in 0 until roleArr.length()) {
+                    val r = roleArr.optJSONObject(i) ?: continue
+                    add(
+                        RoleEvolutionStat(
+                            role = r.optString("role", "assault"),
+                            label = r.optString("label", roleLabelEs(r.optString("role", "assault"))),
+                            startAvgFitness = r.optDouble("startAvgFitness", 0.0),
+                            endAvgFitness = r.optDouble("endAvgFitness", 0.0),
+                            improvementPct = r.optDouble("improvementPct", 0.0),
+                            totalKills = r.optInt("totalKills", 0),
+                            totalDamage = r.optInt("totalDamage", 0)
+                        )
+                    )
+                }
+            }
+        }
+        return TrainingReport(
+            roundsCompleted = obj.optInt("roundsCompleted", 0),
+            targetRounds = obj.optInt("targetRounds", 0),
+            stoppedEarly = obj.optBoolean("stoppedEarly", false),
+            startGeneration = obj.optInt("startGeneration", 1),
+            endGeneration = obj.optInt("endGeneration", 1),
+            initialAvgFitness = obj.optDouble("initialAvgFitness", 0.0),
+            finalAvgFitness = obj.optDouble("finalAvgFitness", 0.0),
+            avgImprovementPct = obj.optDouble("avgImprovementPct", 0.0),
+            initialBestFitness = obj.optDouble("initialBestFitness", 0.0),
+            finalBestFitness = obj.optDouble("finalBestFitness", 0.0),
+            bestImprovementPct = obj.optDouble("bestImprovementPct", 0.0),
+            initialMutationRate = obj.optDouble("initialMutationRate", 0.0),
+            finalMutationRate = obj.optDouble("finalMutationRate", 0.0),
+            durationMs = obj.optLong("durationMs", 0L),
+            squadWins = wins,
+            roleStats = roleStats,
+            verdict = obj.optString("verdict", "")
+        )
+    }
+
+    fun decodePublicSummary(obj: JSONObject): PublicSummaryData {
+        val lbArr = obj.optJSONArray("leaderboard")
+        val leaderboard = buildList {
+            if (lbArr != null) {
+                for (i in 0 until lbArr.length()) {
+                    val u = lbArr.optJSONObject(i) ?: continue
+                    add(
+                        LeaderboardEntry(
+                            uid = u.optString("uid"),
+                            displayName = u.optString("displayName", "Operador"),
+                            credits = u.optInt("credits", 0),
+                            matchesPlayed = u.optInt("matchesPlayed", 0),
+                            betsWon = u.optInt("betsWon", 0),
+                            netProfit = u.optInt("netProfit", 0)
+                        )
+                    )
+                }
+            }
+        }
+        val mArr = obj.optJSONArray("matches")
+        val matches = buildList {
+            if (mArr != null) {
+                for (i in 0 until mArr.length()) {
+                    val m = mArr.optJSONObject(i) ?: continue
+                    add(
+                        PublicMatchSummary(
+                            matchId = m.optString("matchId"),
+                            roomCode = m.optString("roomCode", "GLOBAL"),
+                            trackKey = m.optString("trackKey", "bunker"),
+                            weather = m.optString("weather", "dry"),
+                            winnerCarIndex = m.optInt("winnerCarIndex", 0),
+                            winnerCarName = m.optString("winnerCarName", "Escuadrón"),
+                            generationReached = m.optInt("generationReached", 1),
+                            finishTimeMs = m.optLong("finishTimeMs", 0L),
+                            totalPool = m.optInt("totalPool", 0),
+                            createdAt = m.optString("createdAt")
+                        )
+                    )
+                }
+            }
+        }
+        return PublicSummaryData(
+            activeRoomsCount = obj.optInt("activeRoomsCount", 0),
+            leaderboard = leaderboard,
+            matches = matches
         )
     }
 

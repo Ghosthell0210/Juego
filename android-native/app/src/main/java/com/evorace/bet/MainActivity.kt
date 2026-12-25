@@ -8,6 +8,8 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -22,14 +24,20 @@ import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Article
+import androidx.compose.material.icons.rounded.Groups
+import androidx.compose.material.icons.rounded.Leaderboard
 import androidx.compose.material.icons.rounded.MeetingRoom
 import androidx.compose.material.icons.rounded.Payments
+import androidx.compose.material.icons.rounded.Person
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.Shield
 import androidx.compose.material.icons.rounded.SkipNext
+import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material.icons.rounded.VolumeOff
 import androidx.compose.material.icons.rounded.VolumeUp
 import androidx.compose.material.icons.rounded.Warning
@@ -37,6 +45,7 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
@@ -53,23 +62,32 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.evorace.bet.data.ConnectionStatus
+import com.evorace.bet.data.GraphicsQuality
 import com.evorace.bet.data.SoldierSnap
 import com.evorace.bet.data.mapNameEs
 import com.evorace.bet.data.roleLabelEs
+import com.evorace.bet.ui.AccountDialog
 import com.evorace.bet.ui.ArenaTacticalCanvas
+import com.evorace.bet.ui.ArenaViewMode
+import com.evorace.bet.ui.ArenaVulkan3DView
 import com.evorace.bet.ui.BettingBottomSheet
+import com.evorace.bet.ui.CombatLogBottomSheet
 import com.evorace.bet.ui.EvoRaceTacticalTheme
 import com.evorace.bet.ui.GameViewModel
+import com.evorace.bet.ui.OperatorsLeaderboardSheet
 import com.evorace.bet.ui.RoomsBottomSheet
 import com.evorace.bet.ui.RoundFinishDialog
 import com.evorace.bet.ui.ServerSettingsDialog
+import com.evorace.bet.ui.StatsAndHistoryBottomSheet
 import com.evorace.bet.ui.TacticalAmber
 import com.evorace.bet.ui.TacticalBg
 import com.evorace.bet.ui.TacticalBorder
@@ -78,8 +96,10 @@ import com.evorace.bet.ui.TacticalEmerald
 import com.evorace.bet.ui.TacticalMuted
 import com.evorace.bet.ui.TacticalRose
 import com.evorace.bet.ui.TacticalSurface
+import com.evorace.bet.ui.TacticalSurfaceAlt
 import com.evorace.bet.ui.TacticalText
 import com.evorace.bet.ui.TacticalVoid
+import com.evorace.bet.ui.TrainingReportDialog
 import com.evorace.bet.ui.parseSquadColor
 import com.evorace.bet.ui.squadColorForTeam
 
@@ -111,17 +131,38 @@ private fun EvoRaceNativeScreen(
     val focusedId by vm.focusedSoldierId.collectAsState()
     val muted by vm.muted.collectAsState()
     val toastMsg by vm.toastMessage.collectAsState()
+    val graphicsQuality by vm.graphicsQuality.collectAsState()
+    val guestNickname by vm.guestNickname.collectAsState()
+    val combatLog by vm.combatLog.collectAsState()
+    val fitnessHistory by vm.fitnessHistory.collectAsState()
+    val trainingReport by vm.trainingReport.collectAsState()
+    val publicSummary by vm.publicSummary.collectAsState()
+    val loadingSummary by vm.loadingSummary.collectAsState()
 
     val snackbarHostState = remember { SnackbarHostState() }
     var showServerDialog by remember { mutableStateOf(false) }
     var showRoomsSheet by remember { mutableStateOf(false) }
     var showBetSheet by remember { mutableStateOf(false) }
+    var showCombatLogSheet by remember { mutableStateOf(false) }
+    var showOperatorsSheet by remember { mutableStateOf(false) }
+    var showStatsSheet by remember { mutableStateOf(false) }
+    var showAccountDialog by remember { mutableStateOf(false) }
     var dismissedFinishTimeMs by remember { mutableStateOf<Long?>(null) }
+    var viewMode by remember { mutableStateOf(ArenaViewMode.VIEW_3D) }
+    var graphicsBackend by remember { mutableStateOf<String?>(null) }
+    var vulkanUnavailable by remember { mutableStateOf(false) }
+    var renderErrorToast by remember { mutableStateOf<String?>(null) }
 
     LaunchedEffect(toastMsg) {
         val msg = toastMsg ?: return@LaunchedEffect
         snackbarHostState.showSnackbar(msg)
         vm.clearToast()
+    }
+
+    LaunchedEffect(renderErrorToast) {
+        val msg = renderErrorToast ?: return@LaunchedEffect
+        snackbarHostState.showSnackbar(msg)
+        renderErrorToast = null
     }
 
     val finishInfo = roomState.lastFinish
@@ -201,16 +242,6 @@ private fun EvoRaceNativeScreen(
                                 imageVector = if (muted) Icons.Rounded.VolumeOff else Icons.Rounded.VolumeUp,
                                 contentDescription = if (muted) "Activar sonido" else "Silenciar",
                                 tint = if (muted) TacticalMuted else TacticalText
-                            )
-                        }
-                        IconButton(
-                            onClick = { showRoomsSheet = true },
-                            modifier = Modifier.size(48.dp)
-                        ) {
-                            Icon(
-                                imageVector = Icons.Rounded.MeetingRoom,
-                                contentDescription = "Salas y mapas",
-                                tint = TacticalText
                             )
                         }
                         IconButton(
@@ -317,25 +348,247 @@ private fun EvoRaceNativeScreen(
                 }
             }
 
-            // Main hardware-accelerated Arena canvas
+            // Live training batch progress bar
+            if (roomState.trainingActive && roomState.trainingTargetRounds > 0) {
+                val ratio = (roomState.trainingCompletedRounds.toFloat() / roomState.trainingTargetRounds.toFloat())
+                    .coerceIn(0f, 1f)
+                Surface(
+                    color = TacticalAmber.copy(alpha = 0.14f),
+                    border = BorderStroke(1.dp, TacticalAmber.copy(alpha = 0.65f)),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 10.dp, vertical = 5.dp)
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Entrenamiento turbo: ${roomState.trainingCompletedRounds}/${roomState.trainingTargetRounds} rondas · G${roomState.arenaGeneration}",
+                                color = TacticalAmber,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Bold,
+                                maxLines = 1
+                            )
+                            Spacer(modifier = Modifier.height(3.dp))
+                            LinearProgressIndicator(
+                                progress = { ratio },
+                                color = TacticalAmber,
+                                trackColor = TacticalSurfaceAlt,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(4.dp)
+                                    .clip(RoundedCornerShape(2.dp))
+                            )
+                        }
+                        TextButton(
+                            onClick = { vm.sendStopTraining() },
+                            modifier = Modifier.height(40.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Stop,
+                                contentDescription = null,
+                                tint = TacticalRose,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(modifier = Modifier.width(2.dp))
+                            Text("Parar", color = TacticalRose, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                        }
+                    }
+                }
+            }
+
+            // Main hardware-accelerated Arena viewport (Vulkan PBR 3D / Helmet POV / Tactical 2D)
             Box(
                 modifier = Modifier
                     .weight(1f)
                     .fillMaxWidth()
             ) {
-                ArenaTacticalCanvas(
-                    arenaMap = roomState.arenaMap,
-                    liveFrame = liveFrame,
-                    squadsMeta = roomState.squadsMeta,
-                    focusedSoldierId = focusedId,
-                    weather = roomState.weather,
-                    onSelectSoldier = vm::setFocusedSoldier
+                if (viewMode == ArenaViewMode.VIEW_2D || vulkanUnavailable) {
+                    ArenaTacticalCanvas(
+                        arenaMap = roomState.arenaMap,
+                        liveFrame = liveFrame,
+                        squadsMeta = roomState.squadsMeta,
+                        focusedSoldierId = focusedId,
+                        weather = roomState.weather,
+                        onSelectSoldier = vm::setFocusedSoldier
+                    )
+                } else {
+                    ArenaVulkan3DView(
+                        arenaMap = roomState.arenaMap,
+                        liveFrame = liveFrame,
+                        squadsMeta = roomState.squadsMeta,
+                        focusedSoldierId = focusedId,
+                        weather = roomState.weather,
+                        viewMode = viewMode,
+                        quality = graphicsQuality,
+                        onBackendResolved = { backend -> graphicsBackend = backend },
+                        onRenderError = { err ->
+                            vulkanUnavailable = true
+                            viewMode = ArenaViewMode.VIEW_2D
+                            renderErrorToast = "3D no disponible ($err). Se cambió a vista 2D."
+                        }
+                    )
+                }
+
+                // Compact top-left view mode switcher (2D / 3D / POV) + graphics API & quality selector badges
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    modifier = Modifier
+                        .align(Alignment.TopStart)
+                        .padding(8.dp)
+                ) {
+                    listOf(
+                        ArenaViewMode.VIEW_2D to "2D",
+                        ArenaViewMode.VIEW_3D to "3D",
+                        ArenaViewMode.VIEW_POV to "POV"
+                    ).forEach { (mode, label) ->
+                        val enabled = mode == ArenaViewMode.VIEW_2D || !vulkanUnavailable
+                        val active = viewMode == mode
+                        Surface(
+                            onClick = { if (enabled) viewMode = mode },
+                            color = if (active) TacticalCyan else Color(0xCC0B0F19),
+                            shape = RoundedCornerShape(6.dp),
+                            border = BorderStroke(1.dp, if (active) TacticalCyan else TacticalBorder)
+                        ) {
+                            Text(
+                                text = label,
+                                color = if (active) TacticalVoid else if (enabled) TacticalText else TacticalMuted,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Bold,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                            )
+                        }
+                    }
+                    if (viewMode != ArenaViewMode.VIEW_2D && !vulkanUnavailable && graphicsBackend != null) {
+                        Surface(
+                            color = Color(0xCC0B0F19),
+                            shape = RoundedCornerShape(6.dp),
+                            border = BorderStroke(
+                                1.dp,
+                                if (graphicsBackend == "VULKAN") TacticalEmerald else TacticalAmber
+                            )
+                        ) {
+                            Text(
+                                text = graphicsBackend!!,
+                                color = if (graphicsBackend == "VULKAN") TacticalEmerald else TacticalAmber,
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.Bold,
+                                fontFamily = FontFamily.Monospace,
+                                modifier = Modifier.padding(horizontal = 7.dp, vertical = 6.dp)
+                            )
+                        }
+                    }
+                    if (viewMode != ArenaViewMode.VIEW_2D && !vulkanUnavailable) {
+                        val qColor = when (graphicsQuality) {
+                            GraphicsQuality.MEDIUM -> TacticalMuted
+                            GraphicsQuality.HIGH -> TacticalCyan
+                            GraphicsQuality.ULTRA -> TacticalAmber
+                        }
+                        Surface(
+                            onClick = { vm.cycleGraphicsQuality() },
+                            color = Color(0xCC0B0F19),
+                            shape = RoundedCornerShape(6.dp),
+                            border = BorderStroke(1.dp, qColor)
+                        ) {
+                            Text(
+                                text = graphicsQuality.labelEs,
+                                color = qColor,
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.Bold,
+                                fontFamily = FontFamily.Monospace,
+                                modifier = Modifier.padding(horizontal = 7.dp, vertical = 6.dp)
+                            )
+                        }
+                    }
+                }
+
+                // Quick operator cycle button in Helmet POV mode
+                if (viewMode == ArenaViewMode.VIEW_POV && !vulkanUnavailable) {
+                    Surface(
+                        onClick = {
+                            val alive = liveFrame.soldiers.filter { it.alive }
+                            if (alive.isNotEmpty()) {
+                                val idx = alive.indexOfFirst { it.id == focusedId }
+                                val next = alive[(idx + 1) % alive.size]
+                                vm.setFocusedSoldier(next.id)
+                            }
+                        },
+                        color = Color(0xCC0B0F19),
+                        shape = RoundedCornerShape(6.dp),
+                        border = BorderStroke(1.dp, TacticalCyan),
+                        modifier = Modifier
+                            .align(Alignment.TopEnd)
+                            .padding(8.dp)
+                    ) {
+                        Text(
+                            text = "Sig. casco",
+                            color = TacticalCyan,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Bold,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                        )
+                    }
+                }
+            }
+
+            // Focused operator telemetry strip (tap to open full 15-operator table)
+            focusedSoldier?.let { op ->
+                FocusedOperatorStrip(
+                    op = op,
+                    onClick = { showOperatorsSheet = true }
                 )
             }
 
-            // Focused operator telemetry strip
-            focusedSoldier?.let { op ->
-                FocusedOperatorStrip(op = op)
+            // Compact quick-access strip for all ported web panels
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(TacticalBg)
+                    .padding(horizontal = 8.dp, vertical = 4.dp)
+            ) {
+                QuickNavButton(
+                    icon = Icons.Rounded.Article,
+                    label = if (combatLog.isNotEmpty()) "Log (${combatLog.size})" else "Log",
+                    accent = TacticalCyan,
+                    onClick = { showCombatLogSheet = true },
+                    modifier = Modifier.weight(1f)
+                )
+                QuickNavButton(
+                    icon = Icons.Rounded.Groups,
+                    label = "Equipo",
+                    accent = TacticalCyan,
+                    onClick = { showOperatorsSheet = true },
+                    modifier = Modifier.weight(1f)
+                )
+                QuickNavButton(
+                    icon = Icons.Rounded.Leaderboard,
+                    label = "Stats",
+                    accent = TacticalAmber,
+                    onClick = {
+                        showStatsSheet = true
+                        vm.refreshPublicSummary()
+                    },
+                    modifier = Modifier.weight(1f)
+                )
+                QuickNavButton(
+                    icon = Icons.Rounded.MeetingRoom,
+                    label = "Salas",
+                    accent = if (roomState.arenaSubMode == "training") TacticalAmber else TacticalEmerald,
+                    onClick = { showRoomsSheet = true },
+                    modifier = Modifier.weight(1f)
+                )
+                QuickNavButton(
+                    icon = Icons.Rounded.Person,
+                    label = "Perfil",
+                    accent = TacticalText,
+                    onClick = { showAccountDialog = true },
+                    modifier = Modifier.weight(1f)
+                )
             }
 
             // Bottom action dock
@@ -346,7 +599,7 @@ private fun EvoRaceNativeScreen(
             ) {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
                     modifier = Modifier
                         .fillMaxWidth()
                         .padding(horizontal = 10.dp, vertical = 8.dp)
@@ -364,8 +617,8 @@ private fun EvoRaceNativeScreen(
                             disabledContainerColor = TacticalSurface,
                             disabledContentColor = TacticalMuted
                         ),
+                        contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 10.dp),
                         modifier = Modifier
-                            .weight(1.25f)
                             .height(48.dp)
                     ) {
                         Icon(
@@ -373,11 +626,11 @@ private fun EvoRaceNativeScreen(
                             contentDescription = null,
                             modifier = Modifier.size(18.dp)
                         )
-                        Spacer(modifier = Modifier.width(4.dp))
+                        Spacer(modifier = Modifier.width(3.dp))
                         Text(
                             text = when {
-                                roomState.phase == "FINISHED" -> "Siguiente"
-                                isRacing -> "En combate"
+                                roomState.phase == "FINISHED" -> "Sig."
+                                isRacing -> "Vivo"
                                 else -> "Iniciar"
                             },
                             fontWeight = FontWeight.Bold,
@@ -385,23 +638,37 @@ private fun EvoRaceNativeScreen(
                         )
                     }
 
-                    // Simulation speed toggle buttons
-                    listOf(1, 2, 4).forEach { spd ->
-                        val active = roomState.simSpeed == spd
-                        OutlinedButton(
-                            onClick = { vm.sendSetSpeed(spd) },
-                            enabled = connStatus is ConnectionStatus.Connected,
-                            border = BorderStroke(1.dp, if (active) TacticalAmber else TacticalBorder),
-                            colors = ButtonDefaults.outlinedButtonColors(
-                                containerColor = if (active) TacticalAmber.copy(alpha = 0.16f) else TacticalSurface,
-                                contentColor = if (active) TacticalAmber else TacticalText
-                            ),
-                            modifier = Modifier
-                                .height(48.dp)
-                                .width(52.dp),
-                            contentPadding = androidx.compose.foundation.layout.PaddingValues(0.dp)
-                        ) {
-                            Text("${spd}x", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                    // Simulation speed toggle buttons (extended up to 100x in Training mode)
+                    val speeds = if (roomState.arenaSubMode == "training") {
+                        listOf(1, 2, 4, 25, 50, 100)
+                    } else {
+                        listOf(1, 2, 4)
+                    }
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        modifier = Modifier
+                            .weight(1f)
+                            .horizontalScroll(rememberScrollState())
+                    ) {
+                        speeds.forEach { spd ->
+                            val active = roomState.simSpeed == spd
+                            val isTurbo = spd >= 25
+                            val accent = if (isTurbo) TacticalRose else TacticalAmber
+                            OutlinedButton(
+                                onClick = { vm.sendSetSpeed(spd) },
+                                enabled = connStatus is ConnectionStatus.Connected,
+                                border = BorderStroke(1.dp, if (active) accent else TacticalBorder),
+                                colors = ButtonDefaults.outlinedButtonColors(
+                                    containerColor = if (active) accent.copy(alpha = 0.18f) else TacticalSurface,
+                                    contentColor = if (active) accent else TacticalText
+                                ),
+                                modifier = Modifier
+                                    .height(48.dp)
+                                    .width(if (spd >= 100) 52.dp else 46.dp),
+                                contentPadding = androidx.compose.foundation.layout.PaddingValues(0.dp)
+                            ) {
+                                Text("${spd}x", fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                            }
                         }
                     }
 
@@ -412,13 +679,11 @@ private fun EvoRaceNativeScreen(
                             containerColor = TacticalEmerald.copy(alpha = 0.12f),
                             contentColor = TacticalEmerald
                         ),
-                        modifier = Modifier
-                            .weight(1f)
-                            .height(48.dp),
-                        contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 8.dp)
+                        modifier = Modifier.height(48.dp),
+                        contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 10.dp)
                     ) {
                         Icon(Icons.Rounded.Payments, contentDescription = null, modifier = Modifier.size(16.dp))
-                        Spacer(modifier = Modifier.width(4.dp))
+                        Spacer(modifier = Modifier.width(3.dp))
                         Text("Apostar", fontSize = 12.sp, fontWeight = FontWeight.Bold)
                     }
                 }
@@ -442,9 +707,13 @@ private fun EvoRaceNativeScreen(
             roomState = roomState,
             onDismiss = { showRoomsSheet = false },
             onJoinRoom = vm::sendJoinRoom,
-            onCreatePrivateRoom = vm::sendCreatePrivateRoom,
+            onCreatePrivateRoom = { mapKey, subMode -> vm.sendCreatePrivateRoom(mapKey, subMode) },
             onSelectMap = vm::sendConfigureMap,
-            onToggleWeather = vm::sendToggleWeather
+            onToggleWeather = vm::sendToggleWeather,
+            onSelectSubMode = vm::sendConfigureSubMode,
+            onStartTraining = vm::sendStartTraining,
+            onStopTraining = vm::sendStopTraining,
+            onResetEvolution = vm::sendResetEvolution
         )
     }
 
@@ -457,6 +726,54 @@ private fun EvoRaceNativeScreen(
             onPlaceBet = vm::sendPlaceBet,
             onCancelBet = vm::sendCancelBet,
             onClaimBonus = vm::sendClaimBonus
+        )
+    }
+
+    if (showCombatLogSheet) {
+        CombatLogBottomSheet(
+            items = combatLog,
+            squadsMeta = roomState.squadsMeta,
+            onClear = vm::clearCombatLog,
+            onDismiss = { showCombatLogSheet = false }
+        )
+    }
+
+    if (showOperatorsSheet) {
+        OperatorsLeaderboardSheet(
+            soldiers = liveFrame.soldiers,
+            squadsMeta = roomState.squadsMeta,
+            focusedId = focusedId,
+            onSelectSoldier = vm::setFocusedSoldier,
+            onDismiss = { showOperatorsSheet = false }
+        )
+    }
+
+    if (showStatsSheet) {
+        StatsAndHistoryBottomSheet(
+            summary = publicSummary,
+            loading = loadingSummary,
+            fitnessHistory = fitnessHistory,
+            roomState = roomState,
+            onRefresh = vm::refreshPublicSummary,
+            onDismiss = { showStatsSheet = false }
+        )
+    }
+
+    if (showAccountDialog) {
+        AccountDialog(
+            nickname = guestNickname,
+            clientId = myClientId,
+            credits = myCredits,
+            onSaveNickname = vm::updateNickname,
+            onResetGuest = vm::sendLogoutAndResetGuest,
+            onDismiss = { showAccountDialog = false }
+        )
+    }
+
+    trainingReport?.let { report ->
+        TrainingReportDialog(
+            report = report,
+            onDismiss = vm::dismissTrainingReport
         )
     }
 
@@ -473,7 +790,47 @@ private fun EvoRaceNativeScreen(
 }
 
 @Composable
-private fun FocusedOperatorStrip(op: SoldierSnap) {
+private fun QuickNavButton(
+    icon: ImageVector,
+    label: String,
+    accent: Color,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    Surface(
+        onClick = onClick,
+        color = TacticalSurface,
+        shape = RoundedCornerShape(8.dp),
+        border = BorderStroke(1.dp, TacticalBorder),
+        modifier = modifier.height(48.dp)
+    ) {
+        Column(
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.Center,
+            modifier = Modifier.padding(horizontal = 2.dp)
+        ) {
+            Icon(
+                imageVector = icon,
+                contentDescription = label,
+                tint = accent,
+                modifier = Modifier.size(16.dp)
+            )
+            Text(
+                text = label,
+                color = TacticalText,
+                fontSize = 10.sp,
+                fontWeight = FontWeight.Medium,
+                maxLines = 1
+            )
+        }
+    }
+}
+
+@Composable
+private fun FocusedOperatorStrip(
+    op: SoldierSnap,
+    onClick: () -> Unit
+) {
     val c = squadColorForTeam(op.team)
     val wounds = buildList {
         if (op.woundsHead) add("CAB")
@@ -484,7 +841,9 @@ private fun FocusedOperatorStrip(op: SoldierSnap) {
     Surface(
         color = TacticalSurface,
         border = BorderStroke(1.dp, TacticalBorder),
-        modifier = Modifier.fillMaxWidth()
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(onClick = onClick)
     ) {
         Row(
             verticalAlignment = Alignment.CenterVertically,

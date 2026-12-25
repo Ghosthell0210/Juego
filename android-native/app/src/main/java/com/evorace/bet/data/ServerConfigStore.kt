@@ -4,6 +4,23 @@ import android.content.Context
 import com.evorace.bet.BuildConfig
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 
+enum class GraphicsQuality(val id: String, val labelEs: String) {
+    MEDIUM("medium", "MEDIO"),
+    HIGH("high", "ALTO"),
+    ULTRA("ultra", "ULTRA");
+
+    fun next(): GraphicsQuality = when (this) {
+        MEDIUM -> HIGH
+        HIGH -> ULTRA
+        ULTRA -> MEDIUM
+    }
+
+    companion object {
+        fun fromId(raw: String?): GraphicsQuality =
+            entries.find { it.id.equals(raw, ignoreCase = true) } ?: HIGH
+    }
+}
+
 class ServerConfigStore(context: Context) {
     private val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
 
@@ -50,11 +67,19 @@ class ServerConfigStore(context: Context) {
         }
     }
 
+    fun getGraphicsQuality(): GraphicsQuality =
+        GraphicsQuality.fromId(prefs.getString(KEY_GRAPHICS_QUALITY, GraphicsQuality.HIGH.id))
+
+    fun saveGraphicsQuality(quality: GraphicsQuality) {
+        prefs.edit().putString(KEY_GRAPHICS_QUALITY, quality.id).apply()
+    }
+
     companion object {
         private const val PREFS_NAME = "evorace_native_prefs"
         private const val KEY_CUSTOM_SERVER_URL = "custom_server_url"
         private const val KEY_GUEST_SESSION_ID = "guest_session_id"
         private const val KEY_GUEST_NICKNAME = "guest_nickname"
+        private const val KEY_GRAPHICS_QUALITY = "graphics_quality"
 
         /**
          * Validates strictly that the URL uses http:// or https:// with a real host

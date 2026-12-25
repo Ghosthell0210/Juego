@@ -18,6 +18,9 @@ import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.EmojiEvents
 import androidx.compose.material.icons.rounded.MeetingRoom
 import androidx.compose.material.icons.rounded.Payments
+import androidx.compose.material.icons.rounded.RestartAlt
+import androidx.compose.material.icons.rounded.Science
+import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material.icons.rounded.WaterDrop
 import androidx.compose.material.icons.rounded.WbSunny
 import androidx.compose.material3.AlertDialog
@@ -26,6 +29,7 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -42,6 +46,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -52,6 +57,7 @@ import com.evorace.bet.data.mapNameEs
 
 private val AVAILABLE_MAPS = listOf("bunker", "ruins", "compound", "nexus", "arena_proc")
 private val BET_AMOUNTS = listOf(100, 250, 500)
+private val TRAINING_BATCH_TARGETS = listOf(10, 25, 50, 109)
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -59,9 +65,13 @@ fun RoomsBottomSheet(
     roomState: RoomUiState,
     onDismiss: () -> Unit,
     onJoinRoom: (String) -> Unit,
-    onCreatePrivateRoom: (String) -> Unit,
+    onCreatePrivateRoom: (String, String) -> Unit,
     onSelectMap: (String) -> Unit,
-    onToggleWeather: () -> Unit
+    onToggleWeather: () -> Unit,
+    onSelectSubMode: (String) -> Unit = {},
+    onStartTraining: (Int) -> Unit = {},
+    onStopTraining: () -> Unit = {},
+    onResetEvolution: () -> Unit = {}
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     var roomCodeInput by remember { mutableStateOf("") }
@@ -85,7 +95,7 @@ fun RoomsBottomSheet(
                 Icon(Icons.Rounded.MeetingRoom, contentDescription = null, tint = TacticalCyan)
                 Spacer(modifier = Modifier.width(8.dp))
                 Text(
-                    text = "Salas y mapa (${roomState.roomCode})",
+                    text = "Salas, mapa y entrenamiento (${roomState.roomCode})",
                     fontSize = 16.sp,
                     fontWeight = FontWeight.Bold
                 )
@@ -142,7 +152,7 @@ fun RoomsBottomSheet(
                 }
                 Button(
                     onClick = {
-                        onCreatePrivateRoom(selectedMapForCreate)
+                        onCreatePrivateRoom(selectedMapForCreate, "rookie")
                         onDismiss()
                     },
                     colors = ButtonDefaults.buttonColors(
@@ -156,6 +166,183 @@ fun RoomsBottomSheet(
                     Icon(Icons.Rounded.Add, contentDescription = null, modifier = Modifier.size(16.dp))
                     Spacer(modifier = Modifier.width(4.dp))
                     Text("Crear privada", fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                }
+            }
+
+            HorizontalDivider(color = TacticalBorder)
+
+            // Sub-mode selector (Rookie / Entrenamiento IA)
+            Text(
+                text = "Modo de simulación",
+                fontSize = 13.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = TacticalMuted
+            )
+            val isTraining = roomState.arenaSubMode == "training"
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                OutlinedButton(
+                    onClick = { onSelectSubMode("rookie") },
+                    border = BorderStroke(1.dp, if (!isTraining) TacticalCyan else TacticalBorder),
+                    colors = ButtonDefaults.outlinedButtonColors(
+                        containerColor = if (!isTraining) TacticalCyan.copy(alpha = 0.16f) else TacticalBg,
+                        contentColor = if (!isTraining) TacticalCyan else TacticalText
+                    ),
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(48.dp)
+                ) {
+                    Text("Rookie", fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                }
+                OutlinedButton(
+                    onClick = { onSelectSubMode("training") },
+                    enabled = !roomState.isGlobal,
+                    border = BorderStroke(1.dp, if (isTraining) TacticalAmber else TacticalBorder),
+                    colors = ButtonDefaults.outlinedButtonColors(
+                        containerColor = if (isTraining) TacticalAmber.copy(alpha = 0.16f) else TacticalBg,
+                        contentColor = if (isTraining) TacticalAmber else TacticalText
+                    ),
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(48.dp)
+                ) {
+                    Icon(Icons.Rounded.Science, contentDescription = null, modifier = Modifier.size(15.dp))
+                    Spacer(modifier = Modifier.width(4.dp))
+                    Text("Entrenamiento", fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                }
+            }
+
+            if (roomState.isGlobal) {
+                Surface(
+                    color = TacticalBg,
+                    shape = RoundedCornerShape(8.dp),
+                    border = BorderStroke(1.dp, TacticalBorder),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier.padding(10.dp)
+                    ) {
+                        Text(
+                            text = "El modo Entrenamiento Turbo (25x–100x) solo está disponible en salas privadas.",
+                            color = TacticalMuted,
+                            fontSize = 11.sp
+                        )
+                        Button(
+                            onClick = {
+                                onCreatePrivateRoom(selectedMapForCreate, "training")
+                                onDismiss()
+                            },
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = TacticalAmber,
+                                contentColor = TacticalVoid
+                            ),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(48.dp)
+                        ) {
+                            Icon(Icons.Rounded.Science, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text("Crear sala de entrenamiento", fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                        }
+                    }
+                }
+            } else {
+                // Turbo Training Batch controls for private rooms
+                Surface(
+                    color = TacticalBg,
+                    shape = RoundedCornerShape(8.dp),
+                    border = BorderStroke(1.dp, if (roomState.trainingActive) TacticalAmber else TacticalBorder),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier.padding(10.dp)
+                    ) {
+                        Text(
+                            text = if (roomState.trainingActive) {
+                                "Entrenando: ${roomState.trainingCompletedRounds}/${roomState.trainingTargetRounds} rondas"
+                            } else {
+                                "Lote de entrenamiento turbo (G${roomState.arenaGeneration})"
+                            },
+                            color = if (roomState.trainingActive) TacticalAmber else TacticalText,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        if (roomState.trainingActive && roomState.trainingTargetRounds > 0) {
+                            val ratio = (roomState.trainingCompletedRounds.toFloat() / roomState.trainingTargetRounds.toFloat())
+                                .coerceIn(0f, 1f)
+                            LinearProgressIndicator(
+                                progress = { ratio },
+                                color = TacticalAmber,
+                                trackColor = TacticalSurfaceAlt,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(6.dp)
+                                    .clip(RoundedCornerShape(3.dp))
+                            )
+                            Button(
+                                onClick = onStopTraining,
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = TacticalRose,
+                                    contentColor = TacticalText
+                                ),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(48.dp)
+                            ) {
+                                Icon(Icons.Rounded.Stop, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text("Detener entrenamiento", fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                            }
+                        } else {
+                            Row(
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                TRAINING_BATCH_TARGETS.forEach { rounds ->
+                                    OutlinedButton(
+                                        onClick = {
+                                            if (!isTraining) onSelectSubMode("training")
+                                            onStartTraining(rounds)
+                                            onDismiss()
+                                        },
+                                        border = BorderStroke(1.dp, TacticalAmber.copy(alpha = 0.7f)),
+                                        colors = ButtonDefaults.outlinedButtonColors(
+                                            containerColor = TacticalAmber.copy(alpha = 0.1f),
+                                            contentColor = TacticalAmber
+                                        ),
+                                        contentPadding = androidx.compose.foundation.layout.PaddingValues(0.dp),
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .height(48.dp)
+                                    ) {
+                                        Text("${rounds}r", fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                                    }
+                                }
+                            }
+                        }
+
+                        OutlinedButton(
+                            onClick = onResetEvolution,
+                            enabled = !roomState.trainingActive,
+                            border = BorderStroke(1.dp, TacticalBorder),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(48.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.RestartAlt,
+                                contentDescription = null,
+                                tint = TacticalMuted,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text("Reiniciar evolución IA", color = TacticalMuted, fontSize = 12.sp)
+                        }
+                    }
                 }
             }
 

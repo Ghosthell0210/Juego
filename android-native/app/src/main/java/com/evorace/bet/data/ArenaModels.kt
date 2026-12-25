@@ -115,7 +115,82 @@ data class RoomUiState(
     val lastFinish: RaceFinishInfo? = null,
     val trainingActive: Boolean = false,
     val trainingCompletedRounds: Int = 0,
-    val trainingTargetRounds: Int = 0
+    val trainingTargetRounds: Int = 0,
+    val arenaFitnessHistory: List<FitnessHistoryPoint> = emptyList()
+)
+
+data class FitnessHistoryPoint(
+    val generation: Int,
+    val avgFitness: Double,
+    val bestFitness: Double,
+    val mutationRate: Double
+)
+
+data class RoleEvolutionStat(
+    val role: String,
+    val label: String,
+    val startAvgFitness: Double,
+    val endAvgFitness: Double,
+    val improvementPct: Double,
+    val totalKills: Int,
+    val totalDamage: Int
+)
+
+data class TrainingReport(
+    val roundsCompleted: Int,
+    val targetRounds: Int,
+    val stoppedEarly: Boolean,
+    val startGeneration: Int,
+    val endGeneration: Int,
+    val initialAvgFitness: Double,
+    val finalAvgFitness: Double,
+    val avgImprovementPct: Double,
+    val initialBestFitness: Double,
+    val finalBestFitness: Double,
+    val bestImprovementPct: Double,
+    val initialMutationRate: Double,
+    val finalMutationRate: Double,
+    val durationMs: Long,
+    val squadWins: List<Int>,
+    val roleStats: List<RoleEvolutionStat>,
+    val verdict: String
+)
+
+data class LeaderboardEntry(
+    val uid: String,
+    val displayName: String,
+    val credits: Int,
+    val matchesPlayed: Int,
+    val betsWon: Int,
+    val netProfit: Int
+)
+
+data class PublicMatchSummary(
+    val matchId: String,
+    val roomCode: String,
+    val trackKey: String,
+    val weather: String,
+    val winnerCarIndex: Int,
+    val winnerCarName: String,
+    val generationReached: Int,
+    val finishTimeMs: Long,
+    val totalPool: Int,
+    val createdAt: String
+)
+
+data class PublicSummaryData(
+    val activeRoomsCount: Int,
+    val leaderboard: List<LeaderboardEntry>,
+    val matches: List<PublicMatchSummary>
+)
+
+data class CombatLogItem(
+    val id: Long,
+    val elapsedMs: Long,
+    val kind: String,
+    val category: String,
+    val team: Int,
+    val text: String
 )
 
 data class SoldierSnap(

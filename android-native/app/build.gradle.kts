@@ -104,4 +104,6 @@ dependencies {
     implementation("androidx.compose.material:material-icons-extended")
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
+    implementation("com.google.android.filament:filament-android:1.81.0")
+    implementation("com.google.android.filament:filamat-android:1.81.0")
 }

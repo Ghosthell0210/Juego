@@ -56,6 +56,24 @@ class EvoRaceClient(
         }
     }
 
+    fun fetchPublicSummary(baseUrl: String): Result<PublicSummaryData> {
+        val clean = ServerConfigStore.normalizeBaseUrl(baseUrl)
+            ?: return Result.failure(IllegalArgumentException("URL de servidor inválida"))
+        val req = Request.Builder()
+            .url("$clean/api/public/summary")
+            .get()
+            .build()
+        return runCatching {
+            httpClient.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) {
+                    error("HTTP ${resp.code} al leer resumen")
+                }
+                val body = resp.body?.string().orEmpty()
+                ArenaProtocolDecoder.decodePublicSummary(JSONObject(body))
+            }
+        }
+    }
+
     fun connect(baseUrl: String) {
         disconnect()
         val wsUrl = ServerConfigStore.deriveWsUrl(baseUrl)

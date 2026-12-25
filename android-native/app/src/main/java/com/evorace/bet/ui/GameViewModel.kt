@@ -4,13 +4,19 @@ import android.app.Application
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.evorace.bet.audio.ArenaSoundEngine
+import com.evorace.bet.data.ArenaEventSnap
 import com.evorace.bet.data.ArenaLiveFrame
 import com.evorace.bet.data.ArenaProtocolDecoder
+import com.evorace.bet.data.CombatLogItem
 import com.evorace.bet.data.ConnectionStatus
 import com.evorace.bet.data.EvoRaceClient
+import com.evorace.bet.data.FitnessHistoryPoint
+import com.evorace.bet.data.GraphicsQuality
 import com.evorace.bet.data.HealthCheckResult
+import com.evorace.bet.data.PublicSummaryData
 import com.evorace.bet.data.RoomUiState
 import com.evorace.bet.data.ServerConfigStore
+import com.evorace.bet.data.TrainingReport
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -22,7 +28,7 @@ import org.json.JSONObject
 
 class GameViewModel(application: Application) : AndroidViewModel(application), EvoRaceClient.Listener {
     val configStore = ServerConfigStore(application)
-    private val soundEngine = ArenaSoundEngine()
+    private val soundEngine = ArenaSoundEngine(application)
     private val client = EvoRaceClient(this)
 
     private val _serverUrl = MutableStateFlow(configStore.getActiveServerUrl())
@@ -52,9 +58,31 @@ class GameViewModel(application: Application) : AndroidViewModel(application), E
     private val _toastMessage = MutableStateFlow<String?>(null)
     val toastMessage: StateFlow<String?> = _toastMessage.asStateFlow()
 
+    private val _graphicsQuality = MutableStateFlow(configStore.getGraphicsQuality())
+    val graphicsQuality: StateFlow<GraphicsQuality> = _graphicsQuality.asStateFlow()
+
+    private val _guestNickname = MutableStateFlow(configStore.getGuestNickname())
+    val guestNickname: StateFlow<String> = _guestNickname.asStateFlow()
+
+    private val _combatLog = MutableStateFlow<List<CombatLogItem>>(emptyList())
+    val combatLog: StateFlow<List<CombatLogItem>> = _combatLog.asStateFlow()
+
+    private val _fitnessHistory = MutableStateFlow<List<FitnessHistoryPoint>>(emptyList())
+    val fitnessHistory: StateFlow<List<FitnessHistoryPoint>> = _fitnessHistory.asStateFlow()
+
+    private val _trainingReport = MutableStateFlow<TrainingReport?>(null)
+    val trainingReport: StateFlow<TrainingReport?> = _trainingReport.asStateFlow()
+
+    private val _publicSummary = MutableStateFlow<PublicSummaryData?>(null)
+    val publicSummary: StateFlow<PublicSummaryData?> = _publicSummary.asStateFlow()
+
+    private val _loadingSummary = MutableStateFlow(false)
+    val loadingSummary: StateFlow<Boolean> = _loadingSummary.asStateFlow()
+
     private var reconnectJob: Job? = null
     private var reconnectAttempt = 0
     private var lastProcessedEventSeq = 0
+    private var nextLogId = 1L
 
     init {
         connectNow()
@@ -111,28 +139,50 @@ class GameViewModel(application: Application) : AndroidViewModel(application), E
         _toastMessage.value = null
     }
 
+    fun setGraphicsQuality(quality: GraphicsQuality) {
+        _graphicsQuality.value = quality
+        configStore.saveGraphicsQuality(quality)
+        soundEngine.playUiClick()
+        _toastMessage.value = "Calidad 3D: ${quality.labelEs}"
+    }
+
+    fun cycleGraphicsQuality() {
+        setGraphicsQuality(_graphicsQuality.value.next())
+    }
+
     fun sendStartRound() {
+        soundEngine.playRoundStart()
         client.send(JSONObject().put("type", "race:start"))
     }
 
     fun sendNextRound() {
+        soundEngine.playUiClick()
         client.send(JSONObject().put("type", "race:next_round"))
     }
 
     fun sendSetSpeed(speed: Int) {
+        soundEngine.playUiClick()
         client.send(JSONObject().put("type", "race:controls").put("simSpeed", speed))
     }
 
     fun sendConfigureMap(mapKey: String) {
+        soundEngine.playUiClick()
         client.send(JSONObject().put("type", "room:config").put("arenaMapKey", mapKey))
     }
 
+    fun sendConfigureSubMode(subMode: String) {
+        soundEngine.playUiClick()
+        client.send(JSONObject().put("type", "room:config").put("arenaSubMode", subMode))
+    }
+
     fun sendToggleWeather() {
+        soundEngine.playUiClick()
         val next = if (_roomState.value.weather == "dry") "wet" else "dry"
         client.send(JSONObject().put("type", "room:config").put("weather", next))
     }
 
     fun sendPlaceBet(teamIdx: Int, amount: Int) {
+        soundEngine.playBetConfirm()
         client.send(
             JSONObject()
                 .put("type", "bet:place")
@@ -142,25 +192,85 @@ class GameViewModel(application: Application) : AndroidViewModel(application), E
     }
 
     fun sendCancelBet() {
+        soundEngine.playUiClick()
         client.send(JSONObject().put("type", "bet:cancel"))
     }
 
     fun sendClaimBonus() {
+        soundEngine.playBetConfirm()
         client.send(JSONObject().put("type", "user:claim_bonus"))
     }
 
     fun sendJoinRoom(code: String) {
+        soundEngine.playUiClick()
         client.send(JSONObject().put("type", "room:join").put("roomCode", code.trim().uppercase()))
     }
 
-    fun sendCreatePrivateRoom(mapKey: String) {
+    fun sendCreatePrivateRoom(mapKey: String, subMode: String = "rookie") {
+        soundEngine.playUiClick()
         client.send(
             JSONObject()
                 .put("type", "room:create")
                 .put("arenaMapKey", mapKey)
-                .put("arenaSubMode", "rookie")
+                .put("arenaSubMode", subMode)
                 .put("weather", _roomState.value.weather)
         )
+    }
+
+    fun sendStartTraining(targetRounds: Int) {
+        soundEngine.playRoundStart()
+        client.send(JSONObject().put("type", "arena:start_training").put("targetRounds", targetRounds))
+    }
+
+    fun sendStopTraining() {
+        soundEngine.playUiClick()
+        client.send(JSONObject().put("type", "arena:stop_training"))
+    }
+
+    fun sendResetEvolution() {
+        soundEngine.playUiClick()
+        client.send(JSONObject().put("type", "evo:reset"))
+    }
+
+    fun dismissTrainingReport() {
+        _trainingReport.value = null
+    }
+
+    fun clearCombatLog() {
+        _combatLog.value = emptyList()
+    }
+
+    fun updateNickname(rawName: String) {
+        val clean = rawName.trim().take(24)
+        if (clean.isEmpty()) return
+        configStore.saveGuestNickname(clean)
+        _guestNickname.value = clean
+        val payload = JSONObject()
+            .put("type", "auth:guest")
+            .put("nickname", clean)
+        configStore.getGuestSessionId()?.let { payload.put("guestSessionId", it) }
+        client.send(payload)
+        _toastMessage.value = "Apodo actualizado: $clean"
+    }
+
+    fun sendLogoutAndResetGuest() {
+        client.send(JSONObject().put("type", "auth:logout"))
+        _toastMessage.value = "Sesión reiniciada"
+        connectNow()
+    }
+
+    fun refreshPublicSummary() {
+        val url = _serverUrl.value
+        _loadingSummary.value = true
+        viewModelScope.launch(Dispatchers.IO) {
+            val res = client.fetchPublicSummary(url)
+            res.onSuccess { data ->
+                _publicSummary.value = data
+            }.onFailure { err ->
+                _toastMessage.value = err.message ?: "No se pudo cargar el historial"
+            }
+            _loadingSummary.value = false
+        }
     }
 
     override fun onOpen() {
@@ -183,15 +293,53 @@ class GameViewModel(application: Application) : AndroidViewModel(application), E
                 if (sid.isNotBlank()) configStore.saveGuestSessionId(sid)
                 if (json.has("credits")) _myCredits.value = json.optInt("credits", _myCredits.value)
             }
+            "user:credits" -> {
+                if (json.has("credits")) _myCredits.value = json.optInt("credits", _myCredits.value)
+            }
+            "user:bonus_claimed" -> {
+                if (json.has("credits")) _myCredits.value = json.optInt("credits", _myCredits.value)
+                _toastMessage.value = "+500 créditos añadidos"
+            }
             "room:state" -> {
                 val st = json.optJSONObject("state") ?: return
-                _roomState.value = ArenaProtocolDecoder.decodeRoomState(st)
+                val decoded = ArenaProtocolDecoder.decodeRoomState(st)
+                _roomState.value = decoded
+                soundEngine.wetWeather = decoded.weather == "wet"
+                if (decoded.arenaFitnessHistory.isNotEmpty()) {
+                    _fitnessHistory.value = decoded.arenaFitnessHistory
+                }
                 val cid = _myClientId.value
                 if (cid != null) {
-                    _roomState.value.participants.find { it.clientId == cid }?.let {
+                    decoded.participants.find { it.clientId == cid }?.let {
                         _myCredits.value = it.credits
                     }
                 }
+            }
+            "arena:training_progress" -> {
+                val pts = ArenaProtocolDecoder.decodeFitnessHistory(json.optJSONArray("historyPoints"))
+                if (pts.isNotEmpty()) {
+                    val merged = (_fitnessHistory.value + pts).takeLast(250)
+                    _fitnessHistory.value = merged
+                }
+                val tb = json.optJSONObject("trainingBatch")
+                if (tb != null) {
+                    _roomState.value = _roomState.value.copy(
+                        trainingActive = tb.optBoolean("active", false),
+                        trainingCompletedRounds = tb.optInt("completedRounds", 0),
+                        trainingTargetRounds = tb.optInt("targetRounds", 0)
+                    )
+                }
+            }
+            "arena:training_completed" -> {
+                val reportObj = json.optJSONObject("report")
+                if (reportObj != null) {
+                    _trainingReport.value = ArenaProtocolDecoder.decodeTrainingReport(reportObj)
+                    soundEngine.playVictory()
+                }
+            }
+            "race:finished" -> {
+                soundEngine.playVictory()
+                refreshPublicSummary()
             }
             "arena:soldiers_init" -> {
                 lastProcessedEventSeq = 0
@@ -201,18 +349,39 @@ class GameViewModel(application: Application) : AndroidViewModel(application), E
                 val prevDoors = _liveFrame.value.doors
                 val decoded = ArenaProtocolDecoder.decodeCompactFrame(json, prevDoors)
                 _liveFrame.value = decoded
-                if (_roomState.value.simSpeed <= 4 && _roomState.value.phase == "RACING") {
-                    for (ev in decoded.events) {
-                        if (ev.seq <= lastProcessedEventSeq) continue
-                        lastProcessedEventSeq = ev.seq
+                if (decoded.events.isNotEmpty() && decoded.events.maxOf { it.seq } < lastProcessedEventSeq) {
+                    lastProcessedEventSeq = 0
+                }
+                val playAudio = _roomState.value.simSpeed <= 4 && _roomState.value.phase == "RACING"
+                val newLogs = mutableListOf<CombatLogItem>()
+                for (ev in decoded.events) {
+                    if (ev.seq <= lastProcessedEventSeq) continue
+                    lastProcessedEventSeq = ev.seq
+                    val logEntry = formatCombatLogEvent(ev, decoded.elapsedMs)
+                    if (logEntry != null) newLogs.add(logEntry)
+                    if (playAudio) {
                         when (ev.kind) {
                             "explosion", "flash" -> soundEngine.playExplosion()
                             "door_breach" -> soundEngine.playBreach()
                             "shield_block" -> soundEngine.playShieldPing()
+                            "grenade" -> soundEngine.playGrenadeThrow()
+                            "smoke" -> soundEngine.playSmoke()
+                            "emp" -> soundEngine.playEmp()
+                            "melee" -> soundEngine.playMelee()
+                            "streak_drone", "streak_sentry", "streak_supply", "streak_jammer" -> soundEngine.playDroneDeploy()
+                            "reload" -> soundEngine.playReload()
+                            "kill" -> soundEngine.playKill()
+                            "heal", "revive", "bandage" -> soundEngine.playHeal()
                         }
                     }
-                    if (decoded.soldiers.any { it.firing }) {
-                        soundEngine.playShot(decoded.soldiers.any { it.firing && it.role == "sniper" })
+                }
+                if (newLogs.isNotEmpty()) {
+                    _combatLog.value = (newLogs.reversed() + _combatLog.value).take(80)
+                }
+                if (playAudio) {
+                    val shooter = decoded.soldiers.firstOrNull { it.firing }
+                    if (shooter != null) {
+                        soundEngine.playShot(shooter.role)
                     }
                 }
             }
@@ -221,6 +390,40 @@ class GameViewModel(application: Application) : AndroidViewModel(application), E
                 _toastMessage.value = err
             }
         }
+    }
+
+    private fun formatCombatLogEvent(ev: ArenaEventSnap, elapsedMs: Long): CombatLogItem? {
+        val teamCode = _roomState.value.squadsMeta.find { it.index == ev.team }?.code ?: "E${ev.team + 1}"
+        val (cat, txt) = when (ev.kind) {
+            "kill" -> "kills" to "$teamCode confirmó baja"
+            "downed" -> "kills" to "$teamCode abatió a un operador"
+            "revive" -> "cqb" to "$teamCode reanimó a un aliado"
+            "bandage" -> "cqb" to "$teamCode vendó una herida"
+            "door_peek" -> "cqb" to "$teamCode asomó una puerta"
+            "door_open" -> "cqb" to "$teamCode abrió una puerta"
+            "door_breach" -> "cqb" to "$teamCode brechó una puerta"
+            "shield_block" -> "cqb" to "Escudo balístico absorbió impacto"
+            "explosion" -> "kills" to "Detonación explosiva"
+            "flash" -> "cqb" to "Flashbang detonada"
+            "smoke" -> "cqb" to "Cortina de humo desplegada"
+            "emp" -> "streaks" to "Pulso PEM detonado"
+            "streak_drone" -> "streaks" to "$teamCode desplegó dron táctico"
+            "streak_airstrike" -> "streaks" to "$teamCode pidió ataque aéreo"
+            "streak_sentry" -> "streaks" to "$teamCode desplegó torreta"
+            "streak_supply" -> "streaks" to "$teamCode lanzó suministros"
+            "streak_jammer" -> "streaks" to "$teamCode activó inhibidor PEM"
+            "destroy" -> "cqb" to "Estructura u objeto destruido"
+            "melee" -> "kills" to "Impacto cuerpo a cuerpo"
+            else -> return null
+        }
+        return CombatLogItem(
+            id = nextLogId++,
+            elapsedMs = elapsedMs,
+            kind = ev.kind,
+            category = cat,
+            team = ev.team,
+            text = txt
+        )
     }
 
     override fun onClosed(reason: String) {
