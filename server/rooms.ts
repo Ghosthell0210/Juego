@@ -8,11 +8,12 @@ import {
   ArenaMapData,
   ArenaMapKey,
   ArenaSubMode,
+  clampTeamCount,
+  DEFAULT_TEAM_COUNT,
   FitnessHistoryPoint,
   GameMode,
+  getSquadsMeta,
   MapOrTrackKey,
-  PublicMatchSummary,
-  PublicTrackRecordSummary,
   RaceFinishPayload,
   RoomBetSummary,
   RoomParticipant,
@@ -27,7 +28,7 @@ import {
   WeatherMode,
 } from '../shared/types.ts';
 import { generateArenaMap } from './arenaMaps.ts';
-import { ArenaBrain, evolveArenaSquads } from './arenaNeural.ts';
+import { ArenaBrain, evolveArenaSquads, fitBrainsToTeamCount } from './arenaNeural.ts';
 import { ArenaPhysicsEngine } from './arenaPhysics.ts';
 import {
   deserializeArenaBrains,
@@ -77,7 +78,7 @@ interface TrainingTracker {
   roleLastAvg: Record<SoldierRole, number>;
   roleTotalKills: Record<SoldierRole, number>;
   roleTotalDamage: Record<SoldierRole, number>;
-  squadWins: [number, number, number];
+  squadWins: number[];
   batchHistory: FitnessHistoryPoint[];
 }
 
@@ -89,6 +90,7 @@ interface RoomState {
   phase: RoomPhase;
   arenaMapKey: ArenaMapKey;
   arenaSeed: number;
+  teamCount: number;
   weather: WeatherMode;
   simSpeed: SimSpeed;
   showSensorsRoom: boolean;
@@ -116,7 +118,7 @@ interface RoomState {
 }
 
 const ROLE_TO_IDX = { assault: 0, sniper: 1, medic: 2, cqb: 3 } as const;
-const PROJ_TO_IDX = { bullet: 0, sniper: 1, grenade: 2, drone: 3 } as const;
+const PROJ_TO_IDX = { bullet: 0, sniper: 1, grenade: 2, drone: 3, rocket: 4 } as const;
 const GRENADE_TO_IDX = { frag: 0, emp: 1, smoke: 2, flashbang: 3 } as const;
 const DRONE_TO_IDX = { recon: 0, hunter: 1, kamikaze: 2, swarm: 3 } as const;
 const DEPLOYABLE_TO_IDX = {
@@ -142,6 +144,22 @@ const WEAPON_ID_TO_IDX = {
   mp5: 9,
   vector: 10,
   usp45: 11,
+  m4a1: 12,
+  hk416: 13,
+  g36c: 14,
+  famas: 15,
+  fal: 16,
+  m249: 17,
+  pkm: 18,
+  sr25: 19,
+  vss: 20,
+  barrett: 21,
+  saiga12: 22,
+  aa12: 23,
+  ump45: 24,
+  mp7: 25,
+  deagle: 26,
+  m32: 27,
 } as const;
 const DOOR_STATE_TO_IDX = {
   closed: 0,
@@ -222,6 +240,11 @@ const WEAPON_TO_IDX = {
   shield: 18,
   claymore: 19,
   napalm: 20,
+  carbine: 21,
+  battle_rifle: 22,
+  lmg: 23,
+  dmr: 24,
+  launcher: 25,
 } as const;
 
 const GLOBAL_ROOM_CODE = 'GLOBAL';
@@ -273,15 +296,17 @@ export class RoomManager {
     const saved = this.persistedEvolution;
     const arenaMapKey: ArenaMapKey = 'bunker';
     const arenaSeed = 4201;
+    const teamCount = DEFAULT_TEAM_COUNT;
     const weather: WeatherMode = 'dry';
 
-    const arenaMap = generateArenaMap(arenaMapKey, arenaSeed);
-    const arenaBrains = saved
+    const arenaMap = generateArenaMap(arenaMapKey, arenaSeed, teamCount);
+    const rawBrains = saved
       ? deserializeArenaBrains(saved.arena.brains)
       : Array.from(
-          { length: 15 },
+          { length: teamCount * 5 },
           (_, idx) => new ArenaBrain(SQUAD_ROLE_PATTERN[idx % 5], undefined, true)
         );
+    const arenaBrains = fitBrainsToTeamCount(rawBrains, teamCount, true);
     const arenaEngine = new ArenaPhysicsEngine(arenaMap, weather, arenaBrains, 'rookie');
 
     const room: RoomState = {
@@ -292,6 +317,7 @@ export class RoomManager {
       phase: 'LOBBY',
       arenaMapKey,
       arenaSeed,
+      teamCount,
       weather,
       simSpeed: 1,
       showSensorsRoom: true,
@@ -327,7 +353,7 @@ export class RoomManager {
         roleLastAvg: { assault: 0, sniper: 0, medic: 0, cqb: 0 },
         roleTotalKills: { assault: 0, sniper: 0, medic: 0, cqb: 0 },
         roleTotalDamage: { assault: 0, sniper: 0, medic: 0, cqb: 0 },
-        squadWins: [0, 0, 0],
+        squadWins: new Array(teamCount).fill(0),
         batchHistory: [],
       },
       lastTrainingReport: null,
@@ -1027,6 +1053,7 @@ export class RoomManager {
       arenaSubMode?: ArenaSubMode;
       arenaMapKey?: ArenaMapKey;
       weather?: WeatherMode;
+      teamCount?: number;
       autoStartTraining?: boolean;
       targetRounds?: number;
     }
@@ -1069,9 +1096,14 @@ export class RoomManager {
       options?.weather && (options.weather === 'dry' || options.weather === 'wet')
         ? options.weather
         : currentRoom?.weather;
+    const inheritedTeams =
+      options?.teamCount !== undefined
+        ? clampTeamCount(options.teamCount, room.teamCount)
+        : currentRoom?.teamCount;
 
     if (inheritedMap) room.arenaMapKey = inheritedMap;
     if (inheritedWeather) room.weather = inheritedWeather;
+    if (inheritedTeams !== undefined) room.teamCount = clampTeamCount(inheritedTeams, room.teamCount);
     if (options?.arenaSubMode === 'training' || options?.arenaSubMode === 'rookie') {
       room.arenaSubMode = options.arenaSubMode;
     }
@@ -1079,7 +1111,13 @@ export class RoomManager {
       room.simSpeed = 100;
     }
 
-    room.arenaMap = generateArenaMap(room.arenaMapKey, room.arenaSeed);
+    room.arenaBrains = fitBrainsToTeamCount(
+      room.arenaBrains,
+      room.teamCount,
+      room.arenaSubMode === 'rookie'
+    );
+    room.training.squadWins = new Array(room.teamCount).fill(0);
+    room.arenaMap = generateArenaMap(room.arenaMapKey, room.arenaSeed, room.teamCount);
     room.arenaEngine.reset(room.arenaMap, room.weather, room.arenaBrains, room.arenaSubMode);
 
     this.joinRoom(client, code);
@@ -1159,6 +1197,7 @@ export class RoomManager {
       arenaSubMode?: ArenaSubMode;
       arenaMapKey?: ArenaMapKey;
       weather?: WeatherMode;
+      teamCount?: number;
       newSeed?: boolean;
     }
   ): void {
@@ -1220,6 +1259,31 @@ export class RoomManager {
       }
     }
 
+    if (payload.teamCount !== undefined) {
+      const nextTeams = clampTeamCount(payload.teamCount, room.teamCount);
+      if (nextTeams !== room.teamCount) {
+        room.teamCount = nextTeams;
+        arenaChanged = true;
+        // Reembolsar apuestas en LOBBY sobre escuadrones que ya no participan al reducir el número de equipos
+        for (const [pKey, bet] of room.bets.entries()) {
+          if (bet.carIndex >= nextTeams) {
+            const bettor =
+              this.clients.get(bet.clientId) ?? this.findOtherConnectionForKey(room, '', pKey);
+            if (bettor) {
+              const newCredits = this.adjustClientCredits(bettor, bet.amount);
+              this.notifyParticipantCredits(room, pKey, newCredits);
+            } else {
+              const accountId = bet.isGuest ? bet.guestSessionId : bet.uid;
+              if (accountId) {
+                this.economyStore.adjustCredits(bet.isGuest, accountId, bet.amount);
+              }
+            }
+            room.bets.delete(pKey);
+          }
+        }
+      }
+    }
+
     if (payload.newSeed) {
       room.arenaSeed = Math.floor(1000 + Math.random() * 90000);
       arenaChanged = true;
@@ -1230,14 +1294,21 @@ export class RoomManager {
     }
 
     if (arenaChanged) {
-      room.arenaMap = generateArenaMap(room.arenaMapKey, room.arenaSeed);
+      room.arenaMap = generateArenaMap(room.arenaMapKey, room.arenaSeed, room.teamCount);
       if (room.arenaGeneration === 1 && room.arenaFitnessHistory.length === 0) {
         room.arenaBrains = Array.from(
-          { length: 15 },
+          { length: room.teamCount * 5 },
           (_, idx) => new ArenaBrain(SQUAD_ROLE_PATTERN[idx % 5], undefined, room.arenaSubMode === 'rookie')
+        );
+      } else {
+        room.arenaBrains = fitBrainsToTeamCount(
+          room.arenaBrains,
+          room.teamCount,
+          room.arenaSubMode === 'rookie'
         );
       }
       room.training.active = false;
+      room.training.squadWins = new Array(room.teamCount).fill(0);
     }
 
     room.arenaEngine.reset(room.arenaMap, room.weather, room.arenaBrains, room.arenaSubMode);
@@ -1255,7 +1326,7 @@ export class RoomManager {
     }
 
     room.arenaBrains = Array.from(
-      { length: 15 },
+      { length: room.teamCount * 5 },
       (_, idx) => new ArenaBrain(SQUAD_ROLE_PATTERN[idx % 5], undefined, room.arenaSubMode === 'rookie')
     );
     room.arenaGeneration = 1;
@@ -1280,7 +1351,10 @@ export class RoomManager {
       this.send(client.ws, { type: 'error', message: 'Las apuestas están cerradas durante la partida.' });
       return;
     }
-    if (!Number.isInteger(carIndex) || carIndex < 0 || carIndex > 2) return;
+    if (!Number.isInteger(carIndex) || carIndex < 0 || carIndex >= room.teamCount) {
+      this.send(client.ws, { type: 'error', message: 'Escuadrón inválido para esta sala.' });
+      return;
+    }
     const cleanAmount = Math.floor(amount);
     if (!Number.isFinite(cleanAmount) || cleanAmount < 10 || cleanAmount > 100000000) {
       this.send(client.ws, { type: 'error', message: 'La apuesta mínima es de 10 créditos.' });
@@ -1432,7 +1506,7 @@ export class RoomManager {
       roleLastAvg: { assault: 0, sniper: 0, medic: 0, cqb: 0 },
       roleTotalKills: { assault: 0, sniper: 0, medic: 0, cqb: 0 },
       roleTotalDamage: { assault: 0, sniper: 0, medic: 0, cqb: 0 },
-      squadWins: [0, 0, 0],
+      squadWins: new Array(room.teamCount).fill(0),
       batchHistory: [],
     };
 
@@ -1601,9 +1675,9 @@ export class RoomManager {
     }
 
     const bets: RoomBetSummary[] = [];
-    const carPools = [0, 0, 0];
+    const carPools = new Array<number>(room.teamCount).fill(0);
     for (const b of room.bets.values()) {
-      if (b.carIndex >= 0 && b.carIndex < 3) {
+      if (b.carIndex >= 0 && b.carIndex < room.teamCount) {
         carPools[b.carIndex] += b.amount;
       }
       bets.push({
@@ -1625,6 +1699,7 @@ export class RoomManager {
       phase: room.phase,
       arenaMapKey: room.arenaMapKey,
       arenaSeed: room.arenaSeed,
+      teamCount: room.teamCount,
       weather: room.weather,
       simSpeed: room.simSpeed,
       showSensorsRoom: room.showSensorsRoom,
@@ -1640,7 +1715,7 @@ export class RoomManager {
       participants,
       bets,
       carPools,
-      squadsMeta: SQUAD_ROSTER,
+      squadsMeta: getSquadsMeta(room.teamCount),
       arenaMap: room.arenaMap,
       lastFinish: room.lastFinish,
       arenaFitnessHistory: room.arenaFitnessHistory,

@@ -58,6 +58,7 @@ import androidx.compose.material.icons.rounded.VolumeUp
 import androidx.compose.material.icons.rounded.Warning
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
@@ -90,7 +91,10 @@ import com.evorace.bet.data.GraphicsQuality
 import com.evorace.bet.data.SoldierSnap
 import com.evorace.bet.data.mapNameEs
 import com.evorace.bet.data.roleLabelEs
+import com.evorace.bet.data.weaponLabelEs
+import com.evorace.bet.data.weaponShortClassEs
 import com.evorace.bet.ui.AccountDialog
+import com.evorace.bet.ui.ArenaPbrTextures
 import com.evorace.bet.ui.ArenaTacticalCanvas
 import com.evorace.bet.ui.ArenaViewMode
 import com.evorace.bet.ui.ArenaVulkan3DView
@@ -296,8 +300,19 @@ private fun EvoRaceNativeScreen(
     var dismissedFinishTimeMs by remember { mutableStateOf<Long?>(null) }
     var viewMode by remember { mutableStateOf(ArenaViewMode.VIEW_2D) }
     var graphicsBackend by remember { mutableStateOf<String?>(null) }
+    var firstFrameReady by remember { mutableStateOf(false) }
     var vulkanUnavailable by remember { mutableStateOf(false) }
     var renderErrorToast by remember { mutableStateOf<String?>(null) }
+
+    LaunchedEffect(graphicsQuality) {
+        ArenaPbrTextures.prewarmAsync(highRes = graphicsQuality != GraphicsQuality.MEDIUM)
+    }
+
+    LaunchedEffect(viewMode, vulkanUnavailable) {
+        if (viewMode == ArenaViewMode.VIEW_2D || vulkanUnavailable) {
+            firstFrameReady = false
+        }
+    }
 
     LaunchedEffect(Unit) {
         val prevPending = vm.configStore.getPending3dInit()
@@ -491,37 +506,44 @@ private fun EvoRaceNativeScreen(
                 }
             }
 
-            // Squad alive summary strip
-            Row(
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            // Squad alive summary strip (up to 6 squads, max 3 per row)
+            Column(
+                verticalArrangement = Arrangement.spacedBy(4.dp),
                 modifier = Modifier
                     .fillMaxWidth()
                     .background(TacticalBg)
                     .padding(horizontal = 10.dp, vertical = 6.dp)
             ) {
-                roomState.squadsMeta.forEach { sq ->
-                    val alive = liveFrame.soldiers.count { it.team == sq.index && it.alive }
-                    val total = liveFrame.soldiers.count { it.team == sq.index }
-                    val c = parseSquadColor(sq.colorHex, squadColorForTeam(sq.index))
-                    Surface(
-                        color = TacticalSurface,
-                        shape = RoundedCornerShape(6.dp),
-                        border = BorderStroke(1.dp, c.copy(alpha = 0.55f)),
-                        modifier = Modifier.weight(1f)
+                roomState.squadsMeta.chunked(3).forEach { rowSquads ->
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        modifier = Modifier.fillMaxWidth()
                     ) {
-                        Row(
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically,
-                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp)
-                        ) {
-                            Text(sq.code, color = c, fontWeight = FontWeight.Bold, fontSize = 12.sp)
-                            Text(
-                                text = if (total > 0) "$alive/$total" else "-",
-                                color = TacticalText,
-                                fontFamily = FontFamily.Monospace,
-                                fontSize = 12.sp,
-                                fontWeight = FontWeight.SemiBold
-                            )
+                        rowSquads.forEach { sq ->
+                            val alive = liveFrame.soldiers.count { it.team == sq.index && it.alive }
+                            val total = liveFrame.soldiers.count { it.team == sq.index }
+                            val c = parseSquadColor(sq.colorHex, squadColorForTeam(sq.index))
+                            Surface(
+                                color = TacticalSurface,
+                                shape = RoundedCornerShape(6.dp),
+                                border = BorderStroke(1.dp, c.copy(alpha = 0.55f)),
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Row(
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp)
+                                ) {
+                                    Text(sq.code, color = c, fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                                    Text(
+                                        text = if (total > 0) "$alive/$total" else "-",
+                                        color = TacticalText,
+                                        fontFamily = FontFamily.Monospace,
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.SemiBold
+                                    )
+                                }
+                            }
                         }
                     }
                 }
@@ -605,12 +627,50 @@ private fun EvoRaceNativeScreen(
                         quality = graphicsQuality,
                         configStore = vm.configStore,
                         onBackendResolved = { backend -> graphicsBackend = backend },
+                        onFirstFrameRendered = { firstFrameReady = true },
                         onRenderError = { err ->
+                            firstFrameReady = false
                             vulkanUnavailable = true
                             viewMode = ArenaViewMode.VIEW_2D
                             renderErrorToast = "3D no disponible ($err). Se cambió a vista 2D."
                         }
                     )
+                    if (!firstFrameReady) {
+                        Box(
+                            contentAlignment = Alignment.Center,
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .background(TacticalVoid)
+                        ) {
+                            Column(
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.spacedBy(10.dp),
+                                modifier = Modifier.padding(24.dp)
+                            ) {
+                                CircularProgressIndicator(
+                                    color = TacticalCyan,
+                                    strokeWidth = 3.dp,
+                                    modifier = Modifier.size(34.dp)
+                                )
+                                Text(
+                                    text = if (graphicsBackend != null) {
+                                        "Iniciando escena ${graphicsBackend}..."
+                                    } else {
+                                        "Iniciando motor Vulkan 3D..."
+                                    },
+                                    color = TacticalText,
+                                    fontSize = 13.sp,
+                                    fontWeight = FontWeight.Bold
+                                )
+                                Text(
+                                    text = "Compilando shaders PBR (${graphicsQuality.labelEs})",
+                                    color = TacticalMuted,
+                                    fontSize = 11.sp,
+                                    fontFamily = FontFamily.Monospace
+                                )
+                            }
+                        }
+                    }
                 }
 
                 // Compact top-left view mode switcher (2D / 3D / POV) + graphics API & quality selector badges
@@ -888,10 +948,11 @@ private fun EvoRaceNativeScreen(
             roomState = roomState,
             onDismiss = { showRoomsSheet = false },
             onJoinRoom = vm::sendJoinRoom,
-            onCreatePrivateRoom = { mapKey, subMode -> vm.sendCreatePrivateRoom(mapKey, subMode) },
+            onCreatePrivateRoom = { mapKey, subMode, count -> vm.sendCreatePrivateRoom(mapKey, subMode, count) },
             onSelectMap = vm::sendConfigureMap,
             onToggleWeather = vm::sendToggleWeather,
             onSelectSubMode = vm::sendConfigureSubMode,
+            onSelectTeamCount = vm::sendConfigureTeamCount,
             onStartTraining = vm::sendStartTraining,
             onStopTraining = vm::sendStopTraining,
             onResetEvolution = vm::sendResetEvolution
@@ -1035,7 +1096,7 @@ private fun FocusedOperatorStrip(
         ) {
             Column(modifier = Modifier.weight(1f)) {
                 Text(
-                    text = "${roleLabelEs(op.role)} · ${op.weaponId.uppercase()} (${op.opticKind.uppercase()})",
+                    text = "${roleLabelEs(op.role)} · [${weaponShortClassEs(op.weaponId)}] ${weaponLabelEs(op.weaponId)} (${op.opticKind.uppercase()})",
                     color = c,
                     fontSize = 11.sp,
                     fontWeight = FontWeight.Bold,

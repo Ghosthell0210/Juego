@@ -96,6 +96,7 @@ data class RoomUiState(
     val roomCode: String = "GLOBAL",
     val isGlobal: Boolean = true,
     val arenaSubMode: String = "rookie",
+    val teamCount: Int = 3,
     val phase: String = "LOBBY",
     val arenaMapKey: String = "bunker",
     val weather: String = "dry",
@@ -350,11 +351,20 @@ data class HealthCheckResult(
     val message: String
 )
 
-val DEFAULT_SQUADS = listOf(
+val SQUAD_ROSTER = listOf(
     SquadMeta(0, "A", "Escuadrón Cian", "#06B6D4", "#67E8F9"),
     SquadMeta(1, "B", "Escuadrón Ámbar", "#F59E0B", "#FDE68A"),
-    SquadMeta(2, "C", "Escuadrón Carmesí", "#F43F5E", "#FDA4AF")
+    SquadMeta(2, "C", "Escuadrón Carmesí", "#F43F5E", "#FDA4AF"),
+    SquadMeta(3, "D", "Escuadrón Esmeralda", "#10B981", "#6EE7B7"),
+    SquadMeta(4, "E", "Escuadrón Violeta", "#A855F7", "#D8B4FE"),
+    SquadMeta(5, "F", "Escuadrón Cobre", "#F97316", "#FDBA74")
 )
+
+val DEFAULT_SQUADS = SQUAD_ROSTER.take(3)
+
+fun clampTeamCount(count: Int): Int = count.coerceIn(2, 6)
+
+fun squadsForTeamCount(count: Int): List<SquadMeta> = SQUAD_ROSTER.take(clampTeamCount(count))
 
 fun roleLabelEs(role: String): String = when (role) {
     "assault" -> "Asalto"
@@ -379,4 +389,65 @@ fun mapNameEs(key: String): String = when (key) {
     "nexus" -> "Nexo Táctico"
     "arena_proc" -> "Procedural"
     else -> key
+}
+
+fun weaponClassEs(weaponId: String): String = when (weaponId.lowercase()) {
+    "mk18", "m4a1", "hk416", "g36c" -> "carbine"
+    "ak103", "famas" -> "rifle"
+    "scar_h", "fal" -> "battle_rifle"
+    "m249", "pkm" -> "lmg"
+    "mk14", "sr25", "vss" -> "dmr"
+    "m24", "awm", "barrett" -> "sniper"
+    "m870", "saiga12", "aa12" -> "shotgun"
+    "mpx", "p90", "mp5", "vector", "ump45", "mp7" -> "smg"
+    "usp45", "deagle" -> "pistol"
+    "m32" -> "launcher"
+    "carbine", "rifle", "battle_rifle", "lmg", "dmr", "sniper", "shotgun", "smg", "pistol", "launcher" -> weaponId.lowercase()
+    else -> "rifle"
+}
+
+fun weaponShortClassEs(weaponId: String): String = when (weaponClassEs(weaponId)) {
+    "carbine" -> "CRB"
+    "rifle" -> "AR"
+    "battle_rifle" -> "BR"
+    "lmg" -> "LMG"
+    "dmr" -> "DMR"
+    "sniper" -> "SNP"
+    "shotgun" -> "ESC"
+    "smg" -> "SMG"
+    "pistol" -> "PST"
+    "launcher" -> "LANZ"
+    else -> "AR"
+}
+
+fun weaponLabelEs(weaponId: String): String = when (weaponId.lowercase()) {
+    "mk18" -> "MK18"
+    "m4a1" -> "M4A1"
+    "hk416" -> "HK416"
+    "g36c" -> "G36C"
+    "scar_h" -> "SCAR-H"
+    "fal" -> "FN FAL"
+    "ak103" -> "AK-103"
+    "famas" -> "FAMAS"
+    "m249" -> "M249"
+    "pkm" -> "PKM"
+    "mk14" -> "MK14"
+    "sr25" -> "SR-25"
+    "vss" -> "VSS"
+    "m24" -> "M24"
+    "awm" -> "AWM"
+    "barrett" -> "M82 .50"
+    "m870" -> "M870"
+    "saiga12" -> "SAIGA-12"
+    "aa12" -> "AA-12"
+    "mpx" -> "MPX"
+    "p90" -> "P90"
+    "mp5" -> "MP5"
+    "vector" -> "Vector"
+    "ump45" -> "UMP-45"
+    "mp7" -> "MP7"
+    "usp45" -> "USP .45"
+    "deagle" -> "DEAGLE .50"
+    "m32" -> "M32 40mm"
+    else -> weaponId.uppercase()
 }

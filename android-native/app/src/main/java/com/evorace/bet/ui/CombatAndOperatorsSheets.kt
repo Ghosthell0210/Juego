@@ -44,7 +44,6 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -277,6 +276,7 @@ fun OperatorsLeaderboardSheet(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 modifier = Modifier
                     .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState())
                     .padding(vertical = 10.dp)
             ) {
                 val allActive = teamFilter == -1
@@ -401,7 +401,7 @@ fun OperatorsLeaderboardSheet(
                                         Spacer(modifier = Modifier.width(8.dp))
                                         Column(modifier = Modifier.weight(1f)) {
                                             Text(
-                                                text = "${roleLabelEs(op.role)} · ${op.weaponId.uppercase()} (${op.opticKind.uppercase()})",
+                                                text = "${roleLabelEs(op.role)} · [${weaponShortClassEs(op.weaponId)}] ${weaponLabelEs(op.weaponId)} (${op.opticKind.uppercase()})",
                                                 color = if (op.alive) TacticalText else TacticalMuted,
                                                 fontSize = 12.sp,
                                                 fontWeight = FontWeight.Bold,

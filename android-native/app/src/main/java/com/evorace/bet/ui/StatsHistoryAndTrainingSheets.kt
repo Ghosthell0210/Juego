@@ -632,30 +632,40 @@ fun TrainingReportDialog(
                     }
                 }
 
-                if (report.squadWins.size >= 3) {
-                    Row(
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                if (report.squadWins.isNotEmpty()) {
+                    val codes = listOf("A", "B", "C", "D", "E", "F")
+                    Column(
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
                         modifier = Modifier.fillMaxWidth()
                     ) {
-                        listOf("A" to TacticalCyan, "B" to TacticalAmber, "C" to TacticalRose).forEachIndexed { idx, (code, color) ->
-                            Surface(
-                                color = TacticalBg,
-                                shape = RoundedCornerShape(6.dp),
-                                border = BorderStroke(1.dp, color.copy(alpha = 0.55f)),
-                                modifier = Modifier.weight(1f)
+                        report.squadWins.indices.chunked(3).forEach { rowIndices ->
+                            Row(
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                modifier = Modifier.fillMaxWidth()
                             ) {
-                                Column(
-                                    horizontalAlignment = Alignment.CenterHorizontally,
-                                    modifier = Modifier.padding(vertical = 6.dp)
-                                ) {
-                                    Text("Eq. $code", color = color, fontSize = 10.sp, fontWeight = FontWeight.Bold)
-                                    Text(
-                                        text = "${report.squadWins[idx]}",
-                                        color = TacticalText,
-                                        fontSize = 14.sp,
-                                        fontWeight = FontWeight.Bold,
-                                        fontFamily = FontFamily.Monospace
-                                    )
+                                rowIndices.forEach { idx ->
+                                    val code = codes.getOrElse(idx) { "S${idx + 1}" }
+                                    val color = squadColorForTeam(idx)
+                                    Surface(
+                                        color = TacticalBg,
+                                        shape = RoundedCornerShape(6.dp),
+                                        border = BorderStroke(1.dp, color.copy(alpha = 0.55f)),
+                                        modifier = Modifier.weight(1f)
+                                    ) {
+                                        Column(
+                                            horizontalAlignment = Alignment.CenterHorizontally,
+                                            modifier = Modifier.padding(vertical = 6.dp)
+                                        ) {
+                                            Text("Eq. $code", color = color, fontSize = 10.sp, fontWeight = FontWeight.Bold)
+                                            Text(
+                                                text = "${report.squadWins[idx]}",
+                                                color = TacticalText,
+                                                fontSize = 14.sp,
+                                                fontWeight = FontWeight.Bold,
+                                                fontFamily = FontFamily.Monospace
+                                            )
+                                        }
+                                    }
                                 }
                             }
                         }

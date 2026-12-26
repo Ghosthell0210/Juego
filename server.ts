@@ -247,10 +247,15 @@ async function startServer() {
               typeof msg.weather === 'string' && VALID_WEATHERS.has(msg.weather as WeatherMode)
                 ? (msg.weather as WeatherMode)
                 : undefined;
+            const teamCount =
+              typeof msg.teamCount === 'number' && Number.isFinite(msg.teamCount)
+                ? msg.teamCount
+                : undefined;
             roomManager.createPrivateRoom(client, {
               arenaMapKey: mapKey,
               arenaSubMode: subMode,
               weather,
+              teamCount,
               autoStartTraining: msg.autoStartTraining === true,
               targetRounds:
                 typeof msg.targetRounds === 'number' && Number.isFinite(msg.targetRounds)
@@ -272,10 +277,15 @@ async function startServer() {
               typeof msg.weather === 'string' && VALID_WEATHERS.has(msg.weather as WeatherMode)
                 ? (msg.weather as WeatherMode)
                 : undefined;
+            const teamCount =
+              typeof msg.teamCount === 'number' && Number.isFinite(msg.teamCount)
+                ? msg.teamCount
+                : undefined;
             roomManager.configureRoom(client, {
               arenaSubMode: subMode,
               arenaMapKey: mapKey,
               weather,
+              teamCount,
               newSeed: msg.newSeed === true,
             });
             break;

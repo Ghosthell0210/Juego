@@ -65,10 +65,11 @@ fun RoomsBottomSheet(
     roomState: RoomUiState,
     onDismiss: () -> Unit,
     onJoinRoom: (String) -> Unit,
-    onCreatePrivateRoom: (String, String) -> Unit,
+    onCreatePrivateRoom: (String, String, Int) -> Unit,
     onSelectMap: (String) -> Unit,
     onToggleWeather: () -> Unit,
     onSelectSubMode: (String) -> Unit = {},
+    onSelectTeamCount: (Int) -> Unit = {},
     onStartTraining: (Int) -> Unit = {},
     onStopTraining: () -> Unit = {},
     onResetEvolution: () -> Unit = {}
@@ -76,6 +77,9 @@ fun RoomsBottomSheet(
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     var roomCodeInput by remember { mutableStateOf("") }
     var selectedMapForCreate by remember(roomState.arenaMapKey) { mutableStateOf(roomState.arenaMapKey) }
+    var selectedTeamCount by remember(roomState.teamCount) {
+        mutableIntStateOf(roomState.teamCount.coerceIn(2, 6))
+    }
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -152,7 +156,7 @@ fun RoomsBottomSheet(
                 }
                 Button(
                     onClick = {
-                        onCreatePrivateRoom(selectedMapForCreate, "rookie")
+                        onCreatePrivateRoom(selectedMapForCreate, "rookie", selectedTeamCount)
                         onDismiss()
                     },
                     colors = ButtonDefaults.buttonColors(
@@ -232,7 +236,7 @@ fun RoomsBottomSheet(
                         )
                         Button(
                             onClick = {
-                                onCreatePrivateRoom(selectedMapForCreate, "training")
+                                onCreatePrivateRoom(selectedMapForCreate, "training", selectedTeamCount)
                                 onDismiss()
                             },
                             colors = ButtonDefaults.buttonColors(
@@ -349,6 +353,42 @@ fun RoomsBottomSheet(
             HorizontalDivider(color = TacticalBorder)
 
             Text(
+                text = "Escuadrones en combate ($selectedTeamCount equipos · ${selectedTeamCount * 5} ops)",
+                fontSize = 13.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = TacticalMuted
+            )
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                (2..6).forEach { count ->
+                    val active = selectedTeamCount == count
+                    OutlinedButton(
+                        onClick = {
+                            selectedTeamCount = count
+                            if (roomState.phase == "LOBBY") {
+                                onSelectTeamCount(count)
+                            }
+                        },
+                        border = BorderStroke(1.dp, if (active) TacticalCyan else TacticalBorder),
+                        colors = ButtonDefaults.outlinedButtonColors(
+                            containerColor = if (active) TacticalCyan.copy(alpha = 0.16f) else TacticalBg,
+                            contentColor = if (active) TacticalCyan else TacticalText
+                        ),
+                        contentPadding = androidx.compose.foundation.layout.PaddingValues(0.dp),
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(48.dp)
+                    ) {
+                        Text("${count} eq", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                    }
+                }
+            }
+
+            HorizontalDivider(color = TacticalBorder)
+
+            Text(
                 text = "Escenario táctico",
                 fontSize = 13.sp,
                 fontWeight = FontWeight.SemiBold,
@@ -437,6 +477,7 @@ fun BettingBottomSheet(
             verticalArrangement = Arrangement.spacedBy(12.dp),
             modifier = Modifier
                 .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
                 .padding(horizontal = 16.dp, vertical = 8.dp)
                 .padding(bottom = 24.dp)
         ) {

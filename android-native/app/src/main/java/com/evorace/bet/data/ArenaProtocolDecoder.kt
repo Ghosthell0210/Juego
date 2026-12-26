@@ -5,7 +5,7 @@ import org.json.JSONObject
 
 object ArenaProtocolDecoder {
     private val IDX_TO_ROLE = arrayOf("assault", "sniper", "medic", "cqb")
-    private val IDX_TO_PROJ = arrayOf("bullet", "sniper", "grenade", "drone")
+    private val IDX_TO_PROJ = arrayOf("bullet", "sniper", "grenade", "drone", "rocket")
     private val IDX_TO_GRENADE = arrayOf("frag", "emp", "smoke", "flashbang")
     private val IDX_TO_DRONE = arrayOf("recon", "hunter", "kamikaze", "swarm")
     private val IDX_TO_DEPLOYABLE = arrayOf(
@@ -14,7 +14,10 @@ object ArenaProtocolDecoder {
     private val IDX_TO_AIRSTRIKE_KIND = arrayOf("he", "smoke", "napalm")
     private val IDX_TO_WEAPON_ID = arrayOf(
         "mk18", "scar_h", "ak103", "m24", "mk14", "awm",
-        "m870", "mpx", "p90", "mp5", "vector", "usp45"
+        "m870", "mpx", "p90", "mp5", "vector", "usp45",
+        "m4a1", "hk416", "g36c", "famas", "fal", "m249",
+        "pkm", "sr25", "vss", "barrett", "saiga12", "aa12",
+        "ump45", "mp7", "deagle", "m32"
     )
     private val IDX_TO_DOOR_STATE = arrayOf("closed", "ajar", "open", "breached")
     private val IDX_TO_OPTIC = arrayOf("holo", "acog", "scope", "iron")
@@ -86,12 +89,15 @@ object ArenaProtocolDecoder {
             }
         }
 
+        val resolvedTeamCount = obj.optInt(
+            "teamCount",
+            if (squadsArr != null && squadsArr.length() in 2..6) squadsArr.length() else squads.size
+        ).coerceIn(2, 6)
+
         val poolsArr = obj.optJSONArray("carPools")
-        val carPools = listOf(
-            poolsArr?.optInt(0, 0) ?: 0,
-            poolsArr?.optInt(1, 0) ?: 0,
-            poolsArr?.optInt(2, 0) ?: 0
-        )
+        val carPools = List(resolvedTeamCount) { idx ->
+            poolsArr?.optInt(idx, 0) ?: 0
+        }
 
         val finishObj = obj.optJSONObject("lastFinish")
         val lastFinish = finishObj?.let {
@@ -112,6 +118,7 @@ object ArenaProtocolDecoder {
             roomCode = obj.optString("roomCode", "GLOBAL"),
             isGlobal = obj.optBoolean("isGlobal", true),
             arenaSubMode = obj.optString("arenaSubMode", "rookie"),
+            teamCount = resolvedTeamCount,
             phase = obj.optString("phase", "LOBBY"),
             arenaMapKey = obj.optString("arenaMapKey", "bunker"),
             weather = obj.optString("weather", "dry"),
@@ -153,11 +160,11 @@ object ArenaProtocolDecoder {
 
     fun decodeTrainingReport(obj: JSONObject): TrainingReport {
         val winsArr = obj.optJSONArray("squadWins")
-        val wins = listOf(
-            winsArr?.optInt(0, 0) ?: 0,
-            winsArr?.optInt(1, 0) ?: 0,
-            winsArr?.optInt(2, 0) ?: 0
-        )
+        val wins = if (winsArr != null && winsArr.length() > 0) {
+            List(winsArr.length()) { idx -> winsArr.optInt(idx, 0) }
+        } else {
+            listOf(0, 0, 0)
+        }
         val roleArr = obj.optJSONArray("roleStats")
         val roleStats = buildList {
             if (roleArr != null) {

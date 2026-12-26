@@ -1,10 +1,9 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { onAuthStateChanged, signInWithPopup, signOut, User } from 'firebase/auth';
 import {
   ArrowLeft,
   Box,
   Gift,
-  LogOut,
   Maximize2,
   Minimize2,
   PanelRightClose,
@@ -28,6 +27,7 @@ import {
   ArenaMapKey,
   ArenaSubMode,
   ArenaWeaponKind,
+  DEFAULT_TEAM_COUNT,
   DeployableKind,
   DeployableSnapshot,
   DoorSnapshot,
@@ -36,6 +36,7 @@ import {
   DroneSnapshot,
   FireZoneSnapshot,
   FitnessHistoryPoint,
+  getSquadsMeta,
   GraphicsQualitySetting,
   GraphicsQualityTier,
   GrenadeKind,
@@ -84,7 +85,7 @@ const focusRing =
   'focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400';
 
 const IDX_TO_ROLE: SoldierRole[] = ['assault', 'sniper', 'medic', 'cqb'];
-const IDX_TO_PROJ = ['bullet', 'sniper', 'grenade', 'drone'] as const;
+const IDX_TO_PROJ = ['bullet', 'sniper', 'grenade', 'drone', 'rocket'] as const;
 const IDX_TO_GRENADE: GrenadeKind[] = ['frag', 'emp', 'smoke', 'flashbang'];
 const IDX_TO_DRONE: DroneKind[] = ['recon', 'hunter', 'kamikaze', 'swarm'];
 const IDX_TO_DEPLOYABLE: DeployableKind[] = [
@@ -110,6 +111,22 @@ const IDX_TO_WEAPON_ID: WeaponId[] = [
   'mp5',
   'vector',
   'usp45',
+  'm4a1',
+  'hk416',
+  'g36c',
+  'famas',
+  'fal',
+  'm249',
+  'pkm',
+  'sr25',
+  'vss',
+  'barrett',
+  'saiga12',
+  'aa12',
+  'ump45',
+  'mp7',
+  'deagle',
+  'm32',
 ];
 const IDX_TO_DOOR_STATE: DoorState[] = ['closed', 'ajar', 'open', 'breached'];
 const IDX_TO_OPTIC: OpticKind[] = ['holo', 'acog', 'scope', 'iron'];
@@ -180,6 +197,11 @@ const IDX_TO_WEAPON: ArenaWeaponKind[] = [
   'shield',
   'claymore',
   'napalm',
+  'carbine',
+  'battle_rifle',
+  'lmg',
+  'dmr',
+  'launcher',
 ];
 
 function mergeHistoryPoints(
@@ -236,7 +258,6 @@ function EvoRaceApp() {
   const [zoneRadius, setZoneRadius] = useState<number>(960);
   const [elapsedMs, setElapsedMs] = useState(0);
   const [generation, setGeneration] = useState(1);
-  const [mutationRate, setMutationRate] = useState(14);
 
   const lastHudSyncRef = useRef<number>(0);
   const genRef = useRef<number>(1);
@@ -346,6 +367,7 @@ function EvoRaceApp() {
         arenaSubMode: 'training',
         arenaMapKey: room?.arenaMap.key,
         weather: room?.weather,
+        teamCount: room?.teamCount,
         autoStartTraining: true,
         targetRounds: rounds,
       });
@@ -444,15 +466,18 @@ function EvoRaceApp() {
         e.preventDefault();
         soundManager.playUiClick();
         setViewMode((m) => (m === '3d' ? '2d' : '3d'));
-      } else if (e.key === '1' || e.key === '2' || e.key === '3') {
+      } else if (e.key >= '1' && e.key <= '6') {
         const sq = Number(e.key) - 1;
-        setSelectedSquadId(sq);
-        setFocusedSoldierId(sq * 5);
+        const maxSquads = room?.squadsMeta?.length ?? room?.teamCount ?? DEFAULT_TEAM_COUNT;
+        if (sq < maxSquads) {
+          setSelectedSquadId(sq);
+          setFocusedSoldierId(sq * 5);
+        }
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [toggleMute]);
+  }, [toggleMute, room?.squadsMeta?.length, room?.teamCount]);
 
   const showToast = useCallback((msg: string) => {
     setToast(msg);
@@ -503,7 +528,6 @@ function EvoRaceApp() {
         setRoom(st);
         setZoneRadius(st.zoneRadius);
         setGeneration(st.arenaGeneration);
-        setMutationRate(st.arenaMutationRate);
         setElapsedMs(st.elapsedMs);
       },
       onArenaInit: (frame) => {
@@ -709,7 +733,6 @@ function EvoRaceApp() {
               setRoom(st);
               setZoneRadius(st.zoneRadius);
               setGeneration(activeGen);
-              setMutationRate(activeMut);
               setElapsedMs(st.elapsedMs);
               break;
             }
@@ -976,7 +999,6 @@ function EvoRaceApp() {
               }
               if (msg.mut !== mutRef.current) {
                 mutRef.current = msg.mut;
-                setMutationRate(msg.mut);
               }
               if (now - lastHudSyncRef.current >= 95) {
                 lastHudSyncRef.current = now;
@@ -1014,7 +1036,9 @@ function EvoRaceApp() {
                 ? msg.historyPoints
                 : [];
               setGeneration(msg.arenaGeneration);
-              setMutationRate(msg.arenaMutationRate);
+              if (typeof msg.arenaMutationRate === 'number') {
+                mutRef.current = msg.arenaMutationRate;
+              }
               setRoom((prev) => {
                 if (!prev) return prev;
                 return {
@@ -1309,11 +1333,22 @@ function EvoRaceApp() {
   const isHostOrGlobal = Boolean(offlineMode || (room && (room.isGlobal || isPrivateHost)));
 
   // Datos de telemetría para barra superior dedicada fuera del mapa
-  const squadAliveCounts = [0, 1, 2].map(
-    (t) => leaderboardSoldiers.filter((s) => s.team === t && s.alive && !s.downed).length
+  const activeSquads = room?.squadsMeta?.length
+    ? room.squadsMeta
+    : getSquadsMeta(room?.teamCount ?? DEFAULT_TEAM_COUNT);
+  useEffect(() => {
+    if (selectedSquadId >= activeSquads.length) {
+      setSelectedSquadId(0);
+      setFocusedSoldierId(0);
+    }
+  }, [activeSquads.length, selectedSquadId]);
+  const squadAliveCounts = activeSquads.map(
+    (sq) => leaderboardSoldiers.filter((s) => s.team === sq.index && s.alive && !s.downed).length
   );
   const focusedSoldier = leaderboardSoldiers.find((s) => s.id === focusedSoldierId);
-  const focusedSquadMeta = focusedSoldier ? SQUAD_ROSTER[focusedSoldier.team] : SQUAD_ROSTER[0];
+  const focusedSquadMeta = focusedSoldier
+    ? activeSquads[focusedSoldier.team] ?? SQUAD_ROSTER[focusedSoldier.team] ?? activeSquads[0]
+    : activeSquads[0];
   const focusedWeaponSpec = focusedSoldier?.weaponId
     ? WEAPON_CATALOG[focusedSoldier.weaponId]
     : undefined;
@@ -1412,7 +1447,7 @@ function EvoRaceApp() {
             onClose={() => setRoomsOpen(false)}
             room={room}
             onJoinRoom={(code) => sendWs({ type: 'room:join', roomCode: code })}
-            onCreatePrivateRoom={() => sendWs({ type: 'room:create' })}
+            onCreatePrivateRoom={(teamCount) => sendWs({ type: 'room:create', teamCount })}
           />
         )}
 
@@ -1500,7 +1535,7 @@ function EvoRaceApp() {
                 {formattedTime}s
               </span>
               <span className="inline-flex items-center gap-2 font-mono tabular-nums font-semibold">
-                {SQUAD_ROSTER.map((sq, idx) => (
+                {activeSquads.map((sq, idx) => (
                   <span key={sq.index} style={{ color: sq.color }}>
                     {sq.code} {squadAliveCounts[idx]}/5
                   </span>
@@ -1772,7 +1807,7 @@ function EvoRaceApp() {
                 Apuesta rápida:
               </span>
               <div className="flex items-center gap-1">
-                {SQUAD_ROSTER.map((sq) => {
+                {activeSquads.map((sq) => {
                   const sel = selectedSquadId === sq.index;
                   return (
                     <button
@@ -1813,7 +1848,7 @@ function EvoRaceApp() {
               </div>
               {myBet && (
                 <span className="text-[11px] font-mono font-bold text-amber-300">
-                  {SQUAD_ROSTER[myBet.carIndex]?.code}: {myBet.amount}
+                  {activeSquads[myBet.carIndex]?.code ?? SQUAD_ROSTER[myBet.carIndex]?.code}: {myBet.amount}
                 </span>
               )}
             </div>
@@ -2089,7 +2124,7 @@ function EvoRaceApp() {
                   mobileTab === 'leaderboard' ? 'bg-cyan-400 text-slate-950' : 'text-slate-300'
                 }`}
               >
-                Escuadrones (15)
+                Escuadrones ({leaderboardSoldiers.length || activeSquads.length * 5})
               </button>
             </div>
 
@@ -2119,6 +2154,7 @@ function EvoRaceApp() {
                   arenaSubMode?: ArenaSubMode;
                   arenaMapKey?: ArenaMapKey;
                   weather?: WeatherMode;
+                  teamCount?: number;
                   newSeed?: boolean;
                 }) => {
                   soundManager.playUiClick();
@@ -2215,7 +2251,7 @@ function EvoRaceApp() {
           onClose={() => setRoomsOpen(false)}
           room={room}
           onJoinRoom={(code) => sendWs({ type: 'room:join', roomCode: code })}
-          onCreatePrivateRoom={() => sendWs({ type: 'room:create' })}
+          onCreatePrivateRoom={(teamCount) => sendWs({ type: 'room:create', teamCount })}
         />
       )}
 

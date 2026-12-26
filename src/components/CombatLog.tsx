@@ -69,11 +69,16 @@ const LOG_KINDS = new Set<ArenaEventSnapshot['kind']>([
 ]);
 
 const WEAPON_NAMES: Record<ArenaWeaponKind, string> = {
-  rifle: 'Fusil',
+  carbine: 'Carabina',
+  rifle: 'Fusil de asalto',
+  battle_rifle: 'Fusil de combate',
+  lmg: 'Ametralladora LMG',
+  dmr: 'Tirador DMR',
   sniper: 'Francotirador',
   smg: 'Subfusil',
   shotgun: 'Escopeta 12G',
-  pistol: 'Pistola .45',
+  pistol: 'Pistola táctica',
+  launcher: 'Lanzagranadas 40mm',
   grenade: 'Granada',
   frag: 'Granada Frag',
   emp: 'Granada PEM',

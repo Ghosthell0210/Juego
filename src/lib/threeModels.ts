@@ -8,6 +8,9 @@ import {
   ROLE_LABELS,
   SoldierRole,
   SquadMeta,
+  WEAPON_CATALOG,
+  WeaponClass,
+  WeaponId,
 } from '../../shared/types.ts';
 import { createSoldierIntentSpriteTexture, SoldierPBRBundle } from './pbrTextures.ts';
 
@@ -343,10 +346,10 @@ export function createSoldierSharedAssets(pbr?: SoldierPBRBundle): SoldierShared
     roughness: 0.95,
     metalness: 0.02,
   });
-  const bootMats = [0, 1, 2].map(
+  const bootMats = [0, 1, 2, 3, 4, 5].map(
     (teamIdx) =>
       new THREE.MeshStandardMaterial({
-        color: teamIdx === 1 ? 0x4b4032 : 0x1d1e1c,
+        color: teamIdx === 1 ? 0x4b4032 : teamIdx === 5 ? 0x3f2e24 : 0x1d1e1c,
         bumpMap: pbr?.leatherBump ?? null,
         bumpScale: 0.018,
         roughness: 0.78,
@@ -632,6 +635,9 @@ export interface SoldierRig3D {
   armRPivot: THREE.Group;
   elbowRPivot: THREE.Group;
   weaponPivot: THREE.Group;
+  weaponGroup: THREE.Group;
+  weaponId?: WeaponId;
+  syncWeapon: (weaponId?: WeaponId) => void;
   heldGrenade: THREE.Group;
   muzzleFlash: THREE.Object3D;
   shadowPlane: THREE.Mesh;
@@ -693,6 +699,13 @@ function makeBeveledExtrude(
   return geo;
 }
 
+function roleFallbackWeaponClass(role: SoldierRole): WeaponClass {
+  if (role === 'sniper') return 'sniper';
+  if (role === 'cqb') return 'smg';
+  if (role === 'medic') return 'carbine';
+  return 'rifle';
+}
+
 function buildModernWeapon3D(
   role: SoldierRole,
   gunMetalMat: THREE.MeshStandardMaterial,
@@ -701,19 +714,124 @@ function buildModernWeapon3D(
   polymerMat: THREE.MeshStandardMaterial,
   fdeMat: THREE.MeshStandardMaterial,
   lensMat: THREE.MeshPhysicalMaterial,
-  squadTapeMat: THREE.MeshStandardMaterial
+  squadTapeMat: THREE.MeshStandardMaterial,
+  weaponId?: WeaponId
 ): { group: THREE.Group; muzzleX: number; muzzleY: number } {
   const g = new THREE.Group();
-  const isSniper = role === 'sniper';
-  const isCqb = role === 'cqb';
-  const isMedic = role === 'medic';
-  const furnitureMat = isSniper ? fdeMat : polymerMat;
-  const handguardMat = isMedic ? fdeMat : gunMetalMat;
+  const wSpec = weaponId ? WEAPON_CATALOG[weaponId] : undefined;
+  const wClass: WeaponClass = wSpec?.weaponClass ?? roleFallbackWeaponClass(role);
+  const isSniper = wClass === 'sniper';
+  const isDmr = wClass === 'dmr';
+  const isLmg = wClass === 'lmg';
+  const isBattleRifle = wClass === 'battle_rifle';
+  const isShotgun = wClass === 'shotgun';
+  const isSmg = wClass === 'smg';
+  const isPistol = wClass === 'pistol';
+  const isLauncher = wClass === 'launcher';
+  const isLongPrecision = isSniper || isDmr;
 
-  // Receiver dimensions by real military platform (M4A1/MK18, SR-25/M24, MP5-SD, MCX Rattler)
-  const recLen = isSniper ? 0.35 : isCqb ? 0.24 : isMedic ? 0.23 : 0.28;
-  const recH = isSniper ? 0.072 : 0.068;
-  const recW = 0.044;
+  const furnitureMat = isLongPrecision || isBattleRifle ? fdeMat : polymerMat;
+  const handguardMat = wClass === 'carbine' || isDmr ? fdeMat : gunMetalMat;
+
+  // Compact tactical sidearm silhouette (USP .45 / Glock 19 / Desert Eagle)
+  if (isPistol) {
+    const isDeagle = weaponId === 'deagle';
+    const slideLen = isDeagle ? 0.27 : 0.21;
+    const frame = new THREE.Mesh(new THREE.BoxGeometry(slideLen * 0.92, 0.032, 0.034), polymerMat);
+    frame.position.set(0.05, -0.004, 0);
+    const slide = new THREE.Mesh(
+      new THREE.BoxGeometry(slideLen, isDeagle ? 0.042 : 0.036, 0.036),
+      isDeagle ? boltSteelMat : gunMetalMat
+    );
+    slide.position.set(0.052, 0.028, 0);
+    slide.castShadow = true;
+    const grip = new THREE.Mesh(
+      makeBeveledExtrude(
+        [
+          [-0.045, -0.015],
+          [0.0, -0.015],
+          [-0.026, -0.12],
+          [-0.068, -0.114],
+        ],
+        0.028,
+        0.003
+      ),
+      polymerMat
+    );
+    const magBase = new THREE.Mesh(new THREE.BoxGeometry(0.046, 0.016, 0.03), squadTapeMat);
+    magBase.position.set(-0.046, -0.122, 0);
+    const barrel = new THREE.Mesh(
+      new THREE.CylinderGeometry(0.01, 0.01, 0.05, 10).rotateZ(Math.PI / 2),
+      darkSteelMat
+    );
+    barrel.position.set(0.052 + slideLen * 0.5 + 0.015, 0.026, 0);
+    const sup = new THREE.Mesh(
+      new THREE.CylinderGeometry(0.016, 0.016, isDeagle ? 0.04 : 0.11, 10).rotateZ(Math.PI / 2),
+      darkSteelMat
+    );
+    sup.position.set(0.052 + slideLen * 0.5 + (isDeagle ? 0.025 : 0.07), 0.026, 0);
+    g.add(frame, slide, grip, magBase, barrel, sup);
+    return {
+      group: g,
+      muzzleX: 0.052 + slideLen * 0.5 + (isDeagle ? 0.045 : 0.125),
+      muzzleY: 0.026,
+    };
+  }
+
+  // M32 40mm 6-Shot Revolving Grenade Launcher
+  if (isLauncher) {
+    const rec = new THREE.Mesh(new THREE.BoxGeometry(0.22, 0.082, 0.062), gunMetalMat);
+    rec.position.set(0.04, 0.005, 0);
+    const drum = new THREE.Mesh(
+      new THREE.CylinderGeometry(0.078, 0.078, 0.125, 12).rotateZ(Math.PI / 2),
+      darkSteelMat
+    );
+    drum.position.set(0.085, -0.008, 0);
+    drum.castShadow = true;
+    const drumBand = new THREE.Mesh(
+      new THREE.CylinderGeometry(0.081, 0.081, 0.024, 12).rotateZ(Math.PI / 2),
+      squadTapeMat
+    );
+    drumBand.position.set(0.085, -0.008, 0);
+    const barrel40 = new THREE.Mesh(
+      new THREE.CylinderGeometry(0.032, 0.034, 0.34, 12).rotateZ(Math.PI / 2),
+      darkSteelMat
+    );
+    barrel40.position.set(0.30, 0.022, 0);
+    barrel40.castShadow = true;
+    const handguardRail = new THREE.Mesh(new THREE.BoxGeometry(0.24, 0.032, 0.048), polymerMat);
+    handguardRail.position.set(0.28, -0.015, 0);
+    const grip = new THREE.Mesh(new THREE.BoxGeometry(0.042, 0.11, 0.032), polymerMat);
+    grip.position.set(-0.04, -0.068, 0);
+    grip.rotation.z = 0.25;
+    const vfg = new THREE.Mesh(new THREE.CylinderGeometry(0.016, 0.018, 0.095, 8), polymerMat);
+    vfg.position.set(0.26, -0.068, 0);
+    const stockTube = new THREE.Mesh(new THREE.BoxGeometry(0.22, 0.036, 0.038), darkSteelMat);
+    stockTube.position.set(-0.17, 0.012, 0);
+    const buttpad = new THREE.Mesh(new THREE.BoxGeometry(0.026, 0.115, 0.044), polymerMat);
+    buttpad.position.set(-0.28, -0.014, 0);
+    const sight = new THREE.Mesh(new THREE.BoxGeometry(0.06, 0.044, 0.034), fdeMat);
+    sight.position.set(0.05, 0.066, 0);
+    g.add(rec, drum, drumBand, barrel40, handguardRail, grip, vfg, stockTube, buttpad, sight);
+    return { group: g, muzzleX: 0.48, muzzleY: 0.022 };
+  }
+
+  // Receiver dimensions by real military platform
+  const recLen = isSniper
+    ? 0.37
+    : isDmr || isLmg
+    ? 0.32
+    : isBattleRifle
+    ? 0.30
+    : isShotgun
+    ? 0.28
+    : isSmg
+    ? 0.22
+    : wClass === 'carbine'
+    ? 0.25
+    : 0.28;
+  const recH = isLmg ? 0.088 : isLongPrecision || isBattleRifle ? 0.072 : 0.068;
+  const recW = isLmg ? 0.064 : 0.044;
   const recGeo = makeBeveledExtrude(
     [
       [-0.08, -recH * 0.45],
@@ -760,32 +878,56 @@ function buildModernWeapon3D(
   triggerBlade.rotation.z = 0.22;
   g.add(triggerGuard, triggerBlade);
 
-  // Magazine well + curved magazine with squad identification tape band
-  const magWell = new THREE.Mesh(new THREE.BoxGeometry(0.068, 0.055, 0.038), gunMetalMat);
-  magWell.position.set(0.088, -0.042, 0);
-  g.add(magWell);
+  // Magazine well + class-specific magazine silhouette
+  if (!isShotgun) {
+    const magWell = new THREE.Mesh(new THREE.BoxGeometry(0.068, 0.055, 0.038), gunMetalMat);
+    magWell.position.set(0.088, -0.042, 0);
+    g.add(magWell);
+  }
 
-  if (isSniper) {
-    // 20-rd straight-curved SR-25/M24 precision steel mag
+  if (isLmg) {
+    // 100/200-rd belt-fed LMG ammo box + brass cartridge link strip
+    const boxMag = new THREE.Mesh(new THREE.BoxGeometry(0.115, 0.135, 0.095), fdeMat);
+    boxMag.position.set(0.095, -0.105, 0);
+    boxMag.castShadow = true;
+    const band = new THREE.Mesh(new THREE.BoxGeometry(0.12, 0.024, 0.1), squadTapeMat);
+    band.position.set(0.095, -0.145, 0);
+    const carryHandle = new THREE.Mesh(new THREE.BoxGeometry(0.11, 0.016, 0.016), darkSteelMat);
+    carryHandle.position.set(0.14, 0.082, 0.026);
+    g.add(boxMag, band, carryHandle);
+  } else if (isShotgun) {
+    // Tubular underbarrel shell magazine + ribbed pump/forearm
+    const tubeMag = new THREE.Mesh(
+      new THREE.CylinderGeometry(0.014, 0.014, 0.34, 10).rotateZ(Math.PI / 2),
+      darkSteelMat
+    );
+    tubeMag.position.set(0.32, -0.016, 0);
+    const pump = new THREE.Mesh(new THREE.BoxGeometry(0.14, 0.04, 0.048), polymerMat);
+    pump.position.set(0.28, -0.02, 0);
+    const band = new THREE.Mesh(new THREE.BoxGeometry(0.05, 0.042, 0.05), squadTapeMat);
+    band.position.set(0.12, -0.018, 0);
+    g.add(tubeMag, pump, band);
+  } else if (isLongPrecision || isBattleRifle) {
+    // 20-rd straight-curved 7.62/.338 precision steel mag
     const magGeo = makeBeveledExtrude(
       [
         [0.058, -0.055],
-        [0.122, -0.055],
+        [0.124, -0.055],
         [0.132, -0.178],
         [0.068, -0.178],
       ],
-      0.028,
+      0.03,
       0.003
     );
-    const mag = new THREE.Mesh(magGeo, darkSteelMat);
-    const band = new THREE.Mesh(new THREE.BoxGeometry(0.066, 0.02, 0.033), squadTapeMat);
+    const mag = new THREE.Mesh(magGeo, isBattleRifle ? fdeMat : darkSteelMat);
+    const band = new THREE.Mesh(new THREE.BoxGeometry(0.068, 0.02, 0.034), squadTapeMat);
     band.position.set(0.098, -0.145, 0);
     g.add(mag, band);
   } else {
-    // Curved 30-rd PMAG / MP5 steel mag
-    const curveDrop = isCqb ? -0.195 : -0.19;
-    const curveShift = isCqb ? 0.048 : 0.038;
-    const magW = isCqb ? 0.042 : 0.058;
+    // Curved 30-rd PMAG / SMG stick mag
+    const curveDrop = isSmg ? -0.195 : -0.188;
+    const curveShift = isSmg ? 0.048 : 0.038;
+    const magW = isSmg ? 0.04 : 0.058;
     const magGeo = makeBeveledExtrude(
       [
         [0.062, -0.055],
@@ -795,10 +937,10 @@ function buildModernWeapon3D(
         [0.062 + curveShift, curveDrop - 0.006],
         [0.062 + curveShift * 0.45, -0.122],
       ],
-      isCqb ? 0.024 : 0.028,
+      isSmg ? 0.024 : 0.028,
       0.003
     );
-    const mag = new THREE.Mesh(magGeo, isCqb ? darkSteelMat : polymerMat);
+    const mag = new THREE.Mesh(magGeo, isSmg ? darkSteelMat : polymerMat);
     const band = new THREE.Mesh(new THREE.BoxGeometry(magW + 0.005, 0.02, 0.033), squadTapeMat);
     band.position.set(0.062 + magW * 0.5 + curveShift * 0.72, curveDrop + 0.032, 0);
     band.rotation.z = 0.25;
@@ -807,7 +949,17 @@ function buildModernWeapon3D(
 
   // Handguard (free-float M-LOK / quad rail) + continuous top Picatinny rail
   const hgStart = recLen - 0.08;
-  const hgLen = isSniper ? 0.37 : isCqb ? 0.16 : isMedic ? 0.15 : 0.26;
+  const hgLen = isSniper
+    ? 0.37
+    : isDmr || isLmg || isBattleRifle
+    ? 0.31
+    : isShotgun
+    ? 0.22
+    : isSmg
+    ? 0.14
+    : wClass === 'carbine'
+    ? 0.19
+    : 0.26;
   const hgGeo = makeBeveledExtrude(
     [
       [hgStart, -0.025],
@@ -815,33 +967,43 @@ function buildModernWeapon3D(
       [hgStart + hgLen, 0.036],
       [hgStart, 0.036],
     ],
-    0.046,
+    isLmg ? 0.056 : 0.046,
     0.004
   );
   const handguard = new THREE.Mesh(hgGeo, handguardMat);
   handguard.castShadow = true;
   g.add(handguard);
 
-  // Side cooling / M-LOK slots (subtle dark recessed bars)
-  const slotCount = isSniper ? 5 : isCqb ? 2 : isMedic ? 2 : 4;
+  const slotCount = isLongPrecision || isLmg ? 5 : isSmg ? 2 : 4;
   for (let i = 0; i < slotCount; i++) {
     const sx = hgStart + 0.032 + i * ((hgLen - 0.04) / Math.max(1, slotCount));
-    const slot = new THREE.Mesh(new THREE.BoxGeometry(0.032, 0.012, 0.056), darkSteelMat);
+    const slot = new THREE.Mesh(new THREE.BoxGeometry(0.032, 0.012, 0.06), darkSteelMat);
     slot.position.set(sx, 0.006, 0);
     g.add(slot);
   }
 
-  // Top Picatinny rail + machined recoil lugs
   const railLen = recLen + hgLen - 0.04;
   const railStart = -0.05;
   const topRail = new THREE.Mesh(new THREE.BoxGeometry(railLen, 0.012, 0.024), darkSteelMat);
   topRail.position.set(railStart + railLen * 0.5, 0.043, 0);
   g.add(topRail);
 
-  // Exposed precision barrel + low-profile gas block + authentic muzzle brake / suppressor
-  const barrelLen = isSniper ? 0.41 : isCqb ? 0.085 : isMedic ? 0.09 : 0.22;
+  // Exposed barrel + gas block + muzzle device
+  const barrelLen = isSniper
+    ? 0.43
+    : isDmr || isLmg
+    ? 0.31
+    : isBattleRifle
+    ? 0.26
+    : isShotgun
+    ? 0.25
+    : isSmg
+    ? 0.08
+    : wClass === 'carbine'
+    ? 0.16
+    : 0.22;
   const barrelStart = hgStart + hgLen;
-  const barrelRad = isSniper ? 0.0145 : 0.0115;
+  const barrelRad = isSniper || isLmg ? 0.0155 : isShotgun ? 0.0145 : 0.0115;
   const barrel = new THREE.Mesh(
     new THREE.CylinderGeometry(barrelRad * 0.92, barrelRad, barrelLen, 12).rotateZ(Math.PI / 2),
     isSniper ? boltSteelMat : darkSteelMat
@@ -854,66 +1016,40 @@ function buildModernWeapon3D(
 
   let muzzleEndX = barrelStart + barrelLen;
 
-  if (isSniper) {
-    // 2-chamber ported .338 Lapua / 7.62 tank muzzle brake (real precision rifle silhouette)
-    const brakeLen = 0.088;
+  if (isSniper || isBattleRifle || isLmg) {
+    const brakeLen = isSniper ? 0.088 : 0.068;
     const brake = new THREE.Mesh(new THREE.BoxGeometry(brakeLen, 0.032, 0.042), darkSteelMat);
     brake.position.set(muzzleEndX + brakeLen * 0.5 - 0.012, 0.011, 0);
     brake.castShadow = true;
     const port1 = new THREE.Mesh(new THREE.BoxGeometry(0.018, 0.022, 0.046), gunMetalMat);
     port1.position.set(muzzleEndX + 0.016, 0.011, 0);
-    const port2 = new THREE.Mesh(new THREE.BoxGeometry(0.018, 0.022, 0.046), gunMetalMat);
-    port2.position.set(muzzleEndX + 0.048, 0.011, 0);
-    g.add(brake, port1, port2);
+    g.add(brake, port1);
     muzzleEndX += brakeLen - 0.012;
-  } else if (role === 'assault') {
-    // 3-prong slotted SureFire/MK18 flash hider + locking collar
-    const collar = new THREE.Mesh(
-      new THREE.CylinderGeometry(0.015, 0.015, 0.018, 10).rotateZ(Math.PI / 2),
-      gunMetalMat
+  } else if (isSmg || weaponId === 'vss') {
+    const supLen = isSmg ? 0.16 : 0.15;
+    const supRad = 0.022;
+    const supStart = barrelStart + barrelLen - 0.03;
+    const suppressor = new THREE.Mesh(
+      new THREE.CylinderGeometry(supRad, supRad, supLen, 12).rotateZ(Math.PI / 2),
+      darkSteelMat
     );
-    collar.position.set(muzzleEndX - 0.004, 0.011, 0);
-    const hiderLen = 0.064;
+    suppressor.position.set(supStart + supLen * 0.5, 0.011, 0);
+    suppressor.castShadow = true;
+    g.add(suppressor);
+    muzzleEndX = supStart + supLen;
+  } else {
+    const hiderLen = 0.06;
     const hider = new THREE.Mesh(
       new THREE.CylinderGeometry(0.014, 0.015, hiderLen, 10).rotateZ(Math.PI / 2),
       darkSteelMat
     );
     hider.position.set(muzzleEndX + hiderLen * 0.5 - 0.004, 0.011, 0);
-    const slotRing = new THREE.Mesh(
-      new THREE.CylinderGeometry(0.0155, 0.0155, 0.012, 10).rotateZ(Math.PI / 2),
-      boltSteelMat
-    );
-    slotRing.position.set(muzzleEndX + 0.026, 0.011, 0);
-    g.add(collar, hider, slotRing);
+    g.add(hider);
     muzzleEndX += hiderLen - 0.004;
-  } else {
-    // Matte dark tactical suppressor on CQB MP5-SD / Cerakote FDE can on Medic PDW
-    const supLen = isCqb ? 0.17 : 0.14;
-    const supRad = isCqb ? 0.024 : 0.02;
-    const supStart = barrelStart + barrelLen - 0.03;
-    const suppressor = new THREE.Mesh(
-      new THREE.CylinderGeometry(supRad, supRad, supLen, 12).rotateZ(Math.PI / 2),
-      isMedic ? fdeMat : darkSteelMat
-    );
-    suppressor.position.set(supStart + supLen * 0.5, 0.011, 0);
-    suppressor.castShadow = true;
-    const collar = new THREE.Mesh(
-      new THREE.CylinderGeometry(supRad * 1.12, supRad * 1.12, 0.024, 12).rotateZ(Math.PI / 2),
-      gunMetalMat
-    );
-    collar.position.set(supStart + 0.014, 0.011, 0);
-    const muzzleCap = new THREE.Mesh(
-      new THREE.CylinderGeometry(supRad * 0.85, supRad * 0.96, 0.014, 12).rotateZ(Math.PI / 2),
-      darkSteelMat
-    );
-    muzzleCap.position.set(supStart + supLen, 0.011, 0);
-    g.add(suppressor, collar, muzzleCap);
-    muzzleEndX = supStart + supLen;
   }
 
-  // Weapon Stock by role
-  if (isSniper) {
-    // PRS Precision adjustable stock with raised cheek riser & rubber buttpad
+  // Stock by weapon class
+  if (isLongPrecision || isLmg || isBattleRifle) {
     const stockGeo = makeBeveledExtrude(
       [
         [-0.31, -0.055],
@@ -924,14 +1060,13 @@ function buildModernWeapon3D(
       0.036,
       0.004
     );
-    const stock = new THREE.Mesh(stockGeo, fdeMat);
+    const stock = new THREE.Mesh(stockGeo, furnitureMat);
     const cheek = new THREE.Mesh(new THREE.BoxGeometry(0.11, 0.024, 0.034), polymerMat);
     cheek.position.set(-0.18, 0.044, 0);
     const buttpad = new THREE.Mesh(new THREE.BoxGeometry(0.024, 0.115, 0.04), polymerMat);
     buttpad.position.set(-0.316, -0.014, 0);
     g.add(stock, cheek, buttpad);
-  } else if (isCqb || isMedic) {
-    // Collapsible dual-rod PDW wire stock + compact rubber buttpad
+  } else if (isSmg) {
     for (const side of [-0.018, 0.018]) {
       const rod = new THREE.Mesh(
         new THREE.CylinderGeometry(0.006, 0.006, 0.21, 6).rotateZ(Math.PI / 2),
@@ -944,7 +1079,6 @@ function buildModernWeapon3D(
     pad.position.set(-0.275, -0.012, 0);
     g.add(pad);
   } else {
-    // B5/Crane adjustable tactical stock on buffer tube
     const tube = new THREE.Mesh(
       new THREE.CylinderGeometry(0.015, 0.015, 0.19, 8).rotateZ(Math.PI / 2),
       darkSteelMat
@@ -960,15 +1094,14 @@ function buildModernWeapon3D(
       0.042,
       0.004
     );
-    const stock = new THREE.Mesh(stockGeo, furnitureMat);
+    const stock = new THREE.Mesh(stockGeo, polymerMat);
     const buttpad = new THREE.Mesh(new THREE.BoxGeometry(0.02, 0.115, 0.044), darkSteelMat);
     buttpad.position.set(-0.3, -0.02, 0);
     g.add(tube, stock, buttpad);
   }
 
-  // Optics & Tactical Attachments by role
-  if (isSniper) {
-    // High-power 5-25x LPVO tactical scope (LatheGeometry + turrets + dual rings + glass lenses)
+  // Optics & Tactical Attachments
+  if (isLongPrecision) {
     const scopeProfile = [
       new THREE.Vector2(0.024, 0),
       new THREE.Vector2(0.024, 0.08),
@@ -987,17 +1120,6 @@ function buildModernWeapon3D(
     objLens.position.set(0.271, 0.088, 0);
     const turretTop = new THREE.Mesh(new THREE.CylinderGeometry(0.012, 0.012, 0.026, 10), gunMetalMat);
     turretTop.position.set(0.095, 0.112, 0);
-    const turretSide = new THREE.Mesh(
-      new THREE.CylinderGeometry(0.011, 0.011, 0.024, 10).rotateX(Math.PI / 2),
-      gunMetalMat
-    );
-    turretSide.position.set(0.095, 0.088, 0.022);
-    for (const rx of [0.02, 0.16]) {
-      const ring = new THREE.Mesh(new THREE.BoxGeometry(0.022, 0.045, 0.036), gunMetalMat);
-      ring.position.set(rx, 0.068, 0);
-      g.add(ring);
-    }
-    // Folded front bipod legs
     for (const side of [-0.024, 0.024]) {
       const bipodLeg = new THREE.Mesh(
         new THREE.CylinderGeometry(0.007, 0.008, 0.18, 6).rotateZ(Math.PI / 2),
@@ -1006,10 +1128,9 @@ function buildModernWeapon3D(
       bipodLeg.position.set(hgStart + hgLen - 0.1, -0.042, side);
       g.add(bipodLeg);
     }
-    g.add(scope, objLens, turretTop, turretSide);
-  } else if (role === 'assault') {
-    // EOTech EXPS3 Holographic Sight + Flip-to-Side Magnifier + PEQ-15 Laser + Angled Foregrip
-    const holoHood = new THREE.Mesh(new THREE.BoxGeometry(0.068, 0.048, 0.042), fdeMat);
+    g.add(scope, objLens, turretTop);
+  } else if (wClass === 'rifle' || wClass === 'carbine' || isBattleRifle || isLmg) {
+    const holoHood = new THREE.Mesh(new THREE.BoxGeometry(0.068, 0.048, 0.042), isBattleRifle ? fdeMat : darkSteelMat);
     holoHood.position.set(0.075, 0.073, 0);
     const holoGlass = new THREE.Mesh(new THREE.PlaneGeometry(0.032, 0.03).rotateY(Math.PI / 2), lensMat);
     holoGlass.position.set(0.11, 0.075, 0);
@@ -1020,22 +1141,18 @@ function buildModernWeapon3D(
     magnifier.position.set(-0.005, 0.074, 0);
     const peqBox = new THREE.Mesh(new THREE.BoxGeometry(0.078, 0.024, 0.052), fdeMat);
     peqBox.position.set(hgStart + hgLen - 0.06, 0.058, 0);
-    const afg = new THREE.Mesh(
-      makeBeveledExtrude(
-        [
-          [hgStart + 0.07, -0.024],
-          [hgStart + 0.16, -0.024],
-          [hgStart + 0.125, -0.065],
-          [hgStart + 0.055, -0.05],
-        ],
-        0.026,
-        0.003
-      ),
-      polymerMat
-    );
-    g.add(holoHood, holoGlass, magnifier, peqBox, afg);
+    g.add(holoHood, holoGlass, magnifier, peqBox);
+    if (isLmg) {
+      for (const side of [-0.03, 0.03]) {
+        const bipodLeg = new THREE.Mesh(
+          new THREE.CylinderGeometry(0.008, 0.009, 0.19, 6).rotateZ(Math.PI / 2),
+          darkSteelMat
+        );
+        bipodLeg.position.set(hgStart + hgLen - 0.09, -0.044, side);
+        g.add(bipodLeg);
+      }
+    }
   } else {
-    // Aimpoint Micro T-2 Red Dot on riser + Vertical Grip + SureFire Tactical Flashlight
     const riser = new THREE.Mesh(new THREE.BoxGeometry(0.034, 0.026, 0.024), darkSteelMat);
     riser.position.set(0.065, 0.059, 0);
     const tube = new THREE.Mesh(
@@ -1045,16 +1162,7 @@ function buildModernWeapon3D(
     tube.position.set(0.065, 0.08, 0);
     const dotLens = new THREE.Mesh(new THREE.CircleGeometry(0.013, 10).rotateY(Math.PI / 2), lensMat);
     dotLens.position.set(0.095, 0.08, 0);
-    const vfg = new THREE.Mesh(new THREE.CylinderGeometry(0.014, 0.016, 0.085, 8), polymerMat);
-    vfg.position.set(hgStart + hgLen * 0.55, -0.062, 0);
-    const flashBody = new THREE.Mesh(
-      new THREE.CylinderGeometry(0.012, 0.012, 0.095, 8).rotateZ(Math.PI / 2),
-      gunMetalMat
-    );
-    flashBody.position.set(hgStart + hgLen * 0.68, 0.012, -0.034);
-    const flashLens = new THREE.Mesh(new THREE.CircleGeometry(0.011, 8).rotateY(Math.PI / 2), lensMat);
-    flashLens.position.set(hgStart + hgLen * 0.68 + 0.048, 0.012, -0.034);
-    g.add(riser, tube, dotLens, vfg, flashBody, flashLens);
+    g.add(riser, tube, dotLens);
   }
 
   return {
@@ -1148,11 +1256,13 @@ export function createSoldier3D(
   stunRing.visible = false;
   bodyGroup.add(stunRing);
 
-  // Realistic tactical material palette (muted Earth/Ranger/Coyote/Slate tones)
+  // Realistic tactical material palette (muted Earth/Ranger/Coyote/Slate/Navy/Rust tones)
   const squadColorHex = new THREE.Color(squad.color).getHex();
-  const teamIdx = Math.max(0, Math.min(2, team));
-  const carrierHex = teamIdx === 0 ? 0x3d463e : teamIdx === 1 ? 0x736348 : 0x2c3032;
-  const helmetHex = teamIdx === 0 ? 0x343c38 : teamIdx === 1 ? 0x625641 : 0x232729;
+  const teamIdx = Math.max(0, Math.min(5, team));
+  const carrierPalette = [0x3d463e, 0x736348, 0x2c3032, 0x2d4a3a, 0x2a3b52, 0x5c3e2e];
+  const helmetPalette = [0x343c38, 0x625641, 0x232729, 0x243d30, 0x202e42, 0x4c3325];
+  const carrierHex = carrierPalette[teamIdx] ?? 0x3d463e;
+  const helmetHex = helmetPalette[teamIdx] ?? 0x343c38;
 
   // Per-soldier dynamic mats so dead operators dim independently without affecting living squadmates
   const aliveMats: { mat: THREE.MeshStandardMaterial; baseColor: number }[] = [];
@@ -2004,7 +2114,7 @@ export function createSoldier3D(
   hitbox.userData.entityId = id;
   root.add(hitbox);
 
-  return {
+  const rig: SoldierRig3D = {
     root,
     bodyGroup,
     pelvis,
@@ -2021,6 +2131,36 @@ export function createSoldier3D(
     armRPivot,
     elbowRPivot,
     weaponPivot,
+    weaponGroup: weaponBuilt.group,
+    weaponId: undefined,
+    syncWeapon: (nextWeaponId?: WeaponId) => {
+      if (!nextWeaponId || rig.weaponId === nextWeaponId) return;
+      rig.weaponId = nextWeaponId;
+      weaponPivot.remove(rig.weaponGroup);
+      rig.weaponGroup.traverse((child) => {
+        if ((child as THREE.Mesh).isMesh) {
+          (child as THREE.Mesh).geometry?.dispose();
+        }
+      });
+      const rebuilt = buildModernWeapon3D(
+        role,
+        gunMetalMat,
+        darkSteelMat,
+        boltSteelMat,
+        polymerMat,
+        fdeMat,
+        lensMat,
+        squadPatchMat,
+        nextWeaponId
+      );
+      rebuilt.group.position.set(0.24, -0.012, 0);
+      weaponPivot.add(rebuilt.group);
+      rig.weaponGroup = rebuilt.group;
+      const nx = 0.24 + rebuilt.muzzleX;
+      const ny = -0.012 + rebuilt.muzzleY;
+      muzzleFlash.position.set(nx, ny, 0);
+      flashlightCone.position.set(nx - 0.1, ny, -0.04);
+    },
     heldGrenade,
     muzzleFlash,
     shadowPlane,
@@ -2037,6 +2177,7 @@ export function createSoldier3D(
     hitbox,
     aliveMats,
   };
+  return rig;
 }
 
 export interface DroneRig3D {

@@ -4,6 +4,8 @@ import android.content.Context
 import kotlin.math.PI
 import kotlin.math.atan2
 import kotlin.math.cos
+import kotlin.math.exp
+import kotlin.math.floor
 import kotlin.math.hypot
 import kotlin.math.max
 import kotlin.math.min
@@ -21,6 +23,7 @@ class OfflineArenaEngine(context: Context) {
     private var generation: Int = prefs.getInt("generation", 1).coerceAtLeast(1)
     private var mapKey: String = prefs.getString("map_key", "bunker") ?: "bunker"
     private var weather: String = prefs.getString("weather", "dry") ?: "dry"
+    private var teamCount: Int = clampTeamCount(prefs.getInt("team_count", 3))
     private var simSpeed: Int = 1
     private var phase: String = "LOBBY"
     private var seed: Int = 4201
@@ -40,6 +43,10 @@ class OfflineArenaEngine(context: Context) {
 
     private val mapW = 1600f
     private val mapH = 1000f
+    private val navCellSize = 40f
+    private val navCols = 40
+    private val navRows = 25
+    private val influenceHeat = FloatArray(navCols * navRows)
     private var currentMap: ArenaMapInfo = buildMap(mapKey, seed)
 
     private class SimSoldier(
@@ -55,18 +62,32 @@ class OfflineArenaEngine(context: Context) {
         var armor: Int,
         var alive: Boolean = true,
         var ammo: Int = 30,
-        val maxAmmo: Int = 30,
+        var maxAmmo: Int = 30,
         var fireCd: Float = 0f,
         var firingTimer: Float = 0f,
         var reloadTimer: Float = 0f,
         var healTimer: Float = 0f,
         var juggernautTimer: Float = 0f,
+        var opticKind: String = "holo",
         var kills: Int = 0,
         var streak: Int = 0,
         var lastStreak: String? = null,
         var damageDealt: Int = 0,
         var vx: Float = 0f,
-        var vy: Float = 0f
+        var vy: Float = 0f,
+        var suppression: Float = 0f,
+        var inCover: Boolean = false,
+        var aiming: Boolean = false,
+        var crouching: Boolean = false,
+        var aiState: String = "advance",
+        var tacticalAction: String = "none",
+        var kickTimer: Float = 0f,
+        var grenadeCd: Float = 2.0f,
+        var fragGrenades: Int = 1,
+        var smokeGrenades: Int = 1,
+        var lastEnemyX: Float = 800f,
+        var lastEnemyY: Float = 500f,
+        var lastEnemyTime: Float = -99f
     )
 
     private class SimProj(
@@ -75,13 +96,46 @@ class OfflineArenaEngine(context: Context) {
         val team: Int,
         var x: Float,
         var y: Float,
-        val vx: Float,
-        val vy: Float,
+        var vx: Float,
+        var vy: Float,
         val damage: Int,
         var life: Float,
         val kind: String = "bullet",
-        val grenadeType: String? = null
+        val grenadeType: String? = null,
+        val blastRadius: Float = 0f
     )
+
+    private class SimDoor(
+        val id: Int,
+        val x: Float,
+        val y: Float,
+        val length: Float,
+        val baseAngle: Float,
+        val swingDir: Int,
+        var state: String = "closed",
+        var openAngle: Float = 0f,
+        var targetAngle: Float = 0f,
+        var hp: Int = 120
+    )
+
+    private data class ContactMemory(
+        val enemyId: Int,
+        val x: Float,
+        val y: Float,
+        val vx: Float,
+        val vy: Float,
+        val seenAt: Float
+    )
+
+    private class SquadBlackboard {
+        val contacts = HashMap<Int, ContactMemory>()
+        var focusTarget: SimSoldier? = null
+        var woundedAlly: SimSoldier? = null
+        var suppressorId: Int = -1
+        var flankerId: Int = -1
+        var breacherId: Int = -1
+        var breachDoorId: Int = -1
+    }
 
     private class SimDrone(
         val id: Int,
@@ -155,15 +209,64 @@ class OfflineArenaEngine(context: Context) {
     private val smokes = mutableListOf<SimSmoke>()
     private val strikes = mutableListOf<SimStrike>()
     private val fireZones = mutableListOf<SimFireZone>()
+    private val doors = mutableListOf<SimDoor>()
+    private val squadBlackboards = Array(6) { SquadBlackboard() }
     private val events = mutableListOf<ArenaEventSnap>()
     private val rng = Random(System.currentTimeMillis())
+
+    private data class WeaponSpecOffline(
+        val id: String,
+        val wClass: String,
+        val damage: Int,
+        val fireRate: Float,
+        val speed: Float,
+        val spread: Float,
+        val ammo: Int,
+        val pellets: Int = 1,
+        val blastRadius: Float = 0f
+    )
 
     companion object {
         private val TIER_1 = listOf("recon_drone", "claymore_mine", "smoke_mortar", "supply_drop")
         private val TIER_2 = listOf("hunter_drone", "trophy_system", "kamikaze_drone", "field_medic", "sentry_turret", "emp_jammer")
         private val TIER_3 = listOf("airstrike", "napalm_mortar", "drone_swarm", "juggernaut", "reinforcement")
         private val ROLE_PATTERN = arrayOf("assault", "sniper", "medic", "cqb", "assault")
-        private val WEAPON_PATTERN = arrayOf("mk18", "awm", "mp5", "m870", "ak103")
+        private val ROLE_WEAPONS_OFFLINE = mapOf(
+            "assault" to listOf("mk18", "m4a1", "hk416", "scar_h", "fal", "ak103", "famas", "m249", "pkm"),
+            "sniper" to listOf("m24", "mk14", "sr25", "vss", "awm", "barrett"),
+            "medic" to listOf("mp5", "vector", "ump45", "mp7", "g36c", "usp45", "deagle"),
+            "cqb" to listOf("m870", "saiga12", "aa12", "mpx", "p90", "m32")
+        )
+        private val WEAPON_SPECS_OFFLINE = mapOf(
+            "mk18" to WeaponSpecOffline("mk18", "carbine", 11, 0.19f, 680f, 0.13f, 30),
+            "m4a1" to WeaponSpecOffline("m4a1", "carbine", 11, 0.21f, 700f, 0.11f, 30),
+            "hk416" to WeaponSpecOffline("hk416", "carbine", 12, 0.20f, 710f, 0.10f, 30),
+            "g36c" to WeaponSpecOffline("g36c", "carbine", 11, 0.19f, 690f, 0.12f, 30),
+            "scar_h" to WeaponSpecOffline("scar_h", "battle_rifle", 17, 0.30f, 760f, 0.09f, 20),
+            "fal" to WeaponSpecOffline("fal", "battle_rifle", 18, 0.32f, 780f, 0.10f, 20),
+            "ak103" to WeaponSpecOffline("ak103", "rifle", 13, 0.24f, 720f, 0.12f, 30),
+            "famas" to WeaponSpecOffline("famas", "rifle", 11, 0.17f, 705f, 0.13f, 25),
+            "m249" to WeaponSpecOffline("m249", "lmg", 10, 0.16f, 690f, 0.16f, 80),
+            "pkm" to WeaponSpecOffline("pkm", "lmg", 13, 0.20f, 720f, 0.15f, 75),
+            "mk14" to WeaponSpecOffline("mk14", "dmr", 21, 0.42f, 820f, 0.06f, 14),
+            "sr25" to WeaponSpecOffline("sr25", "dmr", 20, 0.39f, 820f, 0.05f, 15),
+            "vss" to WeaponSpecOffline("vss", "dmr", 17, 0.28f, 740f, 0.05f, 20),
+            "m24" to WeaponSpecOffline("m24", "sniper", 30, 0.90f, 920f, 0.03f, 5),
+            "awm" to WeaponSpecOffline("awm", "sniper", 32, 0.96f, 940f, 0.025f, 5),
+            "barrett" to WeaponSpecOffline("barrett", "sniper", 42, 1.25f, 980f, 0.02f, 5),
+            "m870" to WeaponSpecOffline("m870", "shotgun", 7, 0.56f, 600f, 0.32f, 8, pellets = 6),
+            "saiga12" to WeaponSpecOffline("saiga12", "shotgun", 6, 0.38f, 595f, 0.30f, 8, pellets = 5),
+            "aa12" to WeaponSpecOffline("aa12", "shotgun", 5, 0.28f, 580f, 0.34f, 20, pellets = 4),
+            "mpx" to WeaponSpecOffline("mpx", "smg", 9, 0.14f, 635f, 0.14f, 30),
+            "p90" to WeaponSpecOffline("p90", "smg", 8, 0.14f, 640f, 0.15f, 50),
+            "mp5" to WeaponSpecOffline("mp5", "smg", 8, 0.15f, 620f, 0.16f, 32),
+            "vector" to WeaponSpecOffline("vector", "smg", 7, 0.12f, 610f, 0.18f, 30),
+            "ump45" to WeaponSpecOffline("ump45", "smg", 10, 0.19f, 610f, 0.14f, 25),
+            "mp7" to WeaponSpecOffline("mp7", "smg", 8, 0.13f, 650f, 0.15f, 40),
+            "usp45" to WeaponSpecOffline("usp45", "pistol", 11, 0.26f, 575f, 0.13f, 12),
+            "deagle" to WeaponSpecOffline("deagle", "pistol", 16, 0.42f, 660f, 0.10f, 8),
+            "m32" to WeaponSpecOffline("m32", "launcher", 38, 1.15f, 440f, 0.08f, 6, pellets = 1, blastRadius = 88f)
+        )
     }
 
     init {
@@ -193,6 +296,20 @@ class OfflineArenaEngine(context: Context) {
         resetRound(keepLobby = phase == "LOBBY")
     }
 
+    fun setTeamCount(count: Int) {
+        val next = clampTeamCount(count)
+        if (next == teamCount) return
+        teamCount = next
+        prefs.edit().putInt("team_count", teamCount).apply()
+        if (phase == "LOBBY" && betTeam != null && betTeam!! >= teamCount) {
+            credits += betAmount
+            betTeam = null
+            betAmount = 0
+            prefs.edit().putInt("credits", credits).apply()
+        }
+        resetRound(keepLobby = phase == "LOBBY")
+    }
+
     fun toggleWeather() {
         weather = if (weather == "dry") "wet" else "dry"
         prefs.edit().putString("weather", weather).apply()
@@ -200,7 +317,7 @@ class OfflineArenaEngine(context: Context) {
 
     fun placeBet(teamIdx: Int, amount: Int): String? {
         if (phase != "LOBBY") return "Solo puedes apostar en el lobby offline."
-        if (teamIdx !in 0..2 || amount <= 0) return "Apuesta inválida."
+        if (teamIdx !in 0 until teamCount || amount <= 0) return "Apuesta inválida."
         betTeam?.let { credits += betAmount }
         val clamped = min(credits, amount)
         if (clamped <= 0) return "Sin créditos offline suficientes."
@@ -230,6 +347,245 @@ class OfflineArenaEngine(context: Context) {
         }
     }
 
+    private fun decayInfluence(dt: Float) {
+        val factor = exp(-0.22f * dt)
+        for (i in influenceHeat.indices) {
+            val v = influenceHeat[i] * factor
+            influenceHeat[i] = if (v < 0.01f) 0f else v
+        }
+    }
+
+    private fun stampInfluence(x: Float, y: Float, radius: Float, amount: Float) {
+        val minC = max(0, floor((x - radius) / navCellSize).toInt())
+        val maxC = min(navCols - 1, floor((x + radius) / navCellSize).toInt())
+        val minR = max(0, floor((y - radius) / navCellSize).toInt())
+        val maxR = min(navRows - 1, floor((y + radius) / navCellSize).toInt())
+        val rSq = radius * radius
+        for (r in minR..maxR) {
+            val cy = (r + 0.5f) * navCellSize
+            for (c in minC..maxC) {
+                val cx = (c + 0.5f) * navCellSize
+                val dx = cx - x
+                val dy = cy - y
+                val dSq = dx * dx + dy * dy
+                if (dSq <= rSq) {
+                    val falloff = 1f - hypot(dx, dy) / max(1f, radius)
+                    val idx = r * navCols + c
+                    influenceHeat[idx] = min(12f, influenceHeat[idx] + amount * (0.35f + 0.65f * falloff))
+                }
+            }
+        }
+    }
+
+    private fun getInfluenceAt(x: Float, y: Float): Float {
+        val c = floor(x / navCellSize).toInt().coerceIn(0, navCols - 1)
+        val r = floor(y / navCellSize).toInt().coerceIn(0, navRows - 1)
+        return influenceHeat[r * navCols + c]
+    }
+
+    private fun pointInsideObstacle(x: Float, y: Float, pad: Float = 14f): Boolean {
+        for (ob in currentMap.obstacles) {
+            if (x >= ob.x - pad && x <= ob.x + ob.w + pad && y >= ob.y - pad && y <= ob.y + ob.h + pad) {
+                return true
+            }
+        }
+        return false
+    }
+
+    private fun segmentIntersectsRect(
+        x1: Float, y1: Float, x2: Float, y2: Float,
+        rx: Float, ry: Float, rw: Float, rh: Float
+    ): Boolean {
+        var t0 = 0f
+        var t1 = 1f
+        val dx = x2 - x1
+        val dy = y2 - y1
+        val p = floatArrayOf(-dx, dx, -dy, dy)
+        val q = floatArrayOf(x1 - rx, rx + rw - x1, y1 - ry, ry + rh - y1)
+        for (i in 0 until 4) {
+            if (kotlin.math.abs(p[i]) < 1e-6f) {
+                if (q[i] < 0f) return false
+            } else {
+                val t = q[i] / p[i]
+                if (p[i] < 0f) {
+                    if (t > t1) return false
+                    if (t > t0) t0 = t
+                } else {
+                    if (t < t0) return false
+                    if (t < t1) t1 = t
+                }
+            }
+        }
+        return t0 <= t1
+    }
+
+    private fun doorSegment(d: SimDoor): FloatArray {
+        val ang = d.baseAngle + d.swingDir * d.openAngle * (PI.toFloat() * 0.56f)
+        return floatArrayOf(d.x, d.y, d.x + cos(ang) * d.length, d.y + sin(ang) * d.length)
+    }
+
+    private fun segmentsCross(ax: Float, ay: Float, bx: Float, by: Float, cx: Float, cy: Float, dx: Float, dy: Float): Boolean {
+        val rdx = bx - ax
+        val rdy = by - ay
+        val sdx = dx - cx
+        val sdy = dy - cy
+        val denom = rdx * sdy - rdy * sdx
+        if (kotlin.math.abs(denom) < 1e-5f) return false
+        val qpx = cx - ax
+        val qpy = cy - ay
+        val t = (qpx * sdy - qpy * sdx) / denom
+        val u = (qpx * rdy - qpy * rdx) / denom
+        return t in 0f..1f && u in 0f..1f
+    }
+
+    private fun hasLineOfSight(x1: Float, y1: Float, x2: Float, y2: Float): Boolean {
+        for (ob in currentMap.obstacles) {
+            if (ob.kind == "cover") continue
+            if (segmentIntersectsRect(x1, y1, x2, y2, ob.x, ob.y, ob.w, ob.h)) return false
+        }
+        for (d in doors) {
+            if (d.state == "open" || d.state == "breached" || d.openAngle >= 0.45f) continue
+            val seg = doorSegment(d)
+            if (segmentsCross(x1, y1, x2, y2, seg[0], seg[1], seg[2], seg[3])) return false
+        }
+        for (sm in smokes) {
+            val l2 = (x2 - x1) * (x2 - x1) + (y2 - y1) * (y2 - y1)
+            if (l2 > 1f) {
+                val t = (((sm.x - x1) * (x2 - x1) + (sm.y - y1) * (y2 - y1)) / l2).coerceIn(0f, 1f)
+                val px = x1 + t * (x2 - x1)
+                val py = y1 + t * (y2 - y1)
+                if (hypot(px - sm.x, py - sm.y) <= sm.radius * 0.85f) return false
+            }
+        }
+        return true
+    }
+
+    private fun findBestCoverNear(sx: Float, sy: Float, threatX: Float, threatY: Float): Pair<Float, Float>? {
+        var bestX = 0f
+        var bestY = 0f
+        var bestScore = -1e9f
+        var found = false
+        for (ob in currentMap.obstacles) {
+            if (ob.kind == "barrel") continue
+            val cx = ob.x + ob.w * 0.5f
+            val cy = ob.y + ob.h * 0.5f
+            if (hypot(cx - sx, cy - sy) > 320f) continue
+            val awayX = cx - threatX
+            val awayY = cy - threatY
+            val len = hypot(awayX, awayY).coerceAtLeast(1f)
+            val nx = awayX / len
+            val ny = awayY / len
+            val px = (cx + nx * (ob.w * 0.5f + 24f)).coerceIn(40f, mapW - 40f)
+            val py = (cy + ny * (ob.h * 0.5f + 24f)).coerceIn(40f, mapH - 40f)
+            if (pointInsideObstacle(px, py, 14f)) continue
+            val blocksLoS = segmentIntersectsRect(px, py, threatX, threatY, ob.x, ob.y, ob.w, ob.h)
+            val score = (if (blocksLoS) 120f else -20f) - hypot(px - sx, py - sy) * 0.55f - getInfluenceAt(px, py) * 18f
+            if (score > bestScore) {
+                bestScore = score
+                bestX = px
+                bestY = py
+                found = true
+            }
+        }
+        return if (found) bestX to bestY else null
+    }
+
+    private fun findFlankPoint(sx: Float, sy: Float, tx: Float, ty: Float, flankSide: Int): Pair<Float, Float> {
+        val dx = tx - sx
+        val dy = ty - sy
+        val dist = hypot(dx, dy).coerceAtLeast(1f)
+        val ux = dx / dist
+        val uy = dy / dist
+        val px = -uy * flankSide
+        val py = ux * flankSide
+        var bestX = tx
+        var bestY = ty
+        var bestScore = -1e9f
+        for (scale in floatArrayOf(1.0f, 1.35f, 0.7f, -0.95f)) {
+            val lat = dist.coerceIn(120f, 260f) * scale
+            val cx = (tx - ux * 110f + px * lat).coerceIn(55f, mapW - 55f)
+            val cy = (ty - uy * 110f + py * lat).coerceIn(55f, mapH - 55f)
+            if (pointInsideObstacle(cx, cy, 16f)) continue
+            val sc = 100f - getInfluenceAt(cx, cy) * 22f
+            if (sc > bestScore) {
+                bestScore = sc
+                bestX = cx
+                bestY = cy
+            }
+        }
+        return bestX to bestY
+    }
+
+    private fun buildBalancedSpawns(count: Int): List<List<Pair<Float, Float>>> {
+        val cX = mapW * 0.5f
+        val cY = mapH * 0.5f
+        fun aimCenter(cx: Float, cy: Float) = Triple(cx, cy, atan2(cY - cy, cX - cx))
+        val anchors = when (count) {
+            2 -> listOf(aimCenter(235f, 205f), aimCenter(1365f, 815f))
+            3 -> listOf(
+                Triple(235f, 205f, 0.52f),
+                Triple(1365f, 205f, PI.toFloat() - 0.52f),
+                Triple(800f, 860f, -PI.toFloat() * 0.5f)
+            )
+            4 -> listOf(
+                aimCenter(235f, 200f),
+                aimCenter(1365f, 200f),
+                aimCenter(1365f, 825f),
+                aimCenter(235f, 825f)
+            )
+            5 -> listOf(
+                aimCenter(220f, 195f),
+                aimCenter(1380f, 195f),
+                aimCenter(1495f, 535f),
+                aimCenter(800f, 870f),
+                aimCenter(105f, 535f)
+            )
+            else -> listOf(
+                aimCenter(220f, 190f),
+                aimCenter(1380f, 190f),
+                aimCenter(1505f, 500f),
+                aimCenter(1380f, 825f),
+                aimCenter(220f, 825f),
+                aimCenter(95f, 500f)
+            )
+        }
+        val offsets = arrayOf(
+            18f to -34f,
+            18f to 34f,
+            -26f to 0f,
+            -12f to -48f,
+            36f to 0f
+        )
+        return anchors.map { (ax, ay, ang) ->
+            val fx = cos(ang)
+            val fy = sin(ang)
+            val sx = -fy
+            val sy = fx
+            offsets.map { (fwd, side) ->
+                var px = (ax + fx * fwd + sx * side).coerceIn(55f, mapW - 55f)
+                var py = (ay + fy * fwd + sy * side).coerceIn(55f, mapH - 55f)
+                if (pointInsideObstacle(px, py, 20f)) {
+                    for (r in intArrayOf(34, 62, 92)) {
+                        var fixed = false
+                        for (k in 0 until 8) {
+                            val a = k * (PI.toFloat() / 4f)
+                            val nx = (px + cos(a) * r).coerceIn(55f, mapW - 55f)
+                            val ny = (py + sin(a) * r).coerceIn(55f, mapH - 55f)
+                            if (!pointInsideObstacle(nx, ny, 20f)) {
+                                px = nx
+                                py = ny
+                                fixed = true
+                                break
+                            }
+                        }
+                        if (fixed) break
+                    }
+                }
+                px to py
+            }
+        }
+    }
+
     fun resetRound(keepLobby: Boolean = false) {
         seed = 1000 + rng.nextInt(8999)
         currentMap = buildMap(mapKey, seed)
@@ -240,6 +596,20 @@ class OfflineArenaEngine(context: Context) {
         smokes.clear()
         strikes.clear()
         fireZones.clear()
+        doors.clear()
+        currentMap.doors.forEach { d ->
+            doors.add(SimDoor(d.id, d.x, d.y, d.length, d.baseAngle, d.swingDir, d.state, d.openAngle, d.openAngle))
+        }
+        squadBlackboards.forEach { bb ->
+            bb.contacts.clear()
+            bb.focusTarget = null
+            bb.woundedAlly = null
+            bb.suppressorId = -1
+            bb.flankerId = -1
+            bb.breacherId = -1
+            bb.breachDoorId = -1
+        }
+        influenceHeat.fill(0f)
         events.clear()
         reinforcedTeams.clear()
         elapsedSec = 0f
@@ -247,32 +617,40 @@ class OfflineArenaEngine(context: Context) {
         lastFinish = null
         phase = if (keepLobby) "LOBBY" else "RACING"
 
-        val spawnCenters = arrayOf(
-            240f to 240f,
-            1360f to 240f,
-            800f to 800f
-        )
-        for (team in 0..2) {
-            val (cx, cy) = spawnCenters[team]
+        val teamSpawns = buildBalancedSpawns(teamCount)
+        for (team in 0 until teamCount) {
+            val slotPositions = teamSpawns[team]
             for (slot in 0 until 5) {
                 val id = team * 5 + slot
-                val ang = slot * (2f * PI.toFloat() / 5f)
-                val sx = (cx + cos(ang) * 48f).coerceIn(80f, mapW - 80f)
-                val sy = (cy + sin(ang) * 48f).coerceIn(80f, mapH - 80f)
+                val (sx, sy) = slotPositions[slot]
                 val role = ROLE_PATTERN[slot]
+                val pool = ROLE_WEAPONS_OFFLINE[role] ?: listOf("m4a1")
+                val chosenWeaponId = pool[rng.nextInt(pool.size)]
+                val spec = WEAPON_SPECS_OFFLINE[chosenWeaponId] ?: WEAPON_SPECS_OFFLINE["m4a1"]!!
+                val optic = when (spec.wClass) {
+                    "sniper", "dmr" -> "scope"
+                    "pistol", "launcher" -> "iron"
+                    else -> if (rng.nextFloat() > 0.45f) "holo" else "acog"
+                }
                 val maxHp = if (role == "cqb") 120 else 100
                 soldiers.add(
                     SimSoldier(
                         id = id,
                         team = team,
                         role = role,
-                        weaponId = WEAPON_PATTERN[slot],
+                        weaponId = chosenWeaponId,
                         x = sx,
                         y = sy,
                         angle = atan2(mapH * 0.5f - sy, mapW * 0.5f - sx),
                         hp = maxHp,
                         maxHp = maxHp,
-                        armor = if (role == "cqb") 75 else 50
+                        armor = if (role == "cqb") 75 else 50,
+                        ammo = spec.ammo,
+                        maxAmmo = spec.ammo,
+                        opticKind = optic,
+                        grenadeCd = 1.6f + rng.nextFloat() * 1.4f,
+                        fragGrenades = if (role == "assault" || role == "cqb") 2 else 1,
+                        smokeGrenades = if (role == "medic") 2 else 1
                     )
                 )
             }
@@ -294,17 +672,125 @@ class OfflineArenaEngine(context: Context) {
 
     private fun stepOnce(dt: Float) {
         elapsedSec += dt
+        decayInfluence(dt)
+        for (fz in fireZones) {
+            stampInfluence(fz.x, fz.y, fz.radius + 18f, 0.32f * dt * 10f)
+        }
         if (elapsedSec > 18f) {
             zoneRadius = max(130f, zoneRadius - dt * 11f)
         }
 
-        // Update soldiers
+        for (d in doors) {
+            if (kotlin.math.abs(d.targetAngle - d.openAngle) > 0.01f) {
+                d.openAngle += (d.targetAngle - d.openAngle) * min(1f, dt * 6f)
+            }
+        }
+
+        // Layer 2: Update Squad Blackboards (shared contacts, focus target, suppressor, flanker, breacher)
+        for (t in 0 until teamCount) {
+            val bb = squadBlackboards[t]
+            bb.focusTarget = null
+            bb.woundedAlly = null
+            bb.suppressorId = -1
+            bb.flankerId = -1
+            bb.breacherId = -1
+            bb.breachDoorId = -1
+            val memIt = bb.contacts.entries.iterator()
+            while (memIt.hasNext()) {
+                val entry = memIt.next()
+                val en = soldiers.getOrNull(entry.key)
+                if (en == null || !en.alive || elapsedSec - entry.value.seenAt > 6.5f) {
+                    memIt.remove()
+                }
+            }
+            var squadCx = 0f
+            var squadCy = 0f
+            var aliveCount = 0
+            var lowestRatio = 0.78f
+            for (sol in soldiers) {
+                if (!sol.alive || sol.team != t) continue
+                squadCx += sol.x
+                squadCy += sol.y
+                aliveCount++
+                val ratio = sol.hp.toFloat() / sol.maxHp.toFloat()
+                if (ratio < lowestRatio) {
+                    lowestRatio = ratio
+                    bb.woundedAlly = sol
+                }
+            }
+            if (aliveCount > 0) {
+                squadCx /= aliveCount
+                squadCy /= aliveCount
+                var bestEnemyScore = -1e9f
+                for (en in soldiers) {
+                    if (!en.alive || en.team == t) continue
+                    val memBonus = if (bb.contacts.containsKey(en.id)) 55f else 0f
+                    val d = hypot(en.x - squadCx, en.y - squadCy)
+                    val sc = (1f - en.hp.toFloat() / en.maxHp.toFloat()) * 140f + memBonus - d * 0.45f
+                    if (sc > bestEnemyScore) {
+                        bestEnemyScore = sc
+                        bb.focusTarget = en
+                    }
+                }
+                val focus = bb.focusTarget
+                if (focus != null) {
+                    var bestSupScore = -1e9f
+                    var bestFlankScore = -1e9f
+                    for (sol in soldiers) {
+                        if (!sol.alive || sol.team != t) continue
+                        val spec = WEAPON_SPECS_OFFLINE[sol.weaponId]
+                        val hasLoS = hasLineOfSight(sol.x, sol.y, focus.x, focus.y)
+                        val supScore = (if (spec?.wClass == "lmg") 95f else if (sol.role == "sniper") 55f else 30f) +
+                            (if (hasLoS) 45f else 0f) + (if (sol.inCover) 22f else 0f)
+                        if (supScore > bestSupScore) {
+                            bestSupScore = supScore
+                            bb.suppressorId = sol.id
+                        }
+                    }
+                    for (sol in soldiers) {
+                        if (!sol.alive || sol.team != t || sol.id == bb.suppressorId) continue
+                        val flankScore = (if (sol.role == "cqb") 85f else if (sol.role == "assault") 50f else 15f) +
+                            (sol.hp.toFloat() / sol.maxHp.toFloat()) * 45f -
+                            hypot(sol.x - focus.x, sol.y - focus.y) * 0.08f
+                        if (flankScore > bestFlankScore) {
+                            bestFlankScore = flankScore
+                            bb.flankerId = sol.id
+                        }
+                    }
+                    var bestDoorScore = -1e9f
+                    for (dr in doors) {
+                        if (dr.state != "closed") continue
+                        val seg = doorSegment(dr)
+                        val dmx = (seg[0] + seg[2]) * 0.5f
+                        val dmy = (seg[1] + seg[3]) * 0.5f
+                        for (sol in soldiers) {
+                            if (!sol.alive || sol.team != t) continue
+                            val dDoor = hypot(sol.x - dmx, sol.y - dmy)
+                            if (dDoor > 205f) continue
+                            val crosses = segmentsCross(sol.x, sol.y, focus.x, focus.y, seg[0], seg[1], seg[2], seg[3])
+                            val score = (if (crosses) 110f else 20f) - dDoor * 0.4f + (if (sol.role == "cqb") 35f else 0f)
+                            if (score > bestDoorScore) {
+                                bestDoorScore = score
+                                bb.breacherId = sol.id
+                                bb.breachDoorId = dr.id
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Layer 3 & 4: Soldier perception, contact memory, Utility AI, and GOAP actions
+        val visionRange = if (weather == "wet") 480f else 680f
         for (s in soldiers) {
             if (!s.alive) continue
             s.fireCd = max(0f, s.fireCd - dt)
             s.firingTimer = max(0f, s.firingTimer - dt)
             s.healTimer = max(0f, s.healTimer - dt)
             s.juggernautTimer = max(0f, s.juggernautTimer - dt)
+            s.kickTimer = max(0f, s.kickTimer - dt)
+            s.grenadeCd = max(0f, s.grenadeCd - dt)
+            s.suppression = max(0f, s.suppression - (if (s.inCover) 24f else 16f) * dt)
 
             // Storm ring damage
             val dCenter = hypot(s.x - mapW * 0.5f, s.y - mapH * 0.5f)
@@ -312,6 +798,7 @@ class OfflineArenaEngine(context: Context) {
                 s.hp -= (if (rng.nextFloat() < dt * 2.5f) 3 else 0)
                 if (s.hp <= 0) {
                     s.alive = false
+                    stampInfluence(s.x, s.y, 120f, 3.2f)
                     pushEvent("kill", s.x, s.y, s.team, 24f, -1, s.id)
                     continue
                 }
@@ -322,68 +809,259 @@ class OfflineArenaEngine(context: Context) {
                 if (s.reloadTimer <= 0f) s.ammo = s.maxAmmo
             }
 
-            val enemy = findNearestEnemy(s.x, s.y, s.team)
-            if (enemy != null) {
-                val dx = enemy.x - s.x
-                val dy = enemy.y - s.y
-                val dist = hypot(dx, dy).coerceAtLeast(1f)
-                s.angle = atan2(dy, dx)
-
-                val desiredDist = if (s.role == "sniper") 420f else if (s.role == "cqb") 110f else 220f
-                var moveX = 0f
-                var moveY = 0f
-                if (dist > desiredDist + 25f) {
-                    moveX = dx / dist
-                    moveY = dy / dist
-                } else if (dist < desiredDist - 25f) {
-                    moveX = -dx / dist
-                    moveY = -dy / dist
+            // Check nearby cover
+            var touchingCover = false
+            for (ob in currentMap.obstacles) {
+                val cx = s.x.coerceIn(ob.x, ob.x + ob.w)
+                val cy = s.y.coerceIn(ob.y, ob.y + ob.h)
+                if (hypot(s.x - cx, s.y - cy) < 28f && (ob.kind == "cover" || ob.kind == "crate" || ob.kind == "wall")) {
+                    touchingCover = true
+                    break
                 }
-                // Pull inward from zone edge
-                if (dCenter > zoneRadius - 70f) {
-                    moveX += (mapW * 0.5f - s.x) / dCenter.coerceAtLeast(1f)
-                    moveY += (mapH * 0.5f - s.y) / dCenter.coerceAtLeast(1f)
-                }
-                // Slight strafe
-                moveX += -dy / dist * 0.35f * sin(elapsedSec * 2.1f + s.id)
-                moveY += dx / dist * 0.35f * sin(elapsedSec * 2.1f + s.id)
-                val mLen = hypot(moveX, moveY).coerceAtLeast(1f)
-                val spd = if (s.juggernautTimer > 0f) 66f else 92f
-                s.vx = (moveX / mLen) * spd
-                s.vy = (moveY / mLen) * spd
-                s.x = (s.x + s.vx * dt).coerceIn(55f, mapW - 55f)
-                s.y = (s.y + s.vy * dt).coerceIn(55f, mapH - 55f)
+            }
+            s.inCover = touchingCover
+            s.crouching = s.inCover && (s.hp < s.maxHp * 0.58f || s.suppression > 42f)
 
-                if (s.reloadTimer <= 0f && s.fireCd <= 0f && dist < 680f) {
-                    if (s.ammo <= 0) {
-                        s.reloadTimer = 1.4f
-                        pushEvent("reload", s.x, s.y, s.team, 12f, s.id, -1)
-                    } else {
-                        s.ammo -= 1
-                        s.firingTimer = 0.14f
-                        s.fireCd = when (s.role) {
-                            "sniper" -> 0.95f
-                            "cqb" -> 0.42f
-                            else -> 0.24f
-                        }
-                        val spread = (rng.nextFloat() - 0.5f) * 0.14f
-                        val ang = s.angle + spread
-                        val bSpd = 680f
-                        projs.add(
-                            SimProj(
-                                id = nextProjId++,
-                                ownerId = s.id,
-                                team = s.team,
-                                x = s.x + cos(ang) * 18f,
-                                y = s.y + sin(ang) * 18f,
-                                vx = cos(ang) * bSpd,
-                                vy = sin(ang) * bSpd,
-                                damage = if (s.role == "sniper") 28 else 11,
-                                life = 1.25f
-                            )
-                        )
+            val bb = squadBlackboards[s.team]
+            var bestEnemy: SimSoldier? = null
+            var bestEnemyDist = 1e9f
+            var bestVisible = false
+            for (en in soldiers) {
+                if (!en.alive || en.team == s.team) continue
+                val d = hypot(en.x - s.x, en.y - s.y)
+                val vis = d <= visionRange && hasLineOfSight(s.x, s.y, en.x, en.y)
+                if (vis) {
+                    bb.contacts[en.id] = ContactMemory(en.id, en.x, en.y, en.vx, en.vy, elapsedSec)
+                }
+                if ((vis && !bestVisible) || (vis == bestVisible && d < bestEnemyDist)) {
+                    bestEnemy = en
+                    bestEnemyDist = d
+                    bestVisible = vis
+                }
+            }
+            if (bestEnemy != null && bestVisible) {
+                s.lastEnemyX = bestEnemy.x
+                s.lastEnemyY = bestEnemy.y
+                s.lastEnemyTime = elapsedSec
+            } else if (bb.contacts.isNotEmpty()) {
+                val closestMem = bb.contacts.values.minByOrNull { hypot(it.x - s.x, it.y - s.y) }
+                if (closestMem != null) {
+                    s.lastEnemyX = closestMem.x
+                    s.lastEnemyY = closestMem.y
+                    s.lastEnemyTime = closestMem.seenAt
+                }
+            }
+
+            // GOAP Door Breach action
+            var goapDoorPos: Pair<Float, Float>? = null
+            if (bb.breacherId == s.id && bb.breachDoorId >= 0) {
+                var dr: SimDoor? = null
+                for (di in doors.indices) {
+                    val cand = doors[di]
+                    if (cand.id == bb.breachDoorId && cand.state == "closed") {
+                        dr = cand
+                        break
                     }
                 }
+                if (dr != null) {
+                    val seg = doorSegment(dr)
+                    val mx = (seg[0] + seg[2]) * 0.5f
+                    val my = (seg[1] + seg[3]) * 0.5f
+                    val dd = hypot(s.x - mx, s.y - my)
+                    goapDoorPos = mx to my
+                    if (dd < 48f) {
+                        if (s.role == "cqb" || s.role == "assault") {
+                            dr.state = "open"
+                            dr.targetAngle = 0.94f
+                            dr.openAngle = max(dr.openAngle, 0.55f)
+                            s.kickTimer = 0.35f
+                            pushEvent("door_breach", mx, my, s.team, dr.length, s.id)
+                        } else {
+                            dr.state = "ajar"
+                            dr.targetAngle = 0.85f
+                            pushEvent("door_open", mx, my, s.team, dr.length, s.id)
+                        }
+                    }
+                }
+            }
+
+            val target = bestEnemy ?: bb.focusTarget
+            val hasMemory = elapsedSec - s.lastEnemyTime <= 5.5f
+            val tx = target?.x ?: if (hasMemory) s.lastEnemyX else mapW * 0.5f
+            val ty = target?.y ?: if (hasMemory) s.lastEnemyY else mapH * 0.5f
+            val tDist = hypot(tx - s.x, ty - s.y).coerceAtLeast(1f)
+
+            // GOAP Smoke Concealment & Cover-Flush Frag Grenade
+            if (s.grenadeCd <= 0f) {
+                if (s.smokeGrenades > 0 && !s.inCover && s.hp < s.maxHp * 0.52f && bestVisible) {
+                    s.smokeGrenades -= 1
+                    s.grenadeCd = 4.2f
+                    val mx = (s.x + (tx - s.x) * 0.38f).coerceIn(50f, mapW - 50f)
+                    val my = (s.y + (ty - s.y) * 0.38f).coerceIn(50f, mapH - 50f)
+                    val ang = atan2(my - s.y, mx - s.x)
+                    projs.add(SimProj(nextProjId++, s.id, s.team, s.x, s.y, cos(ang) * 260f, sin(ang) * 260f, 0, 0.85f, "grenade", "smoke", 75f))
+                    pushEvent("grenade", s.x, s.y, s.team, 18f, s.id)
+                } else if (s.fragGrenades > 0 && target != null && tDist in 115f..340f && (!bestVisible || target.inCover)) {
+                    s.fragGrenades -= 1
+                    s.grenadeCd = 4.6f
+                    val ang = atan2(ty - s.y, tx - s.x)
+                    val spd = (tDist / 0.95f).coerceIn(180f, 340f)
+                    projs.add(SimProj(nextProjId++, s.id, s.team, s.x, s.y, cos(ang) * spd, sin(ang) * spd, 46, 0.95f, "grenade", "frag", 86f))
+                    pushEvent("grenade", s.x, s.y, s.team, 18f, s.id)
+                }
+            }
+
+            // Medic heal utility
+            val wounded = bb.woundedAlly
+            val wantsHealAlly = s.role == "medic" && wounded != null && wounded.id != s.id &&
+                hypot(wounded.x - s.x, wounded.y - s.y) < 260f && s.hp > 40
+            if (wantsHealAlly && wounded != null && hypot(wounded.x - s.x, wounded.y - s.y) < 64f && s.healTimer <= 0f) {
+                wounded.hp = min(wounded.maxHp, wounded.hp + 20)
+                wounded.healTimer = 0.7f
+                s.healTimer = 1.6f
+                pushEvent("heal", wounded.x, wounded.y, s.team, 28f, s.id, wounded.id)
+            }
+
+            // Utility AI intent selection
+            val hpRatio = s.hp.toFloat() / s.maxHp.toFloat()
+            val localHeat = getInfluenceAt(s.x, s.y)
+            val needsCover = hpRatio < 0.45f || s.suppression > 60f || s.reloadTimer > 0f || localHeat > 3.2f
+            val isFlanker = bb.flankerId == s.id && target != null
+            val isSuppressor = bb.suppressorId == s.id && target != null
+
+            var goalX = tx
+            var goalY = ty
+            when {
+                wantsHealAlly && wounded != null -> {
+                    s.aiState = "support"
+                    goalX = wounded.x
+                    goalY = wounded.y
+                }
+                goapDoorPos != null -> {
+                    s.aiState = "breach"
+                    goalX = goapDoorPos.first
+                    goalY = goapDoorPos.second
+                }
+                needsCover -> {
+                    s.aiState = "retreat"
+                    val cov = findBestCoverNear(s.x, s.y, tx, ty)
+                    if (cov != null) {
+                        goalX = cov.first
+                        goalY = cov.second
+                    } else {
+                        goalX = mapW * 0.5f
+                        goalY = mapH * 0.5f
+                    }
+                }
+                isFlanker -> {
+                    s.aiState = "flank"
+                    val side = if (s.id % 2 == 0) 1 else -1
+                    val fl = findFlankPoint(s.x, s.y, tx, ty, side)
+                    goalX = fl.first
+                    goalY = fl.second
+                }
+                isSuppressor && s.inCover -> {
+                    s.aiState = "hold_angle"
+                    goalX = s.x
+                    goalY = s.y
+                }
+                else -> {
+                    s.aiState = if (bestVisible) "engage" else "advance"
+                    val desired = if (s.role == "sniper") 400f else if (s.role == "cqb") 105f else 220f
+                    if (tDist < desired - 24f) {
+                        goalX = (s.x - (tx - s.x) / tDist * 80f).coerceIn(55f, mapW - 55f)
+                        goalY = (s.y - (ty - s.y) / tDist * 80f).coerceIn(55f, mapH - 55f)
+                    } else if (tDist <= desired + 30f && bestVisible) {
+                        goalX = s.x - (ty - s.y) / tDist * 48f * sin(elapsedSec * 2.0f + s.id)
+                        goalY = s.y + (tx - s.x) / tDist * 48f * sin(elapsedSec * 2.0f + s.id)
+                    }
+                }
+            }
+
+            if (dCenter > zoneRadius - 75f) {
+                goalX = mapW * 0.5f
+                goalY = mapH * 0.5f
+            }
+
+            s.tacticalAction = when {
+                s.kickTimer > 0f -> "kick_door"
+                s.role == "cqb" -> "shield_advance"
+                s.aiState == "hold_angle" -> "pie_corner"
+                else -> "none"
+            }
+
+            val gdx = goalX - s.x
+            val gdy = goalY - s.y
+            val gDist = hypot(gdx, gdy)
+            if (gDist > 8f) {
+                var mx = gdx / gDist
+                var my = gdy / gDist
+                // Obstacle nudge around blocking walls
+                val probeX = s.x + mx * 26f
+                val probeY = s.y + my * 26f
+                if (pointInsideObstacle(probeX, probeY, 12f)) {
+                    val perpX = -my
+                    val perpY = mx
+                    val sign = if (!pointInsideObstacle(s.x + perpX * 28f, s.y + perpY * 28f, 12f)) 1f else -1f
+                    mx = perpX * sign
+                    my = perpY * sign
+                }
+                val spd = if (s.juggernautTimer > 0f) 66f else if (s.crouching) 72f else 94f
+                s.vx = mx * spd
+                s.vy = my * spd
+                val nextX = (s.x + s.vx * dt).coerceIn(55f, mapW - 55f)
+                val nextY = (s.y + s.vy * dt).coerceIn(55f, mapH - 55f)
+                if (!pointInsideObstacle(nextX, s.y, 12f)) s.x = nextX
+                if (!pointInsideObstacle(s.x, nextY, 12f)) s.y = nextY
+            } else {
+                s.vx = 0f
+                s.vy = 0f
+            }
+
+            if (target != null) {
+                s.angle = atan2(ty - s.y, tx - s.x)
+                s.aiming = bestVisible && s.reloadTimer <= 0f
+                val canSuppress = isSuppressor && hasMemory && tDist < 620f && s.ammo > s.maxAmmo * 0.25f
+                if (s.reloadTimer <= 0f && s.fireCd <= 0f && ((bestVisible && bestEnemyDist < 680f) || canSuppress)) {
+                    val spec = WEAPON_SPECS_OFFLINE[s.weaponId] ?: WEAPON_SPECS_OFFLINE["m4a1"]!!
+                    if (s.ammo <= 0) {
+                        s.reloadTimer = if (spec.wClass == "lmg") 2.1f else 1.4f
+                        pushEvent("reload", s.x, s.y, s.team, 12f, s.id, -1)
+                    } else if (spec.wClass != "launcher" || tDist > 72f) {
+                        s.ammo -= 1
+                        s.firingTimer = 0.14f
+                        s.fireCd = if (canSuppress && !bestVisible) spec.fireRate * 1.45f else spec.fireRate
+                        stampInfluence(s.x, s.y, 130f, 0.45f)
+                        val isRocket = spec.wClass == "launcher"
+                        val pKind = when {
+                            isRocket -> "rocket"
+                            spec.pellets > 1 -> "pellet"
+                            spec.wClass == "sniper" || spec.wClass == "dmr" -> "sniper"
+                            else -> "bullet"
+                        }
+                        repeat(spec.pellets) {
+                            val spread = (rng.nextFloat() - 0.5f) * spec.spread
+                            val ang = s.angle + spread
+                            projs.add(
+                                SimProj(
+                                    id = nextProjId++,
+                                    ownerId = s.id,
+                                    team = s.team,
+                                    x = s.x + cos(ang) * 18f,
+                                    y = s.y + sin(ang) * 18f,
+                                    vx = cos(ang) * spec.speed,
+                                    vy = sin(ang) * spec.speed,
+                                    damage = spec.damage,
+                                    life = if (isRocket) (tDist / spec.speed + 0.12f).coerceIn(0.25f, 1.35f) else 1.25f,
+                                    kind = pKind,
+                                    blastRadius = spec.blastRadius
+                                )
+                            )
+                        }
+                    }
+                }
+            } else {
+                s.aiming = false
             }
         }
 
@@ -409,18 +1087,46 @@ class OfflineArenaEngine(context: Context) {
             val p = it.next()
             p.x += p.vx * dt
             p.y += p.vy * dt
+            if (p.kind == "grenade") {
+                p.vx *= 0.96f
+                p.vy *= 0.96f
+            }
             p.life -= dt
-            if (p.life <= 0f || p.x < 0f || p.x > mapW || p.y < 0f || p.y > mapH) {
+            if (p.kind != "grenade" && pointInsideObstacle(p.x, p.y, 0f)) {
+                if (p.kind == "rocket" && p.blastRadius > 0f) {
+                    explodeAt(p.ownerId, p.team, p.x.coerceIn(20f, mapW - 20f), p.y.coerceIn(20f, mapH - 20f), p.blastRadius, p.damage)
+                }
                 it.remove()
                 continue
             }
+            if (p.life <= 0f || p.x < 0f || p.x > mapW || p.y < 0f || p.y > mapH) {
+                if (p.kind == "grenade") {
+                    val cx = p.x.coerceIn(24f, mapW - 24f)
+                    val cy = p.y.coerceIn(24f, mapH - 24f)
+                    if (p.grenadeType == "smoke") {
+                        smokes.add(SimSmoke(nextSmokeId++, cx, cy, p.blastRadius, 7.5f))
+                        pushEvent("smoke", cx, cy, p.team, p.blastRadius, p.ownerId)
+                    } else {
+                        explodeAt(p.ownerId, p.team, cx, cy, p.blastRadius, p.damage)
+                    }
+                } else if (p.kind == "rocket" && p.blastRadius > 0f) {
+                    explodeAt(p.ownerId, p.team, p.x.coerceIn(20f, mapW - 20f), p.y.coerceIn(20f, mapH - 20f), p.blastRadius, p.damage)
+                }
+                it.remove()
+                continue
+            }
+            if (p.kind == "grenade") continue
             // Hit check
             val victim = soldiers.firstOrNull { s ->
-                s.alive && s.team != p.team && hypot(s.x - p.x, s.y - p.y) < 19f
+                s.alive && s.team != p.team && hypot(s.x - p.x, s.y - p.y) < (if (p.kind == "rocket") 24f else 19f)
             }
             if (victim != null) {
-                val dmg = if (victim.juggernautTimer > 0f) max(1, (p.damage * 0.6f).toInt()) else p.damage
-                applyDamage(p.ownerId, victim, dmg, p.x, p.y)
+                if (p.kind == "rocket" && p.blastRadius > 0f) {
+                    explodeAt(p.ownerId, p.team, p.x, p.y, p.blastRadius, p.damage)
+                } else {
+                    val dmg = if (victim.juggernautTimer > 0f) max(1, (p.damage * 0.6f).toInt()) else p.damage
+                    applyDamage(p.ownerId, victim, dmg, p.x, p.y)
+                }
                 it.remove()
             }
         }
@@ -430,10 +1136,12 @@ class OfflineArenaEngine(context: Context) {
         if (!victim.alive) return
         val attacker = soldiers.find { it.id == attackerId }
         victim.hp -= amount
+        victim.suppression = min(100f, victim.suppression + 18f)
         attacker?.damageDealt = (attacker?.damageDealt ?: 0) + amount
         if (victim.hp <= 0) {
             victim.hp = 0
             victim.alive = false
+            stampInfluence(x, y, 120f, 3.2f)
             pushEvent("kill", x, y, attacker?.team ?: victim.team, 28f, attackerId, victim.id)
             if (attacker != null && attacker.alive) {
                 attacker.kills += 1
@@ -620,7 +1328,7 @@ class OfflineArenaEngine(context: Context) {
                 }
                 "trophy_system" -> {
                     val hostileGren = projs.firstOrNull { p ->
-                        p.kind == "grenade" && p.team != dp.team && hypot(p.x - dp.x, p.y - dp.y) < 165f
+                        (p.kind == "grenade" || p.kind == "rocket") && p.team != dp.team && hypot(p.x - dp.x, p.y - dp.y) < 165f
                     }
                     if (hostileGren != null) {
                         projs.remove(hostileGren)
@@ -714,6 +1422,7 @@ class OfflineArenaEngine(context: Context) {
     }
 
     private fun explodeAt(ownerId: Int, team: Int, x: Float, y: Float, radius: Float, baseDmg: Int) {
+        stampInfluence(x, y, radius + 45f, 3.6f)
         pushEvent("explosion", x, y, team, radius, ownerId)
         soldiers.filter { it.alive && it.team != team && hypot(it.x - x, it.y - y) <= radius }.forEach { s ->
             val dmg = if (s.juggernautTimer > 0f) max(1, (baseDmg * 0.6f).toInt()) else baseDmg
@@ -731,13 +1440,13 @@ class OfflineArenaEngine(context: Context) {
         if (betTeam != null) {
             pool = betAmount
             if (betTeam == winnerTeam) {
-                credits += (betAmount * 2.5f).toInt()
+                credits += (betAmount * (1.7f + 0.3f * teamCount)).toInt()
             }
             betTeam = null
             betAmount = 0
         }
         prefs.edit().putInt("credits", credits).putInt("generation", generation).apply()
-        val winnerName = DEFAULT_SQUADS.getOrNull(winnerTeam)?.name ?: "Escuadrón ${winnerTeam + 1}"
+        val winnerName = SQUAD_ROSTER.getOrNull(winnerTeam)?.name ?: "Escuadrón ${winnerTeam + 1}"
         val mvp = soldiers.maxByOrNull { it.kills * 200 + it.damageDealt }
         lastFinish = RaceFinishInfo(
             winnerCarIndex = winnerTeam,
@@ -750,12 +1459,13 @@ class OfflineArenaEngine(context: Context) {
     }
 
     fun buildRoomState(): RoomUiState {
-        val pools = mutableListOf(0, 0, 0)
-        betTeam?.let { if (it in 0..2) pools[it] += betAmount }
+        val pools = MutableList(teamCount) { 0 }
+        betTeam?.let { if (it in 0 until teamCount) pools[it] += betAmount }
         return RoomUiState(
             roomCode = "OFFLINE",
             isGlobal = false,
             arenaSubMode = "rookie",
+            teamCount = teamCount,
             phase = phase,
             arenaMapKey = mapKey,
             weather = weather,
@@ -767,7 +1477,7 @@ class OfflineArenaEngine(context: Context) {
             participants = listOf(RoomParticipant("offline-local", "Offline", true, credits)),
             bets = if (betTeam != null) listOf(RoomBetSummary("offline-local", "Offline", betTeam!!, betAmount)) else emptyList(),
             carPools = pools,
-            squadsMeta = DEFAULT_SQUADS,
+            squadsMeta = squadsForTeamCount(teamCount),
             arenaMap = currentMap,
             lastFinish = lastFinish
         )
@@ -793,15 +1503,15 @@ class OfflineArenaEngine(context: Context) {
                 helmet = 50,
                 maxHelmet = 50,
                 stamina = 100,
-                suppression = 0,
+                suppression = s.suppression.toInt(),
                 bleedRate = 0f,
                 alive = s.alive,
                 firing = s.firingTimer > 0f,
                 meleeing = false,
                 healing = s.healTimer > 0f,
-                inCover = false,
-                aiming = s.firingTimer > 0f,
-                crouching = false,
+                inCover = s.inCover,
+                aiming = s.aiming,
+                crouching = s.crouching,
                 reloading = s.reloadTimer > 0f,
                 stunned = false,
                 downed = false,
@@ -819,9 +1529,9 @@ class OfflineArenaEngine(context: Context) {
                 kills = s.kills,
                 streak = s.streak,
                 damageDealt = s.damageDealt,
-                aiState = if (s.juggernautTimer > 0f) "push" else "engage",
-                tacticalAction = "none",
-                opticKind = "holo",
+                aiState = if (s.juggernautTimer > 0f) "push" else s.aiState,
+                tacticalAction = s.tacticalAction,
+                opticKind = s.opticKind,
                 juggernaut = s.juggernautTimer > 0f
             )
         }
@@ -835,6 +1545,7 @@ class OfflineArenaEngine(context: Context) {
             deployables = deployables.map { DeployableSnap(it.id, it.team, it.kind, it.x, it.y, it.angle, it.activeTimer > 0f || it.kind == "claymore_mine") },
             airstrikes = strikes.map { AirstrikeSnap(it.id, it.team, it.startX, it.startY, it.endX, it.endY, it.radius, it.phase, 1f - (it.timer / 1.6f).coerceIn(0f, 1f), it.kind) },
             fireZones = fireZones.map { FireZoneSnap(it.id, it.x, it.y, it.radius, it.ttl, it.team) },
+            doors = doors.map { DoorSnap(it.id, it.openAngle, it.state, it.hp) },
             events = drained,
             zoneRadius = zoneRadius,
             elapsedMs = (elapsedSec * 1000L).toLong(),
@@ -843,25 +1554,158 @@ class OfflineArenaEngine(context: Context) {
     }
 
     private fun buildMap(key: String, mapSeed: Int): ArenaMapInfo {
-        val obstacles = listOf(
-            ArenaObstacle(1, 520f, 320f, 160f, 34f, "wall", "concrete", 64f),
-            ArenaObstacle(2, 920f, 320f, 160f, 34f, "wall", "concrete", 64f),
-            ArenaObstacle(3, 520f, 646f, 160f, 34f, "wall", "concrete", 64f),
-            ArenaObstacle(4, 920f, 646f, 160f, 34f, "wall", "concrete", 64f),
-            ArenaObstacle(5, 750f, 450f, 100f, 100f, "pillar", "steel", 72f),
-            ArenaObstacle(6, 360f, 460f, 64f, 80f, "crate", "wood", 40f),
-            ArenaObstacle(7, 1176f, 460f, 64f, 80f, "crate", "wood", 40f)
-        )
+        val obs = mutableListOf<ArenaObstacle>()
+        fun addOb(x: Float, y: Float, w: Float, h: Float, kind: String, material: String = "concrete", z: Float = 0f) {
+            obs.add(ArenaObstacle(obs.size + 1, x, y, w, h, kind, material, z))
+        }
+        val elevs = mutableListOf<ElevationZone>()
+        val roofs = mutableListOf<RoofZone>()
+        val doors = mutableListOf<ArenaDoorDef>()
+
+        when (key) {
+            "bunker" -> {
+                elevs += ElevationZone(1, 685f, 410f, 230f, 180f, 18f, "platform")
+                elevs += ElevationZone(2, 135f, 375f, 175f, 255f, 28f, "bunker_roof")
+                elevs += ElevationZone(3, 1290f, 375f, 175f, 255f, 28f, "bunker_roof")
+                elevs += ElevationZone(4, 690f, 130f, 220f, 115f, 16f, "bunker_roof")
+                addOb(645f, 375f, 105f, 28f, "wall", "concrete", 18f)
+                addOb(850f, 375f, 105f, 28f, "wall", "concrete", 18f)
+                addOb(645f, 597f, 105f, 28f, "wall", "concrete", 18f)
+                addOb(850f, 597f, 105f, 28f, "wall", "concrete", 18f)
+                addOb(645f, 403f, 28f, 58f, "wall", "concrete", 18f)
+                addOb(645f, 539f, 28f, 58f, "wall", "concrete", 18f)
+                addOb(927f, 403f, 28f, 58f, "wall", "concrete", 18f)
+                addOb(927f, 539f, 28f, 58f, "wall", "concrete", 18f)
+                addOb(766f, 468f, 68f, 64f, "pillar", "metal", 18f)
+                addOb(675f, 110f, 85f, 26f, "wall", "concrete", 16f)
+                addOb(840f, 110f, 85f, 26f, "wall", "concrete", 16f)
+                addOb(720f, 222f, 160f, 24f, "cover", "sandbag", 16f)
+                addOb(282f, 408f, 26f, 184f, "cover", "sandbag", 28f)
+                addOb(1292f, 408f, 26f, 184f, "cover", "sandbag", 28f)
+                addOb(420f, 242f, 122f, 28f, "cover", "sandbag")
+                addOb(1058f, 242f, 122f, 28f, "cover", "sandbag")
+                addOb(505f, 540f, 66f, 66f, "pillar", "concrete")
+                addOb(1029f, 540f, 66f, 66f, "pillar", "concrete")
+                addOb(595f, 705f, 125f, 28f, "cover", "sandbag")
+                addOb(880f, 705f, 125f, 28f, "cover", "sandbag")
+                addOb(560f, 312f, 26f, 26f, "barrel", "metal")
+                addOb(1014f, 312f, 26f, 26f, "barrel", "metal")
+                addOb(784f, 298f, 32f, 32f, "crate", "wood")
+                addOb(784f, 668f, 32f, 32f, "crate", "wood")
+                roofs += RoofZone(1, 645f, 375f, 310f, 250f, "concrete")
+                roofs += RoofZone(2, 675f, 110f, 250f, 136f, "concrete")
+                doors += ArenaDoorDef(1, 750f, 389f, 100f, 0f, 1, "metal", "closed", 0f)
+                doors += ArenaDoorDef(2, 750f, 611f, 100f, 0f, -1, "metal", "closed", 0f)
+            }
+            "ruins" -> {
+                elevs += ElevationZone(1, 340f, 155f, 225f, 138f, 30f, "ruin_ledge")
+                elevs += ElevationZone(2, 1035f, 155f, 225f, 138f, 30f, "ruin_ledge")
+                elevs += ElevationZone(3, 680f, 635f, 240f, 125f, 24f, "ruin_ledge")
+                elevs += ElevationZone(4, 565f, 385f, 470f, 195f, 14f, "platform")
+                addOb(388f, 262f, 130f, 26f, "cover", "stone", 30f)
+                addOb(1082f, 262f, 130f, 26f, "cover", "stone", 30f)
+                addOb(725f, 642f, 150f, 26f, "cover", "stone", 24f)
+                addOb(545f, 365f, 30f, 128f, "wall", "stone", 14f)
+                addOb(1025f, 365f, 30f, 128f, "wall", "stone", 14f)
+                addOb(615f, 355f, 120f, 28f, "wall", "stone", 14f)
+                addOb(865f, 355f, 120f, 28f, "wall", "stone", 14f)
+                addOb(742f, 452f, 116f, 36f, "cover", "stone", 14f)
+                addOb(635f, 445f, 54f, 54f, "pillar", "stone", 14f)
+                addOb(911f, 445f, 54f, 54f, "pillar", "stone", 14f)
+                addOb(245f, 420f, 72f, 72f, "pillar", "stone")
+                addOb(1283f, 420f, 72f, 72f, "pillar", "stone")
+                addOb(215f, 675f, 118f, 30f, "wall", "stone")
+                addOb(1267f, 675f, 118f, 30f, "wall", "stone")
+                addOb(495f, 332f, 26f, 26f, "barrel", "metal")
+                addOb(1079f, 332f, 26f, 26f, "barrel", "metal")
+                addOb(392f, 395f, 32f, 32f, "crate", "wood")
+                addOb(1176f, 395f, 32f, 32f, "crate", "wood")
+                roofs += RoofZone(1, 545f, 355f, 510f, 248f, "stone")
+                doors += ArenaDoorDef(1, 560f, 493f, 84f, (PI / 2).toFloat(), 1, "wood", "closed", 0f)
+                doors += ArenaDoorDef(2, 1040f, 493f, 84f, (PI / 2).toFloat(), -1, "wood", "closed", 0f)
+            }
+            "compound" -> {
+                elevs += ElevationZone(1, 135f, 340f, 118f, 300f, 34f, "catwalk")
+                elevs += ElevationZone(2, 1347f, 340f, 118f, 300f, 34f, "catwalk")
+                elevs += ElevationZone(3, 680f, 115f, 240f, 110f, 22f, "platform")
+                elevs += ElevationZone(4, 635f, 385f, 330f, 230f, 12f, "platform")
+                addOb(615f, 365f, 135f, 28f, "wall", "concrete", 12f)
+                addOb(850f, 365f, 135f, 28f, "wall", "concrete", 12f)
+                addOb(615f, 607f, 135f, 28f, "wall", "concrete", 12f)
+                addOb(850f, 607f, 135f, 28f, "wall", "concrete", 12f)
+                addOb(745f, 472f, 110f, 56f, "cover", "metal", 12f)
+                addOb(335f, 270f, 170f, 28f, "wall", "concrete")
+                addOb(335f, 475f, 170f, 28f, "wall", "concrete")
+                addOb(1095f, 270f, 170f, 28f, "wall", "concrete")
+                addOb(1095f, 475f, 170f, 28f, "wall", "concrete")
+                addOb(225f, 420f, 24f, 136f, "cover", "metal", 34f)
+                addOb(1351f, 420f, 24f, 136f, "cover", "metal", 34f)
+                addOb(420f, 650f, 130f, 30f, "cover", "sandbag")
+                addOb(1050f, 650f, 130f, 30f, "cover", "sandbag")
+                addOb(558f, 312f, 26f, 26f, "barrel", "metal")
+                addOb(1016f, 312f, 26f, 26f, "barrel", "metal")
+                addOb(405f, 368f, 32f, 32f, "crate", "wood")
+                addOb(1163f, 368f, 32f, 32f, "crate", "wood")
+                roofs += RoofZone(1, 615f, 365f, 370f, 270f, "metal")
+                roofs += RoofZone(2, 335f, 270f, 170f, 233f, "concrete")
+                roofs += RoofZone(3, 1095f, 270f, 170f, 233f, "concrete")
+                doors += ArenaDoorDef(1, 750f, 379f, 100f, 0f, 1, "metal", "closed", 0f)
+                doors += ArenaDoorDef(2, 750f, 621f, 100f, 0f, -1, "metal", "closed", 0f)
+            }
+            "nexus" -> {
+                elevs += ElevationZone(1, 670f, 390f, 260f, 220f, 28f, "core_dais")
+                elevs += ElevationZone(2, 265f, 420f, 150f, 160f, 24f, "catwalk")
+                elevs += ElevationZone(3, 1185f, 420f, 150f, 160f, 24f, "catwalk")
+                elevs += ElevationZone(4, 700f, 135f, 200f, 100f, 20f, "catwalk")
+                elevs += ElevationZone(5, 700f, 660f, 200f, 92f, 18f, "catwalk")
+                addOb(695f, 310f, 210f, 28f, "wall", "metal")
+                addOb(695f, 662f, 210f, 28f, "wall", "metal")
+                addOb(560f, 385f, 30f, 230f, "wall", "metal")
+                addOb(1010f, 385f, 30f, 230f, "wall", "metal")
+                addOb(765f, 455f, 70f, 90f, "pillar", "metal", 28f)
+                addOb(385f, 205f, 118f, 28f, "cover", "metal")
+                addOb(1097f, 205f, 118f, 28f, "cover", "metal")
+                addOb(465f, 735f, 130f, 28f, "cover", "metal")
+                addOb(1005f, 735f, 130f, 28f, "cover", "metal")
+                addOb(175f, 340f, 66f, 66f, "pillar", "metal")
+                addOb(1359f, 340f, 66f, 66f, "pillar", "metal")
+                addOb(618f, 336f, 26f, 26f, "barrel", "metal")
+                addOb(956f, 336f, 26f, 26f, "barrel", "metal")
+                addOb(468f, 484f, 32f, 32f, "crate", "metal")
+                addOb(1100f, 484f, 32f, 32f, "crate", "metal")
+                roofs += RoofZone(1, 560f, 310f, 480f, 380f, "metal")
+                doors += ArenaDoorDef(1, 575f, 324f, 120f, 0f, 1, "metal", "closed", 0f)
+                doors += ArenaDoorDef(2, 905f, 324f, 120f, 0f, 1, "metal", "closed", 0f)
+            }
+            else -> {
+                val pRng = Random(mapSeed)
+                elevs += ElevationZone(1, 680f, 395f, 240f, 210f, 22f, "platform")
+                addOb(760f, 460f, 80f, 80f, "pillar", "concrete", 22f)
+                addOb(635f, 360f, 90f, 28f, "wall", "concrete")
+                addOb(875f, 360f, 90f, 28f, "wall", "concrete")
+                addOb(635f, 612f, 90f, 28f, "wall", "concrete")
+                addOb(875f, 612f, 90f, 28f, "wall", "concrete")
+                repeat(8) {
+                    val x = (220f + pRng.nextFloat() * 380f)
+                    val y = (165f + pRng.nextFloat() * 640f)
+                    val k = when (pRng.nextInt(4)) { 0 -> "crate"; 1 -> "barrel"; 2 -> "cover"; else -> "pillar" }
+                    val w = if (k == "barrel") 26f else if (k == "crate") 32f else if (k == "cover") 96f else 62f
+                    val h = if (k == "barrel") 26f else if (k == "crate") 32f else if (k == "cover") 28f else 62f
+                    addOb(x, y, w, h, k, if (k == "cover") "sandbag" else "concrete")
+                    addOb(mapW - x - w, y, w, h, k, if (k == "cover") "sandbag" else "concrete")
+                }
+            }
+        }
         return ArenaMapInfo(
             key = key,
             name = mapNameEs(key),
             seed = mapSeed,
             width = mapW,
             height = mapH,
-            obstacles = obstacles,
-            elevationZones = emptyList(),
-            roofZones = emptyList(),
-            doors = emptyList()
+            obstacles = obs,
+            elevationZones = elevs,
+            roofZones = roofs,
+            doors = doors
         )
     }
 }

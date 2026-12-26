@@ -92,6 +92,7 @@ export class ArenaNavGrid {
   private readonly cellRamp: Uint8Array;
   private readonly wallPenalty: Float32Array;
   private readonly dangerCost: Float32Array;
+  private readonly influenceHeat: Float32Array;
   private readonly gScore: Float32Array;
   private readonly fScore: Float32Array;
   private readonly cameFrom: Int32Array;
@@ -119,6 +120,7 @@ export class ArenaNavGrid {
     this.cellRamp = new Uint8Array(total);
     this.wallPenalty = new Float32Array(total);
     this.dangerCost = new Float32Array(total);
+    this.influenceHeat = new Float32Array(total);
     this.gScore = new Float32Array(total);
     this.fScore = new Float32Array(total);
     this.cameFrom = new Int32Array(total);
@@ -201,6 +203,51 @@ export class ArenaNavGrid {
 
   public clearHazards(): void {
     this.dangerCost.fill(0);
+  }
+
+  public clearInfluence(): void {
+    this.influenceHeat.fill(0);
+  }
+
+  public decayInfluence(dt: number): void {
+    const decay = Math.exp(-0.22 * dt);
+    for (let i = 0; i < this.influenceHeat.length; i++) {
+      const v = this.influenceHeat[i] * decay;
+      this.influenceHeat[i] = v < 0.01 ? 0 : v;
+    }
+  }
+
+  public stampInfluence(x: number, y: number, radius: number, amount: number): void {
+    const minC = Math.max(0, Math.floor((x - radius) / this.cellSize));
+    const maxC = Math.min(this.cols - 1, Math.floor((x + radius) / this.cellSize));
+    const minR = Math.max(0, Math.floor((y - radius) / this.cellSize));
+    const maxR = Math.min(this.rows - 1, Math.floor((y + radius) / this.cellSize));
+    const rSq = radius * radius;
+    for (let r = minR; r <= maxR; r++) {
+      const cy = (r + 0.5) * this.cellSize;
+      for (let c = minC; c <= maxC; c++) {
+        const cx = (c + 0.5) * this.cellSize;
+        const dSq = (cx - x) * (cx - x) + (cy - y) * (cy - y);
+        if (dSq <= rSq) {
+          const falloff = 1 - Math.sqrt(dSq) / Math.max(1, radius);
+          const idx = r * this.cols + c;
+          this.influenceHeat[idx] = Math.min(12, this.influenceHeat[idx] + amount * (0.35 + 0.65 * falloff));
+        }
+      }
+    }
+  }
+
+  public getInfluenceAt(x: number, y: number): number {
+    const cell = this.worldToCell(x, y);
+    return this.influenceHeat[cell.r * this.cols + cell.c];
+  }
+
+  public applyInfluenceToHazards(weightScale = 0.45): void {
+    for (let i = 0; i < this.dangerCost.length; i++) {
+      if (this.influenceHeat[i] > 0.05) {
+        this.dangerCost[i] += this.influenceHeat[i] * weightScale;
+      }
+    }
   }
 
   public addHazard(hz: HazardZone): void {
@@ -443,7 +490,8 @@ export class ArenaNavGrid {
         const hazard = avoidHazards ? this.dangerCost[nIdx] : 0;
         const tentativeG = curG + stepCost + this.wallPenalty[nIdx] + hazard;
 
-        if (this.stamp[nIdx] !== rid || tentativeG < this.gScore[nIdx]) {
+        const isNewVisit = this.stamp[nIdx] !== rid;
+        if (isNewVisit || tentativeG < this.gScore[nIdx]) {
           this.stamp[nIdx] = rid;
           this.closed[nIdx] = 0;
           this.cameFrom[nIdx] = cur;
@@ -454,7 +502,7 @@ export class ArenaNavGrid {
             closestH = h;
             closestIdx = nIdx;
           }
-          if (this.inOpen[nIdx] !== 1) {
+          if (isNewVisit || this.inOpen[nIdx] !== 1) {
             this.inOpen[nIdx] = 1;
             heapPush(nIdx);
           }
@@ -575,6 +623,7 @@ export class ArenaNavGrid {
         const distMove = Math.hypot(px - sx, py - sy);
         const distThreat = Math.hypot(px - threatX, py - threatY);
         const hazard = this.dangerCost[cell.r * this.cols + cell.c];
+        const heat = this.influenceHeat[cell.r * this.cols + cell.c];
         const barrelPenalty = this.nearUnexplodedBarrel(px, py);
         const elevBonus = (preferElevation ? 1.8 : 0.7) * this.cellElevation[cell.r * this.cols + cell.c];
 
@@ -585,6 +634,7 @@ export class ArenaNavGrid {
           Math.min(90, distThreat * 0.22) -
           distMove * 0.62 -
           hazard * 85 -
+          heat * 18 -
           barrelPenalty;
 
         if (score > bestScore) {
@@ -598,7 +648,49 @@ export class ArenaNavGrid {
   }
 
   /**
-   * Calcula un punto de flanqueo lateral buscando rutas alternativas libres de peligros.
+   * Encuentra la posición elevada más táctica cercana (rampas o azoteas) con baja exposición de peligro.
+   */
+  public findBestHighGround(
+    sx: number,
+    sy: number,
+    threatX: number,
+    threatY: number,
+    maxSearchDist = 360
+  ): Vec2 | null {
+    const zones = this.map.elevationZones;
+    if (!zones || zones.length === 0) return null;
+    let best: Vec2 | null = null;
+    let bestScore = -INF;
+
+    for (let i = 0; i < zones.length; i++) {
+      const z = zones[i];
+      const zx = z.x + z.w * 0.5;
+      const zy = z.y + z.h * 0.5;
+      const dSelf = Math.hypot(zx - sx, zy - sy);
+      if (dSelf > maxSearchDist) continue;
+
+      const cell = this.worldToCell(zx, zy);
+      const valid = this.findNearestWalkable(cell.c, cell.r);
+      if (!valid) continue;
+      const pt = this.cellToWorld(valid.c, valid.r);
+      const idx = valid.r * this.cols + valid.c;
+      const distThreat = Math.hypot(pt.x - threatX, pt.y - threatY);
+      const score =
+        z.elevation * 3.2 -
+        dSelf * 0.35 +
+        Math.min(90, distThreat * 0.16) -
+        this.dangerCost[idx] * 55 -
+        this.influenceHeat[idx] * 14;
+      if (score > bestScore) {
+        bestScore = score;
+        best = { x: Math.round(pt.x), y: Math.round(pt.y) };
+      }
+    }
+    return best;
+  }
+
+  /**
+   * Calcula un punto de flanqueo lateral buscando rutas alternativas libres de peligros e influencia térmica.
    */
   public findFlankPoint(
     sx: number,
@@ -616,12 +708,12 @@ export class ArenaNavGrid {
     const px = -uy * flankSide;
     const py = ux * flankSide;
 
-    const lateralScales = [1.0, 1.35, 0.7];
+    const lateralScales = [0.95, 0.7, 0.45, -0.85];
     let bestPt: Vec2 | null = null;
     let bestScore = -INF;
 
     for (let i = 0; i < lateralScales.length; i++) {
-      const lat = Math.min(270, Math.max(115, dist * 0.45)) * lateralScales[i];
+      const lat = Math.min(220, Math.max(95, dist * 0.36)) * lateralScales[i];
       const rawX = targetX - ux * (desiredDist * 0.55) + px * lat;
       const rawY = targetY - uy * (desiredDist * 0.55) + py * lat;
       const clampedX = Math.max(46, Math.min(this.width - 46, rawX));
@@ -631,7 +723,13 @@ export class ArenaNavGrid {
       if (!valid) continue;
       const pt = this.cellToWorld(valid.c, valid.r);
       const nIdx = valid.r * this.cols + valid.c;
-      const score = 100 - this.dangerCost[nIdx] * 60 + this.cellElevation[nIdx] * 0.5;
+      const moveD = Math.hypot(pt.x - sx, pt.y - sy);
+      const score =
+        100 -
+        moveD * 0.035 -
+        this.dangerCost[nIdx] * 55 -
+        this.influenceHeat[nIdx] * 22 +
+        this.cellElevation[nIdx] * 0.55;
       if (score > bestScore) {
         bestScore = score;
         bestPt = pt;

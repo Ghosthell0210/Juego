@@ -16,6 +16,8 @@ import {
   SmokeCloudSnapshot,
   SoldierSnapshot,
   SquadMeta,
+  WEAPON_CATALOG,
+  WeaponClass,
   WeatherMode,
 } from '../../shared/types.ts';
 import { soundManager } from '../lib/soundManager.ts';
@@ -1218,52 +1220,82 @@ function drawDetailedSoldier(
     ctx.stroke();
   }
 
-  // Arma detallada realista específica por rol (acero pavonado / polímero oscuro)
+  // Arma detallada realista específica por categoría (10 clases)
   ctx.save();
   ctx.translate(0, 2.4);
-  if (s.role === 'sniper') {
-    // Rifle largo de precisión con mira telescópica y freno de boca
+  const wSpec = s.weaponId ? WEAPON_CATALOG[s.weaponId] : undefined;
+  const wClass: WeaponClass =
+    wSpec?.weaponClass ??
+    (s.role === 'sniper' ? 'sniper' : s.role === 'cqb' ? 'smg' : s.role === 'medic' ? 'carbine' : 'rifle');
+  let muzX = 24;
+  if (wClass === 'sniper' || wClass === 'dmr') {
+    const len = wClass === 'sniper' ? 30 : 26;
     ctx.fillStyle = '#0F141B';
-    ctx.fillRect(-1, -1.9, 30, 3.6);
+    ctx.fillRect(-1, -1.9, len, 3.6);
     ctx.fillStyle = '#2B333E';
     ctx.fillRect(4, -2.7, 10, 5.4);
     ctx.fillStyle = '#64707D';
-    ctx.fillRect(26, -1.5, 4.5, 3);
+    ctx.fillRect(len - 4, -1.5, 4.5, 3);
     ctx.fillStyle = '#1E293B';
-    ctx.fillRect(7, -3.3, 6, 1.4);
-  } else if (s.role === 'cqb') {
-    // Subfusil pesado + supresor mate
+    ctx.fillRect(7, -3.4, 6, 1.5);
+    muzX = len + 1;
+  } else if (wClass === 'lmg') {
     ctx.fillStyle = '#0F141B';
-    ctx.fillRect(1, -2.2, 18, 4.4);
-    ctx.fillStyle = '#1E2530';
-    ctx.fillRect(12, -1.6, 5.5, 3.2);
-    ctx.fillStyle = '#2E3642';
-    ctx.fillRect(7, 1.5, 4.5, 2.8);
-  } else if (s.role === 'medic') {
-    // PDW compacta FDE/polímero
-    ctx.fillStyle = '#1C222B';
-    ctx.fillRect(1, -1.8, 18, 3.6);
+    ctx.fillRect(0, -2.4, 27, 4.8);
     ctx.fillStyle = '#6E5F47';
-    ctx.fillRect(8, -1.4, 5, 2.8);
-  } else {
-    // Carabina de asalto M4A1 con guardamanos y bocacha
-    ctx.fillStyle = '#11161E';
-    ctx.fillRect(1, -1.9, 23, 3.8);
-    ctx.fillStyle = '#2C3440';
-    ctx.fillRect(5, -2.5, 7, 5.0);
+    ctx.fillRect(6, 1.8, 7.5, 4.6); // caja de munición lateral/inferior
     ctx.fillStyle = '#4B5563';
-    ctx.fillRect(18, -1.3, 4.5, 2.6);
+    ctx.fillRect(21, -1.7, 6, 3.4);
+    muzX = 28;
+  } else if (wClass === 'launcher') {
+    ctx.fillStyle = '#11161E';
+    ctx.fillRect(1, -2.4, 21, 4.8);
+    ctx.fillStyle = '#334155';
+    ctx.beginPath();
+    ctx.arc(8, 0, 4.5, 0, Math.PI * 2); // tambor giratorio 40mm
+    ctx.fill();
+    ctx.fillStyle = '#F59E0B';
+    ctx.fillRect(17, -1.9, 4.5, 3.8);
+    muzX = 22.5;
+  } else if (wClass === 'shotgun') {
+    ctx.fillStyle = '#0F141B';
+    ctx.fillRect(1, -2.2, 23, 4.4);
+    ctx.fillStyle = '#374151';
+    ctx.fillRect(11, -2.5, 7, 5.0);
+    muzX = 24.5;
+  } else if (wClass === 'pistol') {
+    ctx.fillStyle = '#1E293B';
+    ctx.fillRect(4, -1.4, 12, 2.8);
+    ctx.fillStyle = '#475569';
+    ctx.fillRect(12, -1.1, 4.5, 2.2);
+    muzX = 17;
+  } else if (wClass === 'smg') {
+    ctx.fillStyle = '#0F141B';
+    ctx.fillRect(1, -2.1, 18, 4.2);
+    ctx.fillStyle = '#1E2530';
+    ctx.fillRect(12, -1.5, 5.5, 3.0);
+    ctx.fillStyle = '#2E3642';
+    ctx.fillRect(7, 1.4, 4.5, 2.6);
+    muzX = 19.5;
+  } else {
+    const rLen = wClass === 'battle_rifle' ? 25 : wClass === 'carbine' ? 21 : 23;
+    ctx.fillStyle = '#11161E';
+    ctx.fillRect(1, -1.9, rLen, 3.8);
+    ctx.fillStyle = wClass === 'battle_rifle' || wClass === 'carbine' ? '#6E5F47' : '#2C3440';
+    ctx.fillRect(5, -2.4, 7, 4.8);
+    ctx.fillStyle = '#4B5563';
+    ctx.fillRect(rLen - 5, -1.3, 4.5, 2.6);
+    muzX = rLen + 1;
   }
 
   // Fogonazo de pólvora al disparar
   if (s.alive && s.firing) {
-    const muzX = s.role === 'sniper' ? 31 : s.role === 'cqb' ? 19.5 : 24;
-    ctx.fillStyle = 'rgba(255, 196, 86, 0.92)';
+    ctx.fillStyle = wClass === 'launcher' ? 'rgba(255, 160, 48, 0.95)' : 'rgba(255, 196, 86, 0.92)';
     ctx.beginPath();
     ctx.moveTo(muzX, 0);
-    ctx.lineTo(muzX + 12, -4.5);
+    ctx.lineTo(muzX + (wClass === 'launcher' || wClass === 'sniper' ? 14 : 11), -4.5);
     ctx.lineTo(muzX + 8.5, 0);
-    ctx.lineTo(muzX + 12, 4.5);
+    ctx.lineTo(muzX + (wClass === 'launcher' || wClass === 'sniper' ? 14 : 11), 4.5);
     ctx.closePath();
     ctx.fill();
   }
@@ -1667,28 +1699,29 @@ export const ArenaCanvas: React.FC<ArenaCanvasProps> = ({
             });
           }
 
-          if (ev.kind === 'explosion') {
+          if (ev.kind === 'explosion' || ev.kind === 'claymore_trip') {
             decalsRef.current.push({
               x: ev.x,
               y: ev.y,
-              radius: Math.max(24, ev.radius * 0.52),
-              alpha: 0.9,
+              radius: Math.max(28, ev.radius * 0.58),
+              alpha: 0.94,
             });
             if (decalsRef.current.length > 28) {
               decalsRef.current.shift();
             }
-            for (let p = 0; p < 20; p++) {
-              const ang = Math.random() * Math.PI * 2;
-              const spd = 65 + Math.random() * 200;
+            for (let p = 0; p < 32; p++) {
+              const ang = (p / 32) * Math.PI * 2 + (Math.random() - 0.5) * 0.35;
+              const isSmoke = p % 3 === 0;
+              const spd = isSmoke ? 32 + Math.random() * 88 : 95 + Math.random() * 240;
               particlesRef.current.push({
                 x: ev.x,
                 y: ev.y,
                 vx: Math.cos(ang) * spd,
                 vy: Math.sin(ang) * spd,
                 life: 0,
-                maxLife: 24 + Math.random() * 12,
-                size: 3 + Math.random() * 4.5,
-                rgb: p % 3 === 0 ? '148, 163, 184' : p % 2 === 0 ? '251, 146, 60' : '253, 224, 71',
+                maxLife: isSmoke ? 32 + Math.random() * 14 : 18 + Math.random() * 12,
+                size: isSmoke ? 6 + Math.random() * 6 : 2.5 + Math.random() * 3.8,
+                rgb: isSmoke ? '71, 85, 105' : p % 2 === 0 ? '251, 146, 60' : '254, 240, 138',
               });
             }
           } else if (ev.kind === 'flash') {
@@ -1841,14 +1874,52 @@ export const ArenaCanvas: React.FC<ArenaCanvasProps> = ({
         const prog = pulse.life / pulse.maxLife;
         const alpha = 1 - prog;
         ctx.save();
-        if (pulse.kind === 'explosion') {
-          const r = pulse.maxRadius * (0.25 + prog * 0.85);
-          ctx.fillStyle = `rgba(251, 146, 60, ${(alpha * 0.35).toFixed(2)})`;
-          ctx.strokeStyle = `rgba(253, 224, 71, ${(alpha * 0.85).toFixed(2)})`;
-          ctx.lineWidth = 3;
+        if (pulse.kind === 'explosion' || pulse.kind === 'claymore_trip') {
+          const r = pulse.maxRadius * (0.24 + prog * 0.92);
+          const fireGrad = ctx.createRadialGradient(pulse.x, pulse.y, r * 0.08, pulse.x, pulse.y, r);
+          fireGrad.addColorStop(0, `rgba(255, 251, 235, ${(alpha * 0.92).toFixed(2)})`);
+          fireGrad.addColorStop(0.32, `rgba(251, 191, 36, ${(alpha * 0.72).toFixed(2)})`);
+          fireGrad.addColorStop(0.68, `rgba(234, 88, 12, ${(alpha * 0.44).toFixed(2)})`);
+          fireGrad.addColorStop(1, 'rgba(153, 27, 27, 0)');
+          ctx.fillStyle = fireGrad;
           ctx.beginPath();
           ctx.arc(pulse.x, pulse.y, r, 0, Math.PI * 2);
           ctx.fill();
+
+          if (prog < 0.34) {
+            const flashAlpha = (1 - prog / 0.34) * 0.95;
+            ctx.fillStyle = `rgba(255, 255, 255, ${flashAlpha.toFixed(2)})`;
+            ctx.beginPath();
+            ctx.arc(pulse.x, pulse.y, r * 0.42, 0, Math.PI * 2);
+            ctx.fill();
+          }
+
+          // Jagged blast corona spikes
+          ctx.fillStyle = `rgba(253, 224, 71, ${(alpha * 0.48).toFixed(2)})`;
+          ctx.beginPath();
+          const spikes = 12;
+          for (let sp = 0; sp < spikes * 2; sp++) {
+            const a = (sp / (spikes * 2)) * Math.PI * 2 + pulse.x * 0.01;
+            const sr = sp % 2 === 0 ? r * 0.84 : r * 0.42;
+            const px = pulse.x + Math.cos(a) * sr;
+            const py = pulse.y + Math.sin(a) * sr;
+            if (sp === 0) ctx.moveTo(px, py);
+            else ctx.lineTo(px, py);
+          }
+          ctx.closePath();
+          ctx.fill();
+
+          // Concentric outer shockwave ring + secondary inner wave
+          ctx.strokeStyle = `rgba(254, 240, 138, ${(alpha * 0.88).toFixed(2)})`;
+          ctx.lineWidth = Math.max(1.2, 3.8 * alpha);
+          ctx.beginPath();
+          ctx.arc(pulse.x, pulse.y, r * 1.08, 0, Math.PI * 2);
+          ctx.stroke();
+
+          ctx.strokeStyle = `rgba(251, 146, 60, ${(alpha * 0.65).toFixed(2)})`;
+          ctx.lineWidth = 2;
+          ctx.beginPath();
+          ctx.arc(pulse.x, pulse.y, r * 0.72, 0, Math.PI * 2);
           ctx.stroke();
         } else if (pulse.kind === 'flash') {
           const r = pulse.maxRadius * (0.18 + prog * 0.9);
@@ -1922,11 +1993,10 @@ export const ArenaCanvas: React.FC<ArenaCanvasProps> = ({
           pulse.kind === 'streak_claymore' ||
           pulse.kind === 'streak_juggernaut' ||
           pulse.kind === 'streak_reinforce' ||
-          pulse.kind === 'trophy_intercept' ||
-          pulse.kind === 'claymore_trip'
+          pulse.kind === 'trophy_intercept'
         ) {
           ctx.strokeStyle =
-            pulse.kind === 'streak_airstrike' || pulse.kind === 'streak_kamikaze' || pulse.kind === 'claymore_trip'
+            pulse.kind === 'streak_airstrike' || pulse.kind === 'streak_kamikaze'
               ? `rgba(251, 113, 133, ${(alpha * 0.9).toFixed(2)})`
               : pulse.kind === 'streak_napalm' || pulse.kind === 'streak_juggernaut'
               ? `rgba(251, 146, 60, ${(alpha * 0.92).toFixed(2)})`
@@ -2294,6 +2364,27 @@ export const ArenaCanvas: React.FC<ArenaCanvasProps> = ({
         const spd = Math.hypot(p.vx, p.vy) || 1;
         const nx = p.vx / spd;
         const ny = p.vy / spd;
+        if (p.kind === 'rocket') {
+          const ang = Math.atan2(p.vy, p.vx);
+          ctx.save();
+          ctx.translate(p.x, p.y);
+          ctx.rotate(ang);
+          const trailGrad = ctx.createLinearGradient(-28, 0, 0, 0);
+          trailGrad.addColorStop(0, 'rgba(251, 146, 60, 0)');
+          trailGrad.addColorStop(1, 'rgba(253, 224, 71, 0.88)');
+          ctx.strokeStyle = trailGrad;
+          ctx.lineWidth = 4.2;
+          ctx.beginPath();
+          ctx.moveTo(-28, 0);
+          ctx.lineTo(0, 0);
+          ctx.stroke();
+          ctx.fillStyle = '#F59E0B';
+          ctx.beginPath();
+          ctx.roundRect(-4, -2.6, 9, 5.2, 2);
+          ctx.fill();
+          ctx.restore();
+          continue;
+        }
         const tailLen = p.kind === 'sniper' ? 34 : p.kind === 'drone' ? 16 : 18;
         const tx = p.x - nx * tailLen;
         const ty = p.y - ny * tailLen;

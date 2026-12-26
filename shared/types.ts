@@ -104,6 +104,7 @@ export interface ArenaMapData {
   doors?: ArenaDoor[];
   roofZones?: RoofZone[];
   teamSpawns: Vec2[][];
+  teamCount?: number;
 }
 
 export interface SquadMeta {
@@ -112,7 +113,7 @@ export interface SquadMeta {
   name: string;
   color: string;
   accent: string;
-  shape: 'diamond' | 'triangle' | 'hexagon';
+  shape: 'diamond' | 'triangle' | 'hexagon' | 'square' | 'star' | 'pentagon';
 }
 
 export type GrenadeKind = 'frag' | 'emp' | 'smoke' | 'flashbang';
@@ -142,6 +143,31 @@ export type StreakKind =
   | 'juggernaut'
   | 'reinforcement';
 
+export type WeaponClass =
+  | 'carbine'
+  | 'rifle'
+  | 'battle_rifle'
+  | 'lmg'
+  | 'dmr'
+  | 'sniper'
+  | 'shotgun'
+  | 'smg'
+  | 'pistol'
+  | 'launcher';
+
+export const WEAPON_CLASS_LABELS: Record<WeaponClass, string> = {
+  carbine: 'Carabina',
+  rifle: 'Fusil de asalto',
+  battle_rifle: 'Fusil de combate',
+  lmg: 'Ametralladora ligera',
+  dmr: 'Tirador DMR',
+  sniper: 'Francotirador',
+  shotgun: 'Escopeta',
+  smg: 'Subfusil',
+  pistol: 'Pistola',
+  launcher: 'Lanzagranadas',
+};
+
 export type WeaponId =
   | 'mk18'
   | 'scar_h'
@@ -154,7 +180,23 @@ export type WeaponId =
   | 'p90'
   | 'mp5'
   | 'vector'
-  | 'usp45';
+  | 'usp45'
+  | 'm4a1'
+  | 'hk416'
+  | 'g36c'
+  | 'famas'
+  | 'fal'
+  | 'm249'
+  | 'pkm'
+  | 'sr25'
+  | 'vss'
+  | 'barrett'
+  | 'saiga12'
+  | 'aa12'
+  | 'ump45'
+  | 'mp7'
+  | 'deagle'
+  | 'm32';
 
 export type AmmoType = 'fmj' | 'ap' | 'jhp';
 
@@ -163,7 +205,7 @@ export interface WeaponSpec {
   name: string;
   shortName: string;
   role: SoldierRole;
-  weaponClass: 'rifle' | 'sniper' | 'smg' | 'shotgun' | 'pistol';
+  weaponClass: WeaponClass;
   fireCd: number;
   damage: number;
   pellets: number;
@@ -179,6 +221,8 @@ export interface WeaponSpec {
   aimRangeMult: number;
   aimSpeedMult: number;
   preferredDist: number;
+  blastRadius?: number;
+  suppressionBonus?: number;
 }
 
 export interface AmmoSpec {
@@ -277,7 +321,7 @@ export type SoldierAIState =
 
 export interface SoldierSnapshot {
   id: number;
-  team: number; // 0 | 1 | 2
+  team: number; // 0..5
   role: SoldierRole;
   weaponId?: WeaponId;
   ammoType?: AmmoType;
@@ -334,7 +378,7 @@ export interface SoldierSnapshot {
 export interface ProjectileSnapshot {
   id: number;
   team: number;
-  kind: 'bullet' | 'sniper' | 'grenade' | 'drone';
+  kind: 'bullet' | 'sniper' | 'grenade' | 'drone' | 'rocket';
   grenadeType?: GrenadeKind;
   ammoType?: AmmoType;
   weaponId?: WeaponId;
@@ -350,11 +394,16 @@ export interface ProjectileSnapshot {
 }
 
 export type ArenaWeaponKind =
+  | 'carbine'
   | 'rifle'
+  | 'battle_rifle'
+  | 'lmg'
+  | 'dmr'
   | 'sniper'
   | 'smg'
   | 'shotgun'
   | 'pistol'
+  | 'launcher'
   | 'grenade'
   | 'frag'
   | 'emp'
@@ -511,7 +560,7 @@ export interface TrainingReportPayload {
   initialMutationRate: number;
   finalMutationRate: number;
   durationMs: number;
-  squadWins: [number, number, number];
+  squadWins: number[];
   roleStats: RoleEvolutionStat[];
   history: FitnessHistoryPoint[];
   verdict: string;
@@ -525,6 +574,7 @@ export interface RoomSnapshot {
   phase: RoomPhase;
   arenaMapKey: ArenaMapKey;
   arenaSeed: number;
+  teamCount: number;
   weather: WeatherMode;
   simSpeed: SimSpeed;
   showSensorsRoom: boolean;
@@ -574,11 +624,28 @@ export interface PublicTrackRecordSummary {
   achievedAt: string;
 }
 
+export const MIN_TEAM_COUNT = 2;
+export const MAX_TEAM_COUNT = 6;
+export const DEFAULT_TEAM_COUNT = 3;
+
+export function clampTeamCount(value: unknown, fallback = DEFAULT_TEAM_COUNT): number {
+  const num = typeof value === 'number' ? value : Number(value);
+  if (!Number.isFinite(num)) return fallback;
+  return Math.max(MIN_TEAM_COUNT, Math.min(MAX_TEAM_COUNT, Math.round(num)));
+}
+
 export const SQUAD_ROSTER: SquadMeta[] = [
   { index: 0, code: 'A', name: 'Escuadrón Cian', color: '#06B6D4', accent: '#67E8F9', shape: 'diamond' },
   { index: 1, code: 'B', name: 'Escuadrón Ámbar', color: '#F59E0B', accent: '#FDE68A', shape: 'triangle' },
   { index: 2, code: 'C', name: 'Escuadrón Carmesí', color: '#F43F5E', accent: '#FDA4AF', shape: 'hexagon' },
+  { index: 3, code: 'D', name: 'Escuadrón Esmeralda', color: '#10B981', accent: '#6EE7B7', shape: 'square' },
+  { index: 4, code: 'E', name: 'Escuadrón Cobalto', color: '#3B82F6', accent: '#93C5FD', shape: 'star' },
+  { index: 5, code: 'F', name: 'Escuadrón Naranja', color: '#FB923C', accent: '#FDBA74', shape: 'pentagon' },
 ];
+
+export function getSquadsMeta(teamCount = DEFAULT_TEAM_COUNT): SquadMeta[] {
+  return SQUAD_ROSTER.slice(0, clampTeamCount(teamCount));
+}
 
 export const SQUAD_ROLE_PATTERN: SoldierRole[] = ['assault', 'assault', 'sniper', 'medic', 'cqb'];
 
@@ -610,29 +677,95 @@ export const WEAPON_CATALOG: Record<WeaponId, WeaponSpec> = {
     name: 'MK18 5.56',
     shortName: 'MK18',
     role: 'assault',
-    weaponClass: 'rifle',
-    fireCd: 0.28,
-    damage: 20,
+    weaponClass: 'carbine',
+    fireCd: 0.27,
+    damage: 19,
     pellets: 1,
     bulletSpeed: 790,
-    range: 530,
-    spread: 0.068,
-    recoilStep: 0.16,
+    range: 520,
+    spread: 0.066,
+    recoilStep: 0.15,
     penetration: 0.72,
     bleedChance: 0.34,
-    maxAmmo: 28,
-    reloadTime: 1.45,
+    maxAmmo: 30,
+    reloadTime: 1.42,
     aimSpreadMult: 0.34,
     aimRangeMult: 1.22,
+    aimSpeedMult: 0.72,
+    preferredDist: 215,
+  },
+  m4a1: {
+    id: 'm4a1',
+    name: 'M4A1 SOPMOD',
+    shortName: 'M4A1',
+    role: 'assault',
+    weaponClass: 'carbine',
+    fireCd: 0.29,
+    damage: 21,
+    pellets: 1,
+    bulletSpeed: 810,
+    range: 545,
+    spread: 0.062,
+    recoilStep: 0.15,
+    penetration: 0.76,
+    bleedChance: 0.35,
+    maxAmmo: 30,
+    reloadTime: 1.45,
+    aimSpreadMult: 0.32,
+    aimRangeMult: 1.24,
     aimSpeedMult: 0.7,
-    preferredDist: 225,
+    preferredDist: 230,
+  },
+  hk416: {
+    id: 'hk416',
+    name: 'HK416D 5.56',
+    shortName: 'HK416',
+    role: 'assault',
+    weaponClass: 'carbine',
+    fireCd: 0.26,
+    damage: 20,
+    pellets: 1,
+    bulletSpeed: 820,
+    range: 540,
+    spread: 0.06,
+    recoilStep: 0.14,
+    penetration: 0.78,
+    bleedChance: 0.36,
+    maxAmmo: 30,
+    reloadTime: 1.4,
+    aimSpreadMult: 0.31,
+    aimRangeMult: 1.22,
+    aimSpeedMult: 0.71,
+    preferredDist: 220,
+  },
+  g36c: {
+    id: 'g36c',
+    name: 'G36C Compact',
+    shortName: 'G36C',
+    role: 'medic',
+    weaponClass: 'carbine',
+    fireCd: 0.26,
+    damage: 18,
+    pellets: 1,
+    bulletSpeed: 760,
+    range: 480,
+    spread: 0.07,
+    recoilStep: 0.14,
+    penetration: 0.66,
+    bleedChance: 0.3,
+    maxAmmo: 30,
+    reloadTime: 1.38,
+    aimSpreadMult: 0.36,
+    aimRangeMult: 1.2,
+    aimSpeedMult: 0.76,
+    preferredDist: 215,
   },
   scar_h: {
     id: 'scar_h',
     name: 'SCAR-H 7.62',
     shortName: 'SCAR-H',
     role: 'assault',
-    weaponClass: 'rifle',
+    weaponClass: 'battle_rifle',
     fireCd: 0.39,
     damage: 28,
     pellets: 1,
@@ -640,7 +773,7 @@ export const WEAPON_CATALOG: Record<WeaponId, WeaponSpec> = {
     range: 590,
     spread: 0.072,
     recoilStep: 0.23,
-    penetration: 1.05,
+    penetration: 1.06,
     bleedChance: 0.48,
     maxAmmo: 20,
     reloadTime: 1.65,
@@ -648,6 +781,28 @@ export const WEAPON_CATALOG: Record<WeaponId, WeaponSpec> = {
     aimRangeMult: 1.25,
     aimSpeedMult: 0.64,
     preferredDist: 255,
+  },
+  fal: {
+    id: 'fal',
+    name: 'FN FAL 7.62',
+    shortName: 'FN FAL',
+    role: 'assault',
+    weaponClass: 'battle_rifle',
+    fireCd: 0.42,
+    damage: 31,
+    pellets: 1,
+    bulletSpeed: 870,
+    range: 615,
+    spread: 0.076,
+    recoilStep: 0.25,
+    penetration: 1.12,
+    bleedChance: 0.52,
+    maxAmmo: 20,
+    reloadTime: 1.72,
+    aimSpreadMult: 0.28,
+    aimRangeMult: 1.26,
+    aimSpeedMult: 0.62,
+    preferredDist: 265,
   },
   ak103: {
     id: 'ak103',
@@ -659,8 +814,8 @@ export const WEAPON_CATALOG: Record<WeaponId, WeaponSpec> = {
     damage: 24,
     pellets: 1,
     bulletSpeed: 740,
-    range: 510,
-    spread: 0.088,
+    range: 515,
+    spread: 0.086,
     recoilStep: 0.2,
     penetration: 0.88,
     bleedChance: 0.42,
@@ -669,7 +824,141 @@ export const WEAPON_CATALOG: Record<WeaponId, WeaponSpec> = {
     aimSpreadMult: 0.38,
     aimRangeMult: 1.18,
     aimSpeedMult: 0.68,
-    preferredDist: 210,
+    preferredDist: 215,
+  },
+  famas: {
+    id: 'famas',
+    name: 'FAMAS F1 5.56',
+    shortName: 'FAMAS',
+    role: 'assault',
+    weaponClass: 'rifle',
+    fireCd: 0.21,
+    damage: 17,
+    pellets: 1,
+    bulletSpeed: 785,
+    range: 495,
+    spread: 0.082,
+    recoilStep: 0.14,
+    penetration: 0.68,
+    bleedChance: 0.32,
+    maxAmmo: 25,
+    reloadTime: 1.48,
+    aimSpreadMult: 0.36,
+    aimRangeMult: 1.18,
+    aimSpeedMult: 0.72,
+    preferredDist: 195,
+  },
+  m249: {
+    id: 'm249',
+    name: 'M249 SAW 5.56',
+    shortName: 'M249',
+    role: 'assault',
+    weaponClass: 'lmg',
+    fireCd: 0.21,
+    damage: 17,
+    pellets: 1,
+    bulletSpeed: 790,
+    range: 560,
+    spread: 0.105,
+    recoilStep: 0.12,
+    penetration: 0.84,
+    bleedChance: 0.35,
+    maxAmmo: 80,
+    reloadTime: 2.55,
+    aimSpreadMult: 0.4,
+    aimRangeMult: 1.2,
+    aimSpeedMult: 0.54,
+    preferredDist: 245,
+    suppressionBonus: 12,
+  },
+  pkm: {
+    id: 'pkm',
+    name: 'PKM 7.62x54R',
+    shortName: 'PKM',
+    role: 'assault',
+    weaponClass: 'lmg',
+    fireCd: 0.26,
+    damage: 23,
+    pellets: 1,
+    bulletSpeed: 820,
+    range: 590,
+    spread: 0.112,
+    recoilStep: 0.15,
+    penetration: 1.08,
+    bleedChance: 0.46,
+    maxAmmo: 75,
+    reloadTime: 2.7,
+    aimSpreadMult: 0.38,
+    aimRangeMult: 1.22,
+    aimSpeedMult: 0.5,
+    preferredDist: 260,
+    suppressionBonus: 16,
+  },
+  mk14: {
+    id: 'mk14',
+    name: 'MK14 EBR',
+    shortName: 'MK14',
+    role: 'sniper',
+    weaponClass: 'dmr',
+    fireCd: 0.56,
+    damage: 34,
+    pellets: 1,
+    bulletSpeed: 1020,
+    range: 760,
+    spread: 0.032,
+    recoilStep: 0.24,
+    penetration: 1.05,
+    bleedChance: 0.52,
+    maxAmmo: 12,
+    reloadTime: 1.8,
+    aimSpreadMult: 0.2,
+    aimRangeMult: 1.25,
+    aimSpeedMult: 0.56,
+    preferredDist: 350,
+  },
+  sr25: {
+    id: 'sr25',
+    name: 'SR-25 ECC 7.62',
+    shortName: 'SR-25',
+    role: 'sniper',
+    weaponClass: 'dmr',
+    fireCd: 0.62,
+    damage: 38,
+    pellets: 1,
+    bulletSpeed: 1060,
+    range: 790,
+    spread: 0.026,
+    recoilStep: 0.25,
+    penetration: 1.12,
+    bleedChance: 0.54,
+    maxAmmo: 10,
+    reloadTime: 1.85,
+    aimSpreadMult: 0.18,
+    aimRangeMult: 1.26,
+    aimSpeedMult: 0.54,
+    preferredDist: 375,
+  },
+  vss: {
+    id: 'vss',
+    name: 'VSS Vintorez 9x39',
+    shortName: 'VSS',
+    role: 'sniper',
+    weaponClass: 'dmr',
+    fireCd: 0.44,
+    damage: 29,
+    pellets: 1,
+    bulletSpeed: 900,
+    range: 670,
+    spread: 0.036,
+    recoilStep: 0.18,
+    penetration: 1.16,
+    bleedChance: 0.58,
+    maxAmmo: 15,
+    reloadTime: 1.65,
+    aimSpreadMult: 0.22,
+    aimRangeMult: 1.22,
+    aimSpeedMult: 0.62,
+    preferredDist: 320,
   },
   m24: {
     id: 'm24',
@@ -693,28 +982,6 @@ export const WEAPON_CATALOG: Record<WeaponId, WeaponSpec> = {
     aimSpeedMult: 0.48,
     preferredDist: 420,
   },
-  mk14: {
-    id: 'mk14',
-    name: 'MK14 EBR',
-    shortName: 'MK14',
-    role: 'sniper',
-    weaponClass: 'sniper',
-    fireCd: 0.62,
-    damage: 36,
-    pellets: 1,
-    bulletSpeed: 1020,
-    range: 760,
-    spread: 0.032,
-    recoilStep: 0.26,
-    penetration: 1.05,
-    bleedChance: 0.52,
-    maxAmmo: 10,
-    reloadTime: 1.85,
-    aimSpreadMult: 0.2,
-    aimRangeMult: 1.25,
-    aimSpeedMult: 0.55,
-    preferredDist: 360,
-  },
   awm: {
     id: 'awm',
     name: 'AWM .338',
@@ -737,6 +1004,29 @@ export const WEAPON_CATALOG: Record<WeaponId, WeaponSpec> = {
     aimSpeedMult: 0.44,
     preferredDist: 450,
   },
+  barrett: {
+    id: 'barrett',
+    name: 'M82 Barrett .50',
+    shortName: 'M82 .50',
+    role: 'sniper',
+    weaponClass: 'sniper',
+    fireCd: 1.56,
+    damage: 82,
+    pellets: 1,
+    bulletSpeed: 1380,
+    range: 960,
+    spread: 0.016,
+    recoilStep: 0.52,
+    penetration: 1.85,
+    bleedChance: 0.85,
+    maxAmmo: 4,
+    reloadTime: 2.45,
+    aimSpreadMult: 0.12,
+    aimRangeMult: 1.35,
+    aimSpeedMult: 0.4,
+    preferredDist: 470,
+    suppressionBonus: 18,
+  },
   m870: {
     id: 'm870',
     name: 'M870 12G',
@@ -758,6 +1048,50 @@ export const WEAPON_CATALOG: Record<WeaponId, WeaponSpec> = {
     aimRangeMult: 1.12,
     aimSpeedMult: 0.78,
     preferredDist: 85,
+  },
+  saiga12: {
+    id: 'saiga12',
+    name: 'Saiga-12 12G',
+    shortName: 'SAIGA-12',
+    role: 'cqb',
+    weaponClass: 'shotgun',
+    fireCd: 0.46,
+    damage: 9,
+    pellets: 5,
+    bulletSpeed: 630,
+    range: 245,
+    spread: 0.24,
+    recoilStep: 0.24,
+    penetration: 0.3,
+    bleedChance: 0.24,
+    maxAmmo: 10,
+    reloadTime: 1.7,
+    aimSpreadMult: 0.72,
+    aimRangeMult: 1.1,
+    aimSpeedMult: 0.78,
+    preferredDist: 80,
+  },
+  aa12: {
+    id: 'aa12',
+    name: 'AA-12 Auto 12G',
+    shortName: 'AA-12',
+    role: 'cqb',
+    weaponClass: 'shotgun',
+    fireCd: 0.35,
+    damage: 8,
+    pellets: 5,
+    bulletSpeed: 615,
+    range: 235,
+    spread: 0.26,
+    recoilStep: 0.22,
+    penetration: 0.28,
+    bleedChance: 0.22,
+    maxAmmo: 14,
+    reloadTime: 1.95,
+    aimSpreadMult: 0.74,
+    aimRangeMult: 1.08,
+    aimSpeedMult: 0.75,
+    preferredDist: 76,
   },
   mpx: {
     id: 'mpx',
@@ -847,6 +1181,50 @@ export const WEAPON_CATALOG: Record<WeaponId, WeaponSpec> = {
     aimSpeedMult: 0.78,
     preferredDist: 210,
   },
+  ump45: {
+    id: 'ump45',
+    name: 'UMP-45 .45 ACP',
+    shortName: 'UMP-45',
+    role: 'medic',
+    weaponClass: 'smg',
+    fireCd: 0.29,
+    damage: 18,
+    pellets: 1,
+    bulletSpeed: 660,
+    range: 390,
+    spread: 0.085,
+    recoilStep: 0.14,
+    penetration: 0.5,
+    bleedChance: 0.34,
+    maxAmmo: 25,
+    reloadTime: 1.4,
+    aimSpreadMult: 0.42,
+    aimRangeMult: 1.16,
+    aimSpeedMult: 0.76,
+    preferredDist: 225,
+  },
+  mp7: {
+    id: 'mp7',
+    name: 'MP7A2 4.6 PDW',
+    shortName: 'MP7',
+    role: 'medic',
+    weaponClass: 'smg',
+    fireCd: 0.17,
+    damage: 12,
+    pellets: 1,
+    bulletSpeed: 745,
+    range: 395,
+    spread: 0.088,
+    recoilStep: 0.1,
+    penetration: 0.74,
+    bleedChance: 0.22,
+    maxAmmo: 32,
+    reloadTime: 1.32,
+    aimSpreadMult: 0.42,
+    aimRangeMult: 1.18,
+    aimSpeedMult: 0.82,
+    preferredDist: 215,
+  },
   usp45: {
     id: 'usp45',
     name: 'USP .45 Táct.',
@@ -869,13 +1247,59 @@ export const WEAPON_CATALOG: Record<WeaponId, WeaponSpec> = {
     aimSpeedMult: 0.86,
     preferredDist: 225,
   },
+  deagle: {
+    id: 'deagle',
+    name: 'Desert Eagle .50 AE',
+    shortName: 'DEAGLE .50',
+    role: 'medic',
+    weaponClass: 'pistol',
+    fireCd: 0.52,
+    damage: 36,
+    pellets: 1,
+    bulletSpeed: 760,
+    range: 425,
+    spread: 0.068,
+    recoilStep: 0.28,
+    penetration: 0.86,
+    bleedChance: 0.55,
+    maxAmmo: 7,
+    reloadTime: 1.35,
+    aimSpreadMult: 0.32,
+    aimRangeMult: 1.2,
+    aimSpeedMult: 0.82,
+    preferredDist: 245,
+  },
+  m32: {
+    id: 'm32',
+    name: 'M32 MGL 40mm',
+    shortName: 'M32 40mm',
+    role: 'cqb',
+    weaponClass: 'launcher',
+    fireCd: 1.22,
+    damage: 44,
+    pellets: 1,
+    bulletSpeed: 540,
+    range: 430,
+    spread: 0.075,
+    recoilStep: 0.35,
+    penetration: 0.4,
+    bleedChance: 0.35,
+    maxAmmo: 6,
+    reloadTime: 2.35,
+    aimSpreadMult: 0.55,
+    aimRangeMult: 1.12,
+    aimSpeedMult: 0.66,
+    preferredDist: 175,
+    blastRadius: 68,
+    suppressionBonus: 20,
+  },
 };
 
 export const ROLE_WEAPONS: Record<SoldierRole, WeaponId[]> = {
-  assault: ['mk18', 'scar_h', 'ak103'],
-  sniper: ['m24', 'mk14', 'awm'],
-  cqb: ['m870', 'mpx', 'p90'],
-  medic: ['mp5', 'vector', 'usp45'],
+  assault: ['mk18', 'm4a1', 'hk416', 'scar_h', 'fal', 'ak103', 'famas', 'm249', 'pkm'],
+  sniper: ['m24', 'mk14', 'sr25', 'vss', 'awm', 'barrett'],
+  cqb: ['m870', 'saiga12', 'aa12', 'mpx', 'p90', 'm32'],
+  medic: ['mp5', 'vector', 'ump45', 'mp7', 'g36c', 'usp45', 'deagle'],
 };
 
 export const AMMO_CATALOG: Record<AmmoType, AmmoSpec> = {

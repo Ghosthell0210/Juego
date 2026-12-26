@@ -82,7 +82,9 @@ export function loadEvolutionState(
     const arenaBrains = Array.isArray(arenaRaw?.brains) ? arenaRaw.brains : [];
     const arenaValid =
       arenaRaw &&
-      arenaBrains.length === 15 &&
+      arenaBrains.length >= 10 &&
+      arenaBrains.length <= 30 &&
+      arenaBrains.length % 5 === 0 &&
       arenaBrains.every(
         (entry: unknown) =>
           Boolean(entry) &&

@@ -13,17 +13,22 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.PathEffect
@@ -45,10 +50,41 @@ import com.evorace.bet.data.ArenaObstacle
 import com.evorace.bet.data.SoldierSnap
 import com.evorace.bet.data.SquadMeta
 import com.evorace.bet.data.roleShortEs
+import com.evorace.bet.data.weaponClassEs
+import kotlin.math.PI
 import kotlin.math.cos
 import kotlin.math.hypot
+import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.sin
+import kotlin.random.Random
+
+private data class CanvasExplosionFx(
+    val x: Float,
+    val y: Float,
+    val maxRadius: Float,
+    val isFlash: Boolean,
+    var age: Float = 0f,
+    val maxAge: Float = if (isFlash) 0.42f else 0.72f,
+    val seed: Int = Random.nextInt()
+)
+
+private data class CanvasSparkFx(
+    var x: Float,
+    var y: Float,
+    var vx: Float,
+    var vy: Float,
+    val color: Color,
+    val size: Float,
+    var age: Float = 0f,
+    val maxAge: Float
+)
+
+private data class CanvasScorchFx(
+    val x: Float,
+    val y: Float,
+    val radius: Float
+)
 
 @Composable
 fun ArenaTacticalCanvas(
@@ -86,6 +122,99 @@ fun ArenaTacticalCanvas(
             textAlign = Paint.Align.LEFT
             typeface = Typeface.create(Typeface.MONOSPACE, Typeface.NORMAL)
             textSize = 18f
+        }
+    }
+
+    val explosionFxList = remember { mutableStateListOf<CanvasExplosionFx>() }
+    val sparkFxList = remember { mutableStateListOf<CanvasSparkFx>() }
+    val scorchList = remember { mutableStateListOf<CanvasScorchFx>() }
+    val fxTracker = remember { object { var lastSeq = -1; var lastGen = -1 } }
+    var animTickNs by remember { mutableLongStateOf(0L) }
+
+    LaunchedEffect(liveFrame.generation) {
+        if (fxTracker.lastGen != liveFrame.generation) {
+            fxTracker.lastGen = liveFrame.generation
+            fxTracker.lastSeq = -1
+            explosionFxList.clear()
+            sparkFxList.clear()
+            scorchList.clear()
+        }
+    }
+
+    LaunchedEffect(liveFrame.events) {
+        val maxSeq = liveFrame.events.maxOfOrNull { it.seq } ?: -1
+        if (maxSeq in 0 until fxTracker.lastSeq) {
+            fxTracker.lastSeq = -1
+            explosionFxList.clear()
+            sparkFxList.clear()
+            scorchList.clear()
+        }
+        for (ev in liveFrame.events) {
+            if (ev.seq <= fxTracker.lastSeq) continue
+            fxTracker.lastSeq = ev.seq
+            if (ev.kind == "explosion" || ev.kind == "claymore_trip" || ev.kind == "flash") {
+                val isFlash = ev.kind == "flash"
+                val rad = ev.radius.coerceAtLeast(if (isFlash) 55f else 62f)
+                explosionFxList.add(CanvasExplosionFx(ev.x, ev.y, rad, isFlash))
+                if (explosionFxList.size > 20) explosionFxList.removeAt(0)
+                if (!isFlash) {
+                    scorchList.add(CanvasScorchFx(ev.x, ev.y, rad * 0.62f))
+                    if (scorchList.size > 28) scorchList.removeAt(0)
+                }
+                val burstCount = if (isFlash) 10 else 22
+                repeat(burstCount) { idx ->
+                    val ang = Random.nextFloat() * (2f * PI.toFloat())
+                    val spd = (if (isFlash) 120f else 170f) * (0.4f + Random.nextFloat() * 0.9f)
+                    val isSmoke = !isFlash && idx >= burstCount - 7
+                    sparkFxList.add(
+                        CanvasSparkFx(
+                            x = ev.x,
+                            y = ev.y,
+                            vx = cos(ang) * spd * (if (isSmoke) 0.45f else 1f),
+                            vy = sin(ang) * spd * (if (isSmoke) 0.45f else 1f),
+                            color = when {
+                                isFlash -> Color(0xFFFEF9C3)
+                                isSmoke -> Color(0xFF334155)
+                                idx % 3 == 0 -> Color(0xFFFFFBEB)
+                                idx % 2 == 0 -> Color(0xFFFBBF24)
+                                else -> Color(0xFFEA580C)
+                            },
+                            size = if (isSmoke) 8f + Random.nextFloat() * 7f else 2.6f + Random.nextFloat() * 3.2f,
+                            maxAge = if (isSmoke) 0.85f else 0.46f + Random.nextFloat() * 0.25f
+                        )
+                    )
+                }
+                while (sparkFxList.size > 160) sparkFxList.removeAt(0)
+            }
+        }
+    }
+
+    LaunchedEffect(explosionFxList.isNotEmpty() || sparkFxList.isNotEmpty()) {
+        if (explosionFxList.isEmpty() && sparkFxList.isEmpty()) return@LaunchedEffect
+        var lastNs = 0L
+        while (explosionFxList.isNotEmpty() || sparkFxList.isNotEmpty()) {
+            withFrameNanos { ns ->
+                val dt = if (lastNs == 0L) 0.016f else ((ns - lastNs) / 1_000_000_000f).coerceIn(0.001f, 0.05f)
+                lastNs = ns
+                for (i in explosionFxList.lastIndex downTo 0) {
+                    val fx = explosionFxList[i]
+                    fx.age += dt
+                    if (fx.age >= fx.maxAge) explosionFxList.removeAt(i)
+                }
+                for (i in sparkFxList.lastIndex downTo 0) {
+                    val sp = sparkFxList[i]
+                    sp.age += dt
+                    if (sp.age >= sp.maxAge) {
+                        sparkFxList.removeAt(i)
+                    } else {
+                        sp.x += sp.vx * dt
+                        sp.y += sp.vy * dt
+                        sp.vx *= (1f - dt * 3.2f).coerceAtLeast(0.4f)
+                        sp.vy *= (1f - dt * 3.2f).coerceAtLeast(0.4f)
+                    }
+                }
+                animTickNs = ns
+            }
         }
     }
 
@@ -222,6 +351,24 @@ fun ArenaTacticalCanvas(
                 size = Size(mapW * scale, mapH * scale),
                 style = Stroke(width = 2.5f)
             )
+
+            // Persistent blast scorch craters on floor
+            @Suppress("UNUSED_VARIABLE")
+            val frameTick = animTickNs
+            scorchList.forEach { scFx ->
+                val cr = (scFx.radius * scale).coerceAtLeast(6f)
+                drawCircle(
+                    color = Color(0x66090D16),
+                    radius = cr,
+                    center = Offset(sx(scFx.x), sy(scFx.y))
+                )
+                drawCircle(
+                    color = Color(0x44334155),
+                    radius = cr * 1.15f,
+                    center = Offset(sx(scFx.x), sy(scFx.y)),
+                    style = Stroke(width = 1.6f)
+                )
+            }
 
             // Obstacles (skip destroyed ones)
             val destroyed = liveFrame.destroyedObstacleIds
@@ -420,7 +567,21 @@ fun ArenaTacticalCanvas(
                         "flash" -> Color(0xFFFEF08A)
                         else -> Color(0xFFFB7185)
                     }
-                    drawCircle(color = gColor, radius = (4.5f * scale).coerceIn(2.5f, 6.5f), center = Offset(px, py))
+                    drawCircle(color = Color(0xFF0F172A), radius = (5.8f * scale).coerceIn(3f, 8f), center = Offset(px, py))
+                    drawCircle(color = gColor, radius = (4.2f * scale).coerceIn(2.2f, 6f), center = Offset(px, py))
+                } else if (p.kind == "rocket") {
+                    val speed = hypot(p.vx.toDouble(), p.vy.toDouble()).toFloat().coerceAtLeast(1f)
+                    val tailLen = (22f * scale).coerceIn(8f, 26f)
+                    val dx = (p.vx / speed) * tailLen
+                    val dy = (p.vy / speed) * tailLen
+                    drawLine(
+                        color = Color(0xFFF97316),
+                        start = Offset(px - dx, py - dy),
+                        end = Offset(px, py),
+                        strokeWidth = (4.4f * scale).coerceIn(2.5f, 6f),
+                        cap = StrokeCap.Round
+                    )
+                    drawCircle(color = Color(0xFFFEF08A), radius = (3.4f * scale).coerceIn(2f, 5f), center = Offset(px, py))
                 } else {
                     val speed = hypot(p.vx.toDouble(), p.vy.toDouble()).toFloat().coerceAtLeast(1f)
                     val tailLen = (18f * scale).coerceIn(5f, 22f)
@@ -441,27 +602,95 @@ fun ArenaTacticalCanvas(
                 }
             }
 
-            // Event pulses
+            // Smooth animated multi-layered blast VFX + flying embers/smoke
+            explosionFxList.forEach { fx ->
+                val p = (fx.age / fx.maxAge).coerceIn(0f, 1f)
+                val ease = 1f - (1f - p) * (1f - p)
+                val ex = sx(fx.x)
+                val ey = sy(fx.y)
+                val rad = max(12f, fx.maxRadius * scale * (0.28f + ease * 0.92f))
+                val inv = (1f - p).coerceIn(0f, 1f)
+
+                if (fx.isFlash) {
+                    drawCircle(
+                        brush = Brush.radialGradient(
+                            colors = listOf(Color.White.copy(alpha = inv * 0.9f), Color(0xFFFEF08A).copy(alpha = inv * 0.45f), Color.Transparent),
+                            center = Offset(ex, ey),
+                            radius = rad * 1.1f
+                        ),
+                        radius = rad * 1.1f,
+                        center = Offset(ex, ey)
+                    )
+                } else {
+                    // Radial fireball plume
+                    drawCircle(
+                        brush = Brush.radialGradient(
+                            0.0f to Color(0xFFFFFBEB).copy(alpha = inv * 0.92f),
+                            0.35f to Color(0xFFFBBF24).copy(alpha = inv * 0.78f),
+                            0.72f to Color(0xFFEA580C).copy(alpha = inv * 0.48f),
+                            1.0f to Color.Transparent,
+                            center = Offset(ex, ey),
+                            radius = rad
+                        ),
+                        radius = rad,
+                        center = Offset(ex, ey)
+                    )
+                    // Blinding plasma core flash in opening phase
+                    if (p < 0.32f) {
+                        val flashAlpha = (1f - p / 0.32f) * 0.95f
+                        drawCircle(color = Color.White.copy(alpha = flashAlpha), radius = rad * 0.42f, center = Offset(ex, ey))
+                    }
+                    // Jagged 12-point thermal corona
+                    val pts = 12
+                    val corona = Path()
+                    val rot = (fx.seed and 63) * 0.1f + p * 0.8f
+                    for (k in 0 until pts * 2) {
+                        val a = rot + k * (PI.toFloat() / pts)
+                        val rSpike = if (k % 2 == 0) rad * (0.85f + 0.15f * sin(fx.seed + k.toFloat())) else rad * 0.46f
+                        val vx = ex + cos(a) * rSpike
+                        val vy = ey + sin(a) * rSpike
+                        if (k == 0) corona.moveTo(vx, vy) else corona.lineTo(vx, vy)
+                    }
+                    corona.close()
+                    drawPath(path = corona, color = Color(0xFFFDBA74).copy(alpha = inv * inv * 0.55f))
+
+                    // Concentric dual shockwave rings
+                    drawCircle(
+                        color = Color(0xFFF97316).copy(alpha = inv * 0.88f),
+                        radius = rad * (0.88f + p * 0.36f),
+                        center = Offset(ex, ey),
+                        style = Stroke(width = (3.4f * inv + 1f))
+                    )
+                    drawCircle(
+                        color = Color(0xFFFEF08A).copy(alpha = inv * 0.72f),
+                        radius = rad * (0.58f + p * 0.32f),
+                        center = Offset(ex, ey),
+                        style = Stroke(width = (2.0f * inv + 0.8f))
+                    )
+                }
+            }
+
+            sparkFxList.forEach { sp ->
+                val fade = (1f - sp.age / sp.maxAge).coerceIn(0f, 1f)
+                drawCircle(
+                    color = sp.color.copy(alpha = fade * 0.88f),
+                    radius = (sp.size * scale * 0.75f).coerceIn(1.5f, 11f),
+                    center = Offset(sx(sp.x), sy(sp.y))
+                )
+            }
+
+            // Instant event pulses (non-explosion events)
             liveFrame.events.forEach { ev ->
                 val ex = sx(ev.x)
                 val ey = sy(ev.y)
                 when (ev.kind) {
-                    "explosion" -> {
-                        val r = (ev.radius.coerceAtLeast(35f) * scale).coerceAtLeast(10f)
-                        drawCircle(color = Color(0x55F97316), radius = r, center = Offset(ex, ey))
-                        drawCircle(color = Color(0xCCFDE047), radius = r * 0.6f, center = Offset(ex, ey), style = Stroke(width = 2.2f))
-                    }
-                    "flash" -> {
-                        val r = (ev.radius.coerceAtLeast(45f) * scale).coerceAtLeast(12f)
-                        drawCircle(color = Color(0x66FEF9C3), radius = r, center = Offset(ex, ey))
-                    }
                     "door_breach" -> {
                         val r = (36f * scale).coerceAtLeast(10f)
                         drawCircle(color = Color(0xAAF59E0B), radius = r, center = Offset(ex, ey), style = Stroke(width = 3f))
                     }
-                    "shield_block" -> {
-                        val r = (22f * scale).coerceAtLeast(7f)
-                        drawCircle(color = Color(0xAA22D3EE), radius = r, center = Offset(ex, ey), style = Stroke(width = 2.2f))
+                    "shield_block", "trophy_intercept" -> {
+                        val r = (24f * scale).coerceAtLeast(7f)
+                        drawCircle(color = Color(0xCC22D3EE), radius = r, center = Offset(ex, ey), style = Stroke(width = 2.4f))
                     }
                     "hit_marker" -> {
                         val r = (10f * scale).coerceAtLeast(4f)
@@ -499,24 +728,33 @@ private fun DrawScope.drawObstacle(
     sy: (Float) -> Float,
     scale: Float
 ) {
+    val x = sx(ob.x)
+    val y = sy(ob.y)
+    val w = (ob.w * scale).coerceAtLeast(1f)
+    val h = (ob.h * scale).coerceAtLeast(1f)
+    if (ob.kind == "barrel") {
+        val r = (min(w, h) * 0.5f).coerceAtLeast(3f)
+        val cx = x + w * 0.5f
+        val cy = y + h * 0.5f
+        drawCircle(color = Color(0xFFB91C1C), radius = r, center = Offset(cx, cy))
+        drawCircle(color = Color(0xFFF59E0B), radius = r * 0.56f, center = Offset(cx, cy), style = Stroke(width = 1.4f))
+        return
+    }
     val fill = when (ob.kind) {
         "wall" -> Color(0xFF1F2A3E)
         "pillar" -> Color(0xFF28354D)
         "crate" -> Color(0xFF423222)
-        "barrier" -> Color(0xFF334155)
+        "barrier", "cover" -> if (ob.material == "sandbag") Color(0xFF4B4333) else Color(0xFF334155)
         "glass" -> Color(0x5538BDF8)
         else -> Color(0xFF243044)
     }
     val border = when (ob.kind) {
         "wall" -> Color(0xFF334461)
         "crate" -> Color(0xFF785838)
+        "barrier", "cover" -> if (ob.material == "sandbag") Color(0xFF8C7B5C) else Color(0xFF64748B)
         "glass" -> Color(0xFF7DD3FC)
         else -> Color(0xFF475569)
     }
-    val x = sx(ob.x)
-    val y = sy(ob.y)
-    val w = (ob.w * scale).coerceAtLeast(1f)
-    val h = (ob.h * scale).coerceAtLeast(1f)
     drawRect(color = fill, topLeft = Offset(x, y), size = Size(w, h))
     drawRect(color = border, topLeft = Offset(x, y), size = Size(w, h), style = Stroke(width = 1.4f))
 }
@@ -594,23 +832,46 @@ private fun DrawScope.drawSoldier(
         drawCircle(color = Color(0xCCFEF08A), radius = r + 3.5f, center = Offset(cx, cy), style = Stroke(width = 2f))
     }
 
-    // Weapon barrel direction line
+    // Weapon barrel silhouette differentiated by class
     val dirX = cos(s.angle)
     val dirY = sin(s.angle)
-    val barrelLen = if (s.weaponId == "awm") r * 2.15f else r * 1.65f
+    val wClass = weaponClassEs(s.weaponId)
+    val barrelLen = when (wClass) {
+        "sniper" -> r * 2.35f
+        "dmr", "battle_rifle" -> r * 1.95f
+        "lmg" -> r * 1.90f
+        "shotgun", "rifle" -> r * 1.65f
+        "carbine" -> r * 1.45f
+        "launcher" -> r * 1.40f
+        "smg" -> r * 1.25f
+        "pistol" -> r * 1.05f
+        else -> r * 1.60f
+    }
+    val barrelStroke = when (wClass) {
+        "launcher" -> 4.6f
+        "lmg", "shotgun" -> 3.4f
+        "pistol" -> 1.9f
+        else -> 2.4f
+    }
+    val weaponColor = when {
+        s.firing -> Color(0xFFFDE047)
+        wClass == "launcher" -> Color(0xFF94A3B8)
+        wClass == "lmg" -> Color(0xFFD6D3D1)
+        else -> Color(0xFFCBD5E1)
+    }
     drawLine(
-        color = if (s.firing) Color(0xFFFDE047) else Color(0xFFCBD5E1),
-        start = Offset(cx + dirX * r * 0.4f, cy + dirY * r * 0.4f),
+        color = weaponColor,
+        start = Offset(cx + dirX * r * 0.35f, cy + dirY * r * 0.35f),
         end = Offset(cx + dirX * barrelLen, cy + dirY * barrelLen),
-        strokeWidth = if (s.firing) 3.4f else 2.2f,
+        strokeWidth = if (s.firing) barrelStroke + 1.0f else barrelStroke,
         cap = StrokeCap.Round
     )
 
     // Muzzle flash
     if (s.firing) {
         drawCircle(
-            color = Color(0xEEFDE047),
-            radius = (4.5f * scale).coerceIn(2.5f, 6.5f),
+            color = if (wClass == "launcher") Color(0xFFF97316) else Color(0xEEFDE047),
+            radius = ((if (wClass == "launcher") 6.2f else 4.5f) * scale).coerceIn(2.5f, 8.5f),
             center = Offset(cx + dirX * (barrelLen + 2f), cy + dirY * (barrelLen + 2f))
         )
     }

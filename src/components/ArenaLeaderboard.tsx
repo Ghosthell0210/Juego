@@ -6,6 +6,7 @@ import {
   SoldierSnapshot,
   SquadMeta,
   WEAPON_CATALOG,
+  WEAPON_CLASS_LABELS,
 } from '../../shared/types.ts';
 
 interface ArenaLeaderboardProps {
@@ -43,12 +44,33 @@ const SquadShapeIcon: React.FC<{ shape: SquadMeta['shape']; color: string }> = (
       />
     );
   }
+  if (shape === 'square') {
+    return (
+      <span
+        className="w-2.5 h-2.5 rounded-[2px] inline-block shrink-0"
+        style={{ backgroundColor: color }}
+        aria-hidden="true"
+      />
+    );
+  }
+  if (shape === 'star') {
+    return (
+      <svg className="w-3 h-3 shrink-0" viewBox="0 0 16 16" fill={color} aria-hidden="true">
+        <polygon points="8,1 10.2,5.6 15.2,6.3 11.6,9.8 12.5,14.8 8,12.4 3.5,14.8 4.4,9.8 0.8,6.3 5.8,5.6" />
+      </svg>
+    );
+  }
+  if (shape === 'pentagon') {
+    return (
+      <svg className="w-3 h-3 shrink-0" viewBox="0 0 16 16" fill={color} aria-hidden="true">
+        <polygon points="8,1 15,6 12.4,14.5 3.6,14.5 1,6" />
+      </svg>
+    );
+  }
   return (
-    <span
-      className="w-3 h-3 rounded-full inline-block shrink-0"
-      style={{ backgroundColor: color }}
-      aria-hidden="true"
-    />
+    <svg className="w-3 h-3 shrink-0" viewBox="0 0 16 16" fill={color} aria-hidden="true">
+      <polygon points="8,1 14.5,4.7 14.5,11.3 8,15 1.5,11.3 1.5,4.7" />
+    </svg>
   );
 };
 
@@ -70,7 +92,9 @@ export const ArenaLeaderboard: React.FC<ArenaLeaderboardProps> = React.memo(({
           <Crosshair className="w-4 h-4 text-cyan-400" aria-hidden="true" />
           Escuadrones en combate
         </h3>
-        <span className="text-xs font-mono text-slate-300">15 soldados</span>
+        <span className="text-xs font-mono tabular-nums text-slate-300">
+          {soldiers.length || squadsMeta.length * 5} soldados
+        </span>
       </div>
 
       <div className="space-y-3">
@@ -139,7 +163,9 @@ export const ArenaLeaderboard: React.FC<ArenaLeaderboardProps> = React.memo(({
                             {roleInfo.short}
                           </span>
                           <span className="text-slate-200 truncate">
-                            {wSpec ? `${wSpec.shortName}${aSpec ? `·${aSpec.label}` : ''}` : roleInfo.name}
+                            {wSpec
+                              ? `${wSpec.shortName} · ${WEAPON_CLASS_LABELS[wSpec.weaponClass] ?? ''}${aSpec ? ` · ${aSpec.label}` : ''}`
+                              : roleInfo.name}
                           </span>
                           {s.inCover && s.alive && !s.downed && (
                             <Shield className="w-3 h-3 text-sky-400 shrink-0" aria-label="En cobertura" />

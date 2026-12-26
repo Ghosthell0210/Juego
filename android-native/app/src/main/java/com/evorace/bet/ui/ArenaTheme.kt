@@ -22,6 +22,8 @@ val TacticalCyan = Color(0xFF22D3EE)
 val TacticalAmber = Color(0xFFF59E0B)
 val TacticalEmerald = Color(0xFF34D399)
 val TacticalRose = Color(0xFFF43F5E)
+val TacticalViolet = Color(0xFFA855F7)
+val TacticalCopper = Color(0xFFF97316)
 
 private val TacticalColorScheme = darkColorScheme(
     primary = TacticalCyan,
@@ -87,6 +89,9 @@ fun squadColorForTeam(team: Int): Color = when (team) {
     0 -> TacticalCyan
     1 -> TacticalAmber
     2 -> TacticalRose
+    3 -> TacticalEmerald
+    4 -> TacticalViolet
+    5 -> TacticalCopper
     else -> TacticalMuted
 }
 

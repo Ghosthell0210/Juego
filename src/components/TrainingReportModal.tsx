@@ -258,8 +258,13 @@ export const TrainingReportModal: React.FC<TrainingReportModalProps> = ({
                 Victorias por Escuadrón
               </h3>
               <div className="space-y-2">
-                {SQUAD_ROSTER.map((sq, idx) => {
-                  const wins = report.squadWins[idx] || 0;
+                {(report.squadWins || []).map((wins, idx) => {
+                  const sq = SQUAD_ROSTER[idx] ?? {
+                    index: idx,
+                    code: String.fromCharCode(65 + idx),
+                    name: `Escuadrón ${idx + 1}`,
+                    color: '#94A3B8',
+                  };
                   const pct =
                     report.roundsCompleted > 0
                       ? Math.round((wins / report.roundsCompleted) * 100)

@@ -6,6 +6,7 @@ import android.media.AudioFormat
 import android.media.AudioTrack
 import android.media.MediaPlayer
 import android.media.SoundPool
+import com.evorace.bet.data.weaponClassEs
 import java.util.concurrent.Executors
 import kotlin.math.exp
 import kotlin.math.sin
@@ -154,29 +155,54 @@ class ArenaSoundEngine(context: Context? = null) {
         }
     }
 
-    fun playShot(role: String = "assault") {
+    fun playShot(role: String = "assault", weaponId: String = "") {
         if (muted) return
         val now = System.currentTimeMillis()
-        if (now - lastShotMs < 75L) return
+        if (now - lastShotMs < 70L) return
         lastShotMs = now
         val jitter = 0.94f + Random.nextFloat() * 0.12f
-        val played = when (role) {
-            "sniper" -> pickAsset("audio/weapons/sniper_01.mp3", "audio/weapons/sniper_02.mp3", volume = 0.78f, rate = jitter)
-            "cqb" -> pickAsset("audio/weapons/cqb_01.mp3", "audio/weapons/cqb_02.mp3", volume = 0.62f, rate = jitter)
-            "medic" -> playAsset("audio/weapons/medic_01.mp3", volume = 0.56f, rate = jitter)
-            "drone" -> playAsset("audio/weapons/drone_01.mp3", volume = 0.48f, rate = jitter)
-            else -> pickAsset("audio/weapons/assault_01.mp3", "audio/weapons/assault_02.mp3", "audio/weapons/assault_03.mp3", volume = 0.56f, rate = jitter)
+        val wLower = weaponId.lowercase()
+        val wClass = if (wLower.isNotBlank()) weaponClassEs(wLower) else ""
+        val played = when (wClass) {
+            "launcher" -> playAsset("audio/combat/grenade_throw.mp3", volume = 0.85f, rate = 0.72f)
+            "sniper" -> {
+                val r = if (wLower == "barrett") 0.76f else jitter
+                pickAsset("audio/weapons/sniper_01.mp3", "audio/weapons/sniper_02.mp3", volume = 0.84f, rate = r)
+            }
+            "dmr" -> pickAsset("audio/weapons/sniper_01.mp3", "audio/weapons/sniper_02.mp3", volume = 0.70f, rate = 1.12f * jitter)
+            "shotgun" -> pickAsset("audio/weapons/cqb_01.mp3", "audio/weapons/cqb_02.mp3", volume = 0.76f, rate = 0.84f * jitter)
+            "lmg" -> pickAsset("audio/weapons/assault_01.mp3", "audio/weapons/assault_03.mp3", volume = 0.66f, rate = 0.88f * jitter)
+            "battle_rifle" -> pickAsset("audio/weapons/assault_02.mp3", "audio/weapons/sniper_02.mp3", volume = 0.68f, rate = 0.92f * jitter)
+            "smg" -> pickAsset("audio/weapons/cqb_01.mp3", "audio/weapons/cqb_02.mp3", volume = 0.56f, rate = 1.18f * jitter)
+            "pistol" -> {
+                val r = if (wLower == "deagle") 0.85f else 1.24f
+                playAsset("audio/weapons/medic_01.mp3", volume = if (wLower == "deagle") 0.70f else 0.52f, rate = r)
+            }
+            "carbine" -> pickAsset("audio/weapons/assault_01.mp3", "audio/weapons/assault_02.mp3", volume = 0.56f, rate = 1.06f * jitter)
+            "rifle" -> pickAsset("audio/weapons/assault_01.mp3", "audio/weapons/assault_02.mp3", "audio/weapons/assault_03.mp3", volume = 0.58f, rate = jitter)
+            else -> when (role) {
+                "sniper" -> pickAsset("audio/weapons/sniper_01.mp3", "audio/weapons/sniper_02.mp3", volume = 0.78f, rate = jitter)
+                "cqb" -> pickAsset("audio/weapons/cqb_01.mp3", "audio/weapons/cqb_02.mp3", volume = 0.62f, rate = jitter)
+                "medic" -> playAsset("audio/weapons/medic_01.mp3", volume = 0.56f, rate = jitter)
+                "drone" -> playAsset("audio/weapons/drone_01.mp3", volume = 0.48f, rate = jitter)
+                else -> pickAsset("audio/weapons/assault_01.mp3", "audio/weapons/assault_02.mp3", "audio/weapons/assault_03.mp3", volume = 0.56f, rate = jitter)
+            }
         }
-        if (!played) playSynthTone(if (role == "sniper") 0.11 else 0.055, if (role == "sniper") 125.0 else 210.0, 0.28f)
+        if (!played) {
+            val isHeavy = wClass == "sniper" || wClass == "launcher" || wClass == "battle_rifle" || role == "sniper"
+            playSynthTone(if (isHeavy) 0.11 else 0.055, if (isHeavy) 118.0 else 210.0, 0.28f)
+        }
     }
 
-    fun playExplosion() {
+    fun playExplosion(heavy: Boolean = false) {
         if (muted) return
         val now = System.currentTimeMillis()
-        if (now - lastExplosionMs < 180L) return
+        if (now - lastExplosionMs < 150L) return
         lastExplosionMs = now
-        if (!playAsset("audio/combat/explosion_01.mp3", volume = 0.88f, rate = 0.92f + Random.nextFloat() * 0.14f)) {
-            playSynthTone(0.28, 70.0, 0.45f)
+        val rate = if (heavy) 0.84f + Random.nextFloat() * 0.08f else 0.94f + Random.nextFloat() * 0.12f
+        val vol = if (heavy) 0.98f else 0.88f
+        if (!playAsset("audio/combat/explosion_01.mp3", volume = vol, rate = rate)) {
+            playSynthTone(if (heavy) 0.36 else 0.28, if (heavy) 58.0 else 70.0, 0.50f)
         }
     }
 

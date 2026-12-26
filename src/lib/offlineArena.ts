@@ -1,16 +1,19 @@
 import { generateArenaMap } from '../../server/arenaMaps.ts';
-import { ArenaBrain, evolveArenaSquads } from '../../server/arenaNeural.ts';
+import { ArenaBrain, evolveArenaSquads, fitBrainsToTeamCount } from '../../server/arenaNeural.ts';
 import { ArenaPhysicsEngine } from '../../server/arenaPhysics.ts';
 import {
   ArenaEventSnapshot,
   ArenaMapKey,
   ArenaSubMode,
   AirstrikeSnapshot,
+  clampTeamCount,
+  DEFAULT_TEAM_COUNT,
   DeployableSnapshot,
   DoorSnapshot,
   DroneSnapshot,
   FireZoneSnapshot,
   FitnessHistoryPoint,
+  getSquadsMeta,
   ProjectileSnapshot,
   RaceFinishPayload,
   RoomBetSummary,
@@ -35,6 +38,7 @@ interface OfflinePersistedState {
   bestFitness: number;
   rollingAvg: number;
   mapKey: ArenaMapKey;
+  teamCount: number;
   weather: WeatherMode;
   arenaSubMode: ArenaSubMode;
   history: FitnessHistoryPoint[];
@@ -71,6 +75,7 @@ function loadOfflineState(): OfflinePersistedState {
     bestFitness: 0,
     rollingAvg: 0,
     mapKey: 'bunker',
+    teamCount: DEFAULT_TEAM_COUNT,
     weather: 'dry',
     arenaSubMode: 'rookie',
     history: [],
@@ -87,6 +92,7 @@ function loadOfflineState(): OfflinePersistedState {
       bestFitness: typeof parsed.bestFitness === 'number' ? parsed.bestFitness : 0,
       rollingAvg: typeof parsed.rollingAvg === 'number' ? parsed.rollingAvg : 0,
       mapKey: parsed.mapKey ?? fallback.mapKey,
+      teamCount: clampTeamCount(parsed.teamCount, fallback.teamCount),
       weather: parsed.weather ?? fallback.weather,
       arenaSubMode: parsed.arenaSubMode ?? fallback.arenaSubMode,
       history: Array.isArray(parsed.history) ? parsed.history.slice(-120) : [],
@@ -123,7 +129,7 @@ export class OfflineArenaController {
   constructor(callbacks: OfflineCallbacks) {
     this.callbacks = callbacks;
     this.persisted = loadOfflineState();
-    const map = generateArenaMap(this.persisted.mapKey, this.arenaSeed);
+    const map = generateArenaMap(this.persisted.mapKey, this.arenaSeed, this.persisted.teamCount);
     this.engine = new ArenaPhysicsEngine(map, this.persisted.weather, undefined, this.persisted.arenaSubMode);
     this.brains = this.engine.soldiers.map((s) => s.brain);
   }
@@ -177,6 +183,18 @@ export class OfflineArenaController {
           this.persisted.mapKey = msg.arenaMapKey as ArenaMapKey;
           rebuild = true;
         }
+        if (msg.teamCount !== undefined) {
+          const nextTeams = clampTeamCount(msg.teamCount, this.persisted.teamCount);
+          if (nextTeams !== this.persisted.teamCount) {
+            this.persisted.teamCount = nextTeams;
+            if (this.phase === 'LOBBY' && this.bet && this.bet.carIndex >= nextTeams) {
+              this.persisted.credits += this.bet.amount;
+              this.bet = null;
+              this.callbacks.onCredits(this.persisted.credits);
+            }
+            rebuild = true;
+          }
+        }
         if (typeof msg.weather === 'string' && msg.weather !== this.persisted.weather) {
           this.persisted.weather = msg.weather as WeatherMode;
           this.engine.weather = this.persisted.weather;
@@ -185,9 +203,12 @@ export class OfflineArenaController {
           this.persisted.arenaSubMode = msg.arenaSubMode as ArenaSubMode;
           rebuild = true;
         }
+        if (msg.newSeed === true) {
+          rebuild = true;
+        }
         saveOfflineState(this.persisted);
         if (rebuild) {
-          this.resetRound(false);
+          this.resetRound(this.phase === 'LOBBY');
         } else {
           this.emitRoomState();
         }
@@ -201,7 +222,7 @@ export class OfflineArenaController {
         }
         const carIndex = Number(msg.carIndex);
         const amount = Math.round(Number(msg.amount));
-        if (!(carIndex >= 0 && carIndex <= 2) || !Number.isFinite(amount) || amount <= 0) return true;
+        if (!(carIndex >= 0 && carIndex < this.persisted.teamCount) || !Number.isFinite(amount) || amount <= 0) return true;
         if (this.bet) {
           this.persisted.credits += this.bet.amount;
         }
@@ -376,8 +397,16 @@ export class OfflineArenaController {
 
   private resetRound(keepLobby = false): void {
     this.arenaSeed = 1000 + Math.floor(Math.random() * 8999);
-    const map = generateArenaMap(this.persisted.mapKey, this.arenaSeed);
-    this.engine.reset(map, this.persisted.weather, this.brains, this.persisted.arenaSubMode);
+    const map = generateArenaMap(this.persisted.mapKey, this.arenaSeed, this.persisted.teamCount);
+    const nextBrains = this.brains
+      ? fitBrainsToTeamCount(
+          this.brains,
+          this.persisted.teamCount,
+          this.persisted.arenaSubMode === 'rookie'
+        )
+      : undefined;
+    this.engine.reset(map, this.persisted.weather, nextBrains, this.persisted.arenaSubMode);
+    this.brains = this.engine.soldiers.map((s) => s.brain);
     this.phase = keepLobby ? 'LOBBY' : 'RACING';
     this.lastFinish = null;
     this.autoResetAt = 0;
@@ -406,8 +435,9 @@ export class OfflineArenaController {
   }
 
   private emitRoomState(): void {
-    const carPools: number[] = [0, 0, 0];
-    if (this.bet) {
+    const teamCount = clampTeamCount(this.persisted.teamCount);
+    const carPools: number[] = new Array(teamCount).fill(0);
+    if (this.bet && this.bet.carIndex >= 0 && this.bet.carIndex < teamCount) {
       carPools[this.bet.carIndex] += this.bet.amount;
     }
     const snapshot: RoomSnapshot = {
@@ -418,6 +448,7 @@ export class OfflineArenaController {
       phase: this.phase,
       arenaMapKey: this.persisted.mapKey,
       arenaSeed: this.arenaSeed,
+      teamCount,
       weather: this.persisted.weather,
       simSpeed: this.simSpeed,
       showSensorsRoom: this.showSensorsRoom,
@@ -441,7 +472,7 @@ export class OfflineArenaController {
       ],
       bets: this.bet ? [this.bet] : [],
       carPools,
-      squadsMeta: SQUAD_ROSTER,
+      squadsMeta: getSquadsMeta(teamCount),
       arenaMap: this.engine.map,
       lastFinish: this.lastFinish,
       arenaFitnessHistory: this.persisted.history,

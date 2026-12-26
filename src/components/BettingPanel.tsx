@@ -15,6 +15,7 @@ import {
 import {
   ArenaMapKey,
   ArenaSubMode,
+  getSquadsMeta,
   RoomSnapshot,
   SimSpeed,
   SQUAD_ROSTER,
@@ -33,6 +34,7 @@ interface BettingPanelProps {
     arenaSubMode?: ArenaSubMode;
     arenaMapKey?: ArenaMapKey;
     weather?: WeatherMode;
+    teamCount?: number;
     newSeed?: boolean;
   }) => void;
   onPlaceBet: (squadIndex: number, amount: number) => void;
@@ -88,12 +90,33 @@ const SquadShapeBadge: React.FC<{ shape: SquadMeta['shape']; color: string }> = 
       />
     );
   }
+  if (shape === 'square') {
+    return (
+      <span
+        className="w-2.5 h-2.5 rounded-[2px] inline-block shrink-0"
+        style={{ backgroundColor: color }}
+        aria-hidden="true"
+      />
+    );
+  }
+  if (shape === 'star') {
+    return (
+      <svg className="w-3 h-3 shrink-0" viewBox="0 0 16 16" fill={color} aria-hidden="true">
+        <polygon points="8,1 10.2,5.6 15.2,6.3 11.6,9.8 12.5,14.8 8,12.4 3.5,14.8 4.4,9.8 0.8,6.3 5.8,5.6" />
+      </svg>
+    );
+  }
+  if (shape === 'pentagon') {
+    return (
+      <svg className="w-3 h-3 shrink-0" viewBox="0 0 16 16" fill={color} aria-hidden="true">
+        <polygon points="8,1 15,6 12.4,14.5 3.6,14.5 1,6" />
+      </svg>
+    );
+  }
   return (
-    <span
-      className="w-3 h-3 rounded-full inline-block shrink-0"
-      style={{ backgroundColor: color }}
-      aria-hidden="true"
-    />
+    <svg className="w-3 h-3 shrink-0" viewBox="0 0 16 16" fill={color} aria-hidden="true">
+      <polygon points="8,1 14.5,4.7 14.5,11.3 8,15 1.5,11.3 1.5,4.7" />
+    </svg>
   );
 };
 
@@ -138,15 +161,18 @@ export const BettingPanel: React.FC<BettingPanelProps> = React.memo(({
   const currentPool = room.carPools.reduce((acc, v) => acc + v, 0);
   const totalPotWithJackpot = currentPool + room.rolloverPot;
 
-  const selectedPool = room.carPools[selectedSquadId] || 0;
-  const selectedMeta = SQUAD_ROSTER[selectedSquadId];
+  const activeSquads = room.squadsMeta?.length ? room.squadsMeta : getSquadsMeta(room.teamCount);
+  const currentTeamCount = activeSquads.length;
+  const safeSelectedSquadId = selectedSquadId >= 0 && selectedSquadId < currentTeamCount ? selectedSquadId : 0;
+  const selectedPool = room.carPools[safeSelectedSquadId] || 0;
+  const selectedMeta = activeSquads[safeSelectedSquadId] ?? SQUAD_ROSTER[0];
 
   const numericAmount = Math.max(0, Math.floor(Number(amountInput) || 0));
   const projectedPool =
     totalPotWithJackpot + (myBet ? Math.max(0, numericAmount - myBet.amount) : numericAmount);
   const projectedStake =
     selectedPool +
-    (myBet && myBet.carIndex === selectedSquadId
+    (myBet && myBet.carIndex === safeSelectedSquadId
       ? numericAmount - myBet.amount
       : numericAmount);
   const estimatedMultiplier =
@@ -264,6 +290,39 @@ export const BettingPanel: React.FC<BettingPanelProps> = React.memo(({
               </button>
             )}
           </div>
+          <div className="space-y-1.5 pt-1">
+            <div className="flex items-center justify-between text-xs">
+              <span className="font-semibold text-slate-200">Escuadrones en combate</span>
+              <span className="font-mono tabular-nums text-cyan-300">
+                {currentTeamCount} × 5 ({currentTeamCount * 5} bots)
+              </span>
+            </div>
+            <div
+              className="grid grid-cols-5 gap-1 p-1 bg-[#090D16] border border-[#243044] rounded-lg"
+              role="group"
+              aria-label="Seleccionar cantidad de equipos"
+            >
+              {[2, 3, 4, 5, 6].map((cnt) => {
+                const active = currentTeamCount === cnt;
+                return (
+                  <button
+                    key={cnt}
+                    type="button"
+                    disabled={!isHostOrGlobal}
+                    aria-pressed={active}
+                    onClick={() => onConfigRoom({ teamCount: cnt })}
+                    className={`min-h-[40px] rounded-md text-xs font-mono font-bold whitespace-nowrap transition-colors ${focusRing} ${
+                      active
+                        ? 'bg-cyan-400 text-slate-950'
+                        : 'text-slate-300 hover:text-white hover:bg-slate-800/60'
+                    } disabled:opacity-50`}
+                  >
+                    {cnt} eq
+                  </button>
+                );
+              })}
+            </div>
+          </div>
         </div>
       )}
 
@@ -272,7 +331,7 @@ export const BettingPanel: React.FC<BettingPanelProps> = React.memo(({
         <div className="flex items-center justify-between">
           <div className="flex items-center gap-2">
             <SquadShapeBadge
-              shape={SQUAD_ROSTER[selectedSquadId]?.shape || 'diamond'}
+              shape={selectedMeta?.shape || 'diamond'}
               color={selectedMeta?.color || '#06B6D4'}
             />
             <span className="text-sm font-display font-bold text-white">
@@ -284,10 +343,10 @@ export const BettingPanel: React.FC<BettingPanelProps> = React.memo(({
           </span>
         </div>
 
-        {/* Selector de escuadrón (3) */}
+        {/* Selector de escuadrón (2..6) */}
         <div className="space-y-1.5" role="group" aria-label="Elegir escuadrón para apostar">
-          {SQUAD_ROSTER.map((sq) => {
-            const selected = selectedSquadId === sq.index;
+          {activeSquads.map((sq) => {
+            const selected = safeSelectedSquadId === sq.index;
             const hasMyBet = myBet?.carIndex === sq.index;
             const sqPool = room.carPools[sq.index] || 0;
             return (
@@ -467,7 +526,7 @@ export const BettingPanel: React.FC<BettingPanelProps> = React.memo(({
               </div>
               <button
                 type="button"
-                onClick={() => onPlaceBet(selectedSquadId, numericAmount)}
+                onClick={() => onPlaceBet(safeSelectedSquadId, numericAmount)}
                 disabled={numericAmount < 10}
                 className={`min-h-[44px] px-4 py-2 bg-amber-400 hover:bg-amber-300 disabled:opacity-40 text-slate-950 font-bold text-sm rounded-lg transition-colors whitespace-nowrap shrink-0 ${focusRing}`}
               >

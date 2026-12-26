@@ -556,7 +556,7 @@ export function createSoldierIntentSpriteTexture(text: string, borderColor: stri
 }
 
 export interface SoldierPBRBundle {
-  bduMaps: [THREE.CanvasTexture, THREE.CanvasTexture, THREE.CanvasTexture];
+  bduMaps: THREE.CanvasTexture[];
   bduBump: THREE.CanvasTexture;
   corduraMap: THREE.CanvasTexture;
   corduraBump: THREE.CanvasTexture;
@@ -623,7 +623,7 @@ function createCamoBDUTexture(
 }
 
 export function createSoldierPBRBundle(maxAniso: number): SoldierPBRBundle {
-  // 3 distinct authentic special-forces camo palettes (never neon plastic)
+  // 6 distinct authentic special-forces camo palettes (never neon plastic)
   // Squad 0 (Alpha): Urban Woodland-Slate Multicam
   const bduAlpha = createCamoBDUTexture(
     ['#3c433c', '#2c3330', '#50564b', '#1f2426', '#696c5d'],
@@ -640,6 +640,24 @@ export function createSoldierPBRBundle(maxAniso: number): SoldierPBRBundle {
   const bduCharlie = createCamoBDUTexture(
     ['#2f3331', '#1e2120', '#45433b', '#141718', '#5c5548'],
     3313,
+    maxAniso
+  );
+  // Squad 3 (Delta): Jungle Moss / Emerald Tropic
+  const bduDelta = createCamoBDUTexture(
+    ['#304237', '#203028', '#445948', '#17231d', '#5c725e'],
+    4421,
+    maxAniso
+  );
+  // Squad 4 (Echo): Maritime Navy / Arctic Cobalt
+  const bduEcho = createCamoBDUTexture(
+    ['#2c3847', '#1d2633', '#3e4d60', '#141b26', '#56677d'],
+    5531,
+    maxAniso
+  );
+  // Squad 5 (Foxtrot): Alpine Rust / Ochre Spec-Ops
+  const bduFoxtrot = createCamoBDUTexture(
+    ['#544033', '#3b2c22', '#6e5240', '#271e18', '#856652'],
+    6641,
     maxAniso
   );
 
@@ -761,7 +779,7 @@ export function createSoldierPBRBundle(maxAniso: number): SoldierPBRBundle {
   const leatherBump = finalizeDataTex(lBmp, 2, 2, maxAniso);
 
   return {
-    bduMaps: [bduAlpha, bduBravo, bduCharlie],
+    bduMaps: [bduAlpha, bduBravo, bduCharlie, bduDelta, bduEcho, bduFoxtrot],
     bduBump,
     corduraMap,
     corduraBump,
@@ -773,6 +791,9 @@ export function createSoldierPBRBundle(maxAniso: number): SoldierPBRBundle {
       bduAlpha.dispose();
       bduBravo.dispose();
       bduCharlie.dispose();
+      bduDelta.dispose();
+      bduEcho.dispose();
+      bduFoxtrot.dispose();
       bduBump.dispose();
       corduraMap.dispose();
       corduraBump.dispose();

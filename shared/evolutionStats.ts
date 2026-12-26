@@ -94,7 +94,7 @@ export interface BuildTrainingReportInput {
   initialMutationRate: number;
   finalMutationRate: number;
   durationMs: number;
-  squadWins: [number, number, number];
+  squadWins: number[];
   roleStartAvg: Record<SoldierRole, number>;
   roleEndAvg: Record<SoldierRole, number>;
   roleTotalKills: Record<SoldierRole, number>;
@@ -122,8 +122,8 @@ export function buildTrainingReport(input: BuildTrainingReportInput): TrainingRe
 
   const topRole = [...roleStats].sort((a, b) => b.improvementPct - a.improvementPct)[0];
   let bestSquadIdx = 0;
-  for (let i = 1; i < 3; i++) {
-    if (input.squadWins[i] > input.squadWins[bestSquadIdx]) {
+  for (let i = 1; i < input.squadWins.length; i++) {
+    if ((input.squadWins[i] || 0) > (input.squadWins[bestSquadIdx] || 0)) {
       bestSquadIdx = i;
     }
   }
@@ -154,7 +154,7 @@ export function buildTrainingReport(input: BuildTrainingReportInput): TrainingRe
     initialMutationRate: input.initialMutationRate,
     finalMutationRate: input.finalMutationRate,
     durationMs: Math.max(0, Math.round(input.durationMs)),
-    squadWins: [...input.squadWins] as [number, number, number],
+    squadWins: [...input.squadWins],
     roleStats,
     history: input.history.slice(-250),
     verdict,

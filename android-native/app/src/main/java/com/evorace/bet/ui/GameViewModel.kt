@@ -246,6 +246,23 @@ class GameViewModel(application: Application) : AndroidViewModel(application), E
         client.send(JSONObject().put("type", "room:config").put("arenaSubMode", subMode))
     }
 
+    fun sendConfigureTeamCount(teamCount: Int) {
+        val clean = teamCount.coerceIn(2, 6)
+        soundEngine.playUiClick()
+        if (_offlineMode.value) {
+            offlineEngine.setTeamCount(clean)
+            _myCredits.value = offlineEngine.getCredits()
+            _roomState.value = offlineEngine.buildRoomState()
+            val frame = offlineEngine.buildLiveFrame()
+            _liveFrame.value = frame
+            if (frame.soldiers.isNotEmpty() && frame.soldiers.none { it.id == _focusedSoldierId.value }) {
+                _focusedSoldierId.value = frame.soldiers.first().id
+            }
+            return
+        }
+        client.send(JSONObject().put("type", "room:config").put("teamCount", clean))
+    }
+
     fun sendToggleWeather() {
         soundEngine.playUiClick()
         if (_offlineMode.value) {
@@ -301,13 +318,18 @@ class GameViewModel(application: Application) : AndroidViewModel(application), E
         client.send(JSONObject().put("type", "room:join").put("roomCode", code.trim().uppercase()))
     }
 
-    fun sendCreatePrivateRoom(mapKey: String, subMode: String = "rookie") {
+    fun sendCreatePrivateRoom(
+        mapKey: String,
+        subMode: String = "rookie",
+        teamCount: Int = _roomState.value.teamCount
+    ) {
         soundEngine.playUiClick()
         client.send(
             JSONObject()
                 .put("type", "room:create")
                 .put("arenaMapKey", mapKey)
                 .put("arenaSubMode", subMode)
+                .put("teamCount", teamCount.coerceIn(2, 6))
                 .put("weather", _roomState.value.weather)
         )
     }
@@ -438,7 +460,11 @@ class GameViewModel(application: Application) : AndroidViewModel(application), E
             }
             "arena:soldiers_init" -> {
                 lastProcessedEventSeq = 0
-                _liveFrame.value = ArenaProtocolDecoder.decodeSoldiersInit(json)
+                val initFrame = ArenaProtocolDecoder.decodeSoldiersInit(json)
+                _liveFrame.value = initFrame
+                if (initFrame.soldiers.isNotEmpty() && initFrame.soldiers.none { it.id == _focusedSoldierId.value }) {
+                    _focusedSoldierId.value = initFrame.soldiers.first().id
+                }
             }
             "arena:frame" -> {
                 val prevDoors = _liveFrame.value.doors
@@ -466,7 +492,8 @@ class GameViewModel(application: Application) : AndroidViewModel(application), E
             if (logEntry != null) newLogs.add(logEntry)
             if (playAudio) {
                 when (ev.kind) {
-                    "explosion", "flash", "claymore_trip" -> soundEngine.playExplosion()
+                    "explosion", "claymore_trip" -> soundEngine.playExplosion(heavy = ev.radius >= 85f)
+                    "flash" -> soundEngine.playExplosion(heavy = false)
                     "door_breach", "streak_juggernaut" -> soundEngine.playBreach()
                     "shield_block", "trophy_intercept" -> soundEngine.playShieldPing()
                     "grenade" -> soundEngine.playGrenadeThrow()
@@ -475,7 +502,7 @@ class GameViewModel(application: Application) : AndroidViewModel(application), E
                     "melee" -> soundEngine.playMelee()
                     "streak_drone", "streak_sentry", "streak_supply", "streak_jammer",
                     "streak_kamikaze", "streak_swarm", "streak_trophy", "streak_claymore" -> soundEngine.playDroneDeploy()
-                    "streak_napalm", "streak_airstrike" -> soundEngine.playExplosion()
+                    "streak_napalm", "streak_airstrike" -> soundEngine.playExplosion(heavy = true)
                     "reload" -> soundEngine.playReload()
                     "kill" -> soundEngine.playKill()
                     "heal", "revive", "bandage", "streak_medic", "streak_reinforce" -> soundEngine.playHeal()
@@ -488,7 +515,7 @@ class GameViewModel(application: Application) : AndroidViewModel(application), E
         if (playAudio) {
             val shooter = decoded.soldiers.firstOrNull { it.firing }
             if (shooter != null) {
-                soundEngine.playShot(shooter.role)
+                soundEngine.playShot(shooter.role, shooter.weaponId)
             }
         }
     }

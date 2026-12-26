@@ -10,6 +10,8 @@ import {
   ArenaObstacle,
   ArenaSubMode,
   ArenaWeaponKind,
+  clampTeamCount,
+  DEFAULT_TEAM_COUNT,
   DeployableKind,
   DeployableSnapshot,
   DoorSnapshot,
@@ -26,6 +28,7 @@ import {
   SoldierSnapshot,
   SoldierWounds,
   SQUAD_ROLE_PATTERN,
+  SQUAD_ROSTER,
   StreakKind,
   TacticalActionKind,
   Vec2,
@@ -200,6 +203,9 @@ export interface PhysicsSoldier {
   kickTimer: number;
   juggernautTimer: number;
   lastStreakKind?: StreakKind;
+  lastEnemyX: number;
+  lastEnemyY: number;
+  lastEnemyTime: number;
   pendingGrenade?: {
     targetX: number;
     targetY: number;
@@ -208,11 +214,33 @@ export interface PhysicsSoldier {
   };
 }
 
+interface ContactMemoryEntry {
+  enemyId: number;
+  x: number;
+  y: number;
+  vx: number;
+  vy: number;
+  seenAt: number;
+  team: number;
+}
+
+interface SquadBlackboard {
+  focusTarget: PhysicsSoldier | null;
+  woundedAlly: PhysicsSoldier | null;
+  downedAlly: PhysicsSoldier | null;
+  hasRecon: boolean;
+  contacts: Map<number, ContactMemoryEntry>;
+  suppressorId: number;
+  flankerId: number;
+  breacherId: number;
+  breachDoorId: number;
+}
+
 interface ActiveProjectile {
   id: number;
   ownerId: number;
   team: number;
-  kind: 'bullet' | 'sniper' | 'grenade' | 'drone';
+  kind: 'bullet' | 'sniper' | 'grenade' | 'drone' | 'rocket';
   grenadeType?: GrenadeKind;
   ammoType?: AmmoType;
   weaponId?: WeaponId;
@@ -457,9 +485,22 @@ function segmentsIntersectT(
 }
 
 function getOpticKindForWeapon(weaponId: WeaponId): OpticKind {
-  if (weaponId === 'awm' || weaponId === 'm24' || weaponId === 'mk14') return 'scope';
-  if (weaponId === 'mk18' || weaponId === 'scar_h' || weaponId === 'ak103') return 'acog';
-  if (weaponId === 'usp45') return 'iron';
+  const spec = WEAPON_CATALOG[weaponId];
+  if (!spec) return 'holo';
+  if (spec.weaponClass === 'sniper') return 'scope';
+  if (spec.weaponClass === 'dmr') return weaponId === 'vss' ? 'holo' : 'scope';
+  if (
+    spec.weaponClass === 'battle_rifle' ||
+    spec.weaponClass === 'lmg' ||
+    weaponId === 'mk18' ||
+    weaponId === 'm4a1' ||
+    weaponId === 'ak103'
+  ) {
+    return 'acog';
+  }
+  if (spec.weaponClass === 'pistol' || weaponId === 'm870' || spec.weaponClass === 'launcher') {
+    return 'iron';
+  }
   return 'holo';
 }
 
@@ -596,9 +637,11 @@ export class ArenaPhysicsEngine {
   public pendingEvents: ArenaEventSnapshot[] = [];
   public map: ArenaMapData;
   public weather: WeatherMode;
+  public teamCount = DEFAULT_TEAM_COUNT;
   public elapsedTime = 0;
   public zoneRadius = 960;
   public navGrid: ArenaNavGrid;
+  private squadBlackboards: SquadBlackboard[] = [];
   private navDirty = false;
   private doorNavDirty = false;
   private nextProjId = 1;
@@ -858,6 +901,7 @@ export class ArenaPhysicsEngine {
     eventTeam: number
   ): void {
     this.markSoldierDead(victim);
+    this.navGrid.stampInfluence(victim.x, victim.y, 145, 2.8);
     const validKill = Boolean(killer && killer.team !== victim.team);
     const actorId = validKill && killer ? killer.id : -1;
     if (validKill && killer) {
@@ -1353,6 +1397,7 @@ export class ArenaPhysicsEngine {
     weapon: ArenaWeaponKind = 'frag'
   ): void {
     this.pushEvent('explosion', ex, ey, team, radius, ownerId, -1, weapon);
+    this.navGrid.stampInfluence(ex, ey, radius + 35, 3.2);
     const owner = ownerId >= 0 ? this.soldiers[ownerId] : null;
     const isEnvironmentalBarrel = weapon === 'barrel';
     const isFrag = weapon === 'frag';
@@ -1474,14 +1519,21 @@ export class ArenaPhysicsEngine {
     seed: number
   ): { weaponId: WeaponId; ammoType: AmmoType } {
     const options = ROLE_WEAPONS[role];
-    const weaponId = options[(team + slot + Math.abs(seed)) % options.length];
+    const weaponId = options[(team * 3 + slot * 5 + Math.abs(seed)) % options.length];
+    const wClass = WEAPON_CATALOG[weaponId]?.weaponClass ?? 'rifle';
     let ammoType: AmmoType = 'fmj';
     const roll = (team * 5 + slot * 3 + Math.abs(seed)) % 3;
-    if (role === 'sniper') {
-      ammoType = roll === 0 ? 'ap' : roll === 1 ? 'fmj' : 'ap';
-    } else if (weaponId === 'p90' || weaponId === 'scar_h') {
+    if (wClass === 'sniper' || wClass === 'dmr' || wClass === 'battle_rifle' || wClass === 'lmg') {
+      ammoType = roll === 1 ? 'fmj' : 'ap';
+    } else if (weaponId === 'p90' || weaponId === 'mp7' || weaponId === 'deagle') {
       ammoType = roll === 2 ? 'fmj' : 'ap';
-    } else if (weaponId === 'm870' || weaponId === 'vector' || weaponId === 'usp45') {
+    } else if (
+      wClass === 'shotgun' ||
+      weaponId === 'vector' ||
+      weaponId === 'ump45' ||
+      weaponId === 'usp45' ||
+      weaponId === 'famas'
+    ) {
       ammoType = roll === 0 ? 'jhp' : 'fmj';
     } else {
       ammoType = roll === 0 ? 'fmj' : roll === 1 ? 'ap' : 'jhp';
@@ -1497,6 +1549,7 @@ export class ArenaPhysicsEngine {
   ): void {
     this.map = map;
     this.weather = weather;
+    this.teamCount = clampTeamCount(map.teamCount ?? map.teamSpawns.length);
     this.elapsedTime = 0;
     this.zoneRadius = 960;
     this.soldiers.length = 0;
@@ -1508,6 +1561,17 @@ export class ArenaPhysicsEngine {
     this.fireZones = [];
     this.pendingEvents = [];
     this.reinforcedTeams.clear();
+    this.squadBlackboards = Array.from({ length: this.teamCount }, () => ({
+      focusTarget: null,
+      woundedAlly: null,
+      downedAlly: null,
+      hasRecon: false,
+      contacts: new Map<number, ContactMemoryEntry>(),
+      suppressorId: -1,
+      flankerId: -1,
+      breacherId: -1,
+      breachDoorId: -1,
+    }));
     this.nextProjId = 1;
     this.nextSmokeId = 1;
     this.nextDroneId = 1;
@@ -1522,6 +1586,7 @@ export class ArenaPhysicsEngine {
     }
     this.doors = (map.doors ?? []).map((d) => ({ ...d }));
     this.navGrid = new ArenaNavGrid(map);
+    this.navGrid.clearInfluence();
     this.navGrid.updateDoors(this.doors);
     this.navDirty = false;
     this.doorNavDirty = false;
@@ -1530,8 +1595,8 @@ export class ArenaPhysicsEngine {
     const cy = map.height * 0.5;
 
     let idCounter = 0;
-    for (let team = 0; team < 3; team++) {
-      const spawns = map.teamSpawns[team];
+    for (let team = 0; team < this.teamCount; team++) {
+      const spawns = map.teamSpawns[team] ?? map.teamSpawns[0];
       for (let slot = 0; slot < 5; slot++) {
         const role = SQUAD_ROLE_PATTERN[slot];
         const cfg = ROLE_CONFIG[role];
@@ -1624,6 +1689,9 @@ export class ArenaPhysicsEngine {
           kickTimer: 0,
           juggernautTimer: 0,
           lastStreakKind: undefined,
+          lastEnemyX: cx,
+          lastEnemyY: cy,
+          lastEnemyTime: -99,
           pendingGrenade: undefined,
         });
         idCounter++;
@@ -1642,6 +1710,13 @@ export class ArenaPhysicsEngine {
     this.elapsedTime += DT;
     const cx = this.map.width * 0.5;
     const cy = this.map.height * 0.5;
+
+    // Capa 1: Decaimiento del mapa de influencia espacial y registro de zonas de napalm activas
+    this.navGrid.decayInfluence(DT);
+    for (let fzIdx = 0; fzIdx < this.fireZones.length; fzIdx++) {
+      const fz = this.fireZones[fzIdx];
+      this.navGrid.stampInfluence(fz.x, fz.y, fz.radius + 18, 0.32 * DT * 10);
+    }
 
     // Anillo de cierre en muerte súbita después de 32s
     if (this.elapsedTime > RING_START_SEC) {
@@ -1674,7 +1749,7 @@ export class ArenaPhysicsEngine {
     }
     this.stepDoors();
 
-    // Mapa dinámico de zonas de peligro (granadas + corredores de ataque aéreo)
+    // Mapa dinámico de zonas de peligro (granadas + ataques aéreos + calor de influencia táctica)
     this.navGrid.clearHazards();
     for (let pIdx = 0; pIdx < this.projectiles.length; pIdx++) {
       const pr = this.projectiles[pIdx];
@@ -1695,19 +1770,38 @@ export class ArenaPhysicsEngine {
         });
       }
     }
+    this.navGrid.applyInfluenceToHazards(0.45);
 
-    // Pizarra táctica de escuadrón: drones recon comparten visión y priorizan un objetivo de fuego concentrado
-    const teamHasRecon: boolean[] = [false, false, false];
+    // Capa 2: Pizarra de escuadrón (Blackboard) + memoria de contactos + roles de Fuego de Supresión / Flanqueo / Brecha
+    const teamHasRecon: boolean[] = new Array(this.teamCount).fill(false);
     for (let dIdx = 0; dIdx < this.drones.length; dIdx++) {
       const dr = this.drones[dIdx];
-      if (dr.kind === 'recon' && dr.stunTimer <= 0) {
+      if (dr.kind === 'recon' && dr.stunTimer <= 0 && dr.team >= 0 && dr.team < this.teamCount) {
         teamHasRecon[dr.team] = true;
       }
     }
-    const teamFocusTarget: (PhysicsSoldier | null)[] = [null, null, null];
-    const teamWoundedAlly: (PhysicsSoldier | null)[] = [null, null, null];
-    const teamDownedAlly: (PhysicsSoldier | null)[] = [null, null, null];
-    for (let t = 0; t < 3; t++) {
+    const teamFocusTarget: (PhysicsSoldier | null)[] = new Array(this.teamCount).fill(null);
+    const teamWoundedAlly: (PhysicsSoldier | null)[] = new Array(this.teamCount).fill(null);
+    const teamDownedAlly: (PhysicsSoldier | null)[] = new Array(this.teamCount).fill(null);
+
+    for (let t = 0; t < this.teamCount; t++) {
+      const bb = this.squadBlackboards[t];
+      bb.hasRecon = teamHasRecon[t];
+      bb.focusTarget = null;
+      bb.woundedAlly = null;
+      bb.downedAlly = null;
+      bb.suppressorId = -1;
+      bb.flankerId = -1;
+      bb.breacherId = -1;
+      bb.breachDoorId = -1;
+
+      for (const [eid, entry] of bb.contacts) {
+        const en = this.soldiers[eid];
+        if (!en || !en.alive || en.downed || this.elapsedTime - entry.seenAt > 6.5) {
+          bb.contacts.delete(eid);
+        }
+      }
+
       let lowestHpRatio = 0.85;
       let lowestDownedTimer = Infinity;
       let squadCx = 0;
@@ -1732,6 +1826,9 @@ export class ArenaPhysicsEngine {
           teamWoundedAlly[t] = sol;
         }
       }
+      bb.woundedAlly = teamWoundedAlly[t];
+      bb.downedAlly = teamDownedAlly[t];
+
       if (aliveMembers > 0) {
         squadCx /= aliveMembers;
         squadCy /= aliveMembers;
@@ -1739,14 +1836,78 @@ export class ArenaPhysicsEngine {
         for (let e = 0; e < this.soldiers.length; e++) {
           const en = this.soldiers[e];
           if (!en.alive || en.downed || en.team === t) continue;
+          const mem = bb.contacts.get(en.id);
           const d = Math.hypot(en.x - squadCx, en.y - squadCy);
-          const hpBonus = (1 - en.hp / en.maxHp) * 140;
-          const roleBonus = en.role === 'medic' ? 65 : en.role === 'sniper' ? 50 : 0;
-          const reconBonus = teamHasRecon[t] ? 40 : 0;
-          const sc = hpBonus + roleBonus + reconBonus - d * 0.45;
+          const hpBonus = (1 - en.hp / en.maxHp) * 110;
+          const roleBonus = en.role === 'medic' ? 32 : en.role === 'sniper' ? 24 : 0;
+          const reconBonus = teamHasRecon[t] ? 35 : 0;
+          const knownBonus = mem ? 55 : 0;
+          const sc = hpBonus + roleBonus + reconBonus + knownBonus - d * 0.55;
           if (sc > bestEnemyScore) {
             bestEnemyScore = sc;
             teamFocusTarget[t] = en;
+          }
+        }
+        bb.focusTarget = teamFocusTarget[t];
+
+        // Asignar pareja táctica Overwatch / Supresión + Flanqueador + Breacher si hay objetivo
+        if (bb.focusTarget) {
+          const focus = bb.focusTarget;
+          let bestSupScore = -Infinity;
+          let bestFlankScore = -Infinity;
+          for (let m = 0; m < this.soldiers.length; m++) {
+            const sol = this.soldiers[m];
+            if (!sol.alive || sol.downed || sol.team !== t) continue;
+            const wClass = WEAPON_CATALOG[sol.weaponId]?.weaponClass;
+            const hasLoS = hasLineOfSight(sol.x, sol.y, focus.x, focus.y, this.map.obstacles, this.smokeClouds);
+            const supScore =
+              (wClass === 'lmg' ? 95 : wClass === 'battle_rifle' ? 60 : sol.role === 'sniper' ? 55 : sol.role === 'assault' ? 35 : 0) +
+              (hasLoS ? 45 : 0) +
+              (sol.inCover ? 22 : 0) +
+              (sol.ammo > sol.maxAmmo * 0.25 ? 18 : -40);
+            if (supScore > bestSupScore) {
+              bestSupScore = supScore;
+              bb.suppressorId = sol.id;
+            }
+          }
+          for (let m = 0; m < this.soldiers.length; m++) {
+            const sol = this.soldiers[m];
+            if (!sol.alive || sol.downed || sol.team !== t || sol.id === bb.suppressorId) continue;
+            const dFocus = Math.hypot(sol.x - focus.x, sol.y - focus.y);
+            const flankScore =
+              (sol.role === 'cqb' ? 85 : sol.role === 'assault' ? 50 : sol.role === 'medic' ? (bb.woundedAlly ? -30 : 10) : -40) +
+              (sol.hp / sol.maxHp) * 45 -
+              dFocus * 0.08;
+            if (flankScore > bestFlankScore) {
+              bestFlankScore = flankScore;
+              bb.flankerId = sol.id;
+            }
+          }
+
+          // Detectar puerta cerrada cercana entre algún operador y el foco enemigo para planificar brecha GOAP
+          let bestDoorScore = -Infinity;
+          for (let dIdx = 0; dIdx < this.doors.length; dIdx++) {
+            const dr = this.doors[dIdx];
+            if (dr.state !== 'closed') continue;
+            const seg = getDoorSegment(dr);
+            const dmx = (seg.x1 + seg.x2) * 0.5;
+            const dmy = (seg.y1 + seg.y2) * 0.5;
+            for (let m = 0; m < this.soldiers.length; m++) {
+              const sol = this.soldiers[m];
+              if (!sol.alive || sol.downed || sol.team !== t) continue;
+              const dSolDoor = Math.hypot(sol.x - dmx, sol.y - dmy);
+              if (dSolDoor > 205) continue;
+              const cross = segmentsIntersectT(sol.x, sol.y, focus.x, focus.y, seg.x1, seg.y1, seg.x2, seg.y2);
+              if (cross === null && (dSolDoor > 135 || !hasLineOfSight(sol.x, sol.y, dmx, dmy, this.map.obstacles, []))) {
+                continue;
+              }
+              const doorScore = (cross !== null ? 110 : 20) - dSolDoor * 0.4 + (sol.role === 'cqb' ? 35 : 0);
+              if (doorScore > bestDoorScore) {
+                bestDoorScore = doorScore;
+                bb.breacherId = sol.id;
+                bb.breachDoorId = dr.id;
+              }
+            }
           }
         }
       }
@@ -1899,10 +2060,11 @@ export class ArenaPhysicsEngine {
         s.rays[r] = castObstacleRay(s.x, s.y, Math.cos(ra), Math.sin(ra), this.map);
       }
 
-      // Buscar enemigo en pie más cercano (priorizando línea de tiro visible sin humo)
+      // Buscar enemigo en pie más cercano (priorizando línea de tiro visible sin humo) y registrar memoria de contactos
       let bestEnemy: PhysicsSoldier | null = null;
       let bestEnemyDist = Infinity;
       let bestEnemyVisible = false;
+      const bb = this.squadBlackboards[s.team];
 
       for (let j = 0; j < this.soldiers.length; j++) {
         const o = this.soldiers[j];
@@ -1911,10 +2073,37 @@ export class ArenaPhysicsEngine {
         const vis =
           d <= visionRange &&
           hasLineOfSight(s.x, s.y, o.x, o.y, this.map.obstacles, this.smokeClouds);
+        if (vis && bb) {
+          bb.contacts.set(o.id, {
+            enemyId: o.id,
+            x: o.x,
+            y: o.y,
+            vx: o.vx,
+            vy: o.vy,
+            seenAt: this.elapsedTime,
+            team: o.team,
+          });
+        }
         if ((vis && !bestEnemyVisible) || (vis === bestEnemyVisible && d < bestEnemyDist)) {
           bestEnemy = o;
           bestEnemyDist = d;
           bestEnemyVisible = vis;
+        }
+      }
+      if (bestEnemy && bestEnemyVisible) {
+        s.lastEnemyX = bestEnemy.x;
+        s.lastEnemyY = bestEnemy.y;
+        s.lastEnemyTime = this.elapsedTime;
+      } else if (bb && bb.contacts.size > 0) {
+        let closestMemDist = Infinity;
+        for (const mem of bb.contacts.values()) {
+          const md = Math.hypot(mem.x - s.x, mem.y - s.y);
+          if (md < closestMemDist) {
+            closestMemDist = md;
+            s.lastEnemyX = mem.x;
+            s.lastEnemyY = mem.y;
+            s.lastEnemyTime = mem.seenAt;
+          }
         }
       }
 
@@ -2037,7 +2226,6 @@ export class ArenaPhysicsEngine {
       const actCmd = out[3];
       const aimCmd = out[4];
       const crouchCmd = out[5];
-      const _jumpCmd = out[6];
       const utilityCmd = out[7];
 
       const isStunned = s.stunTimer > 0;
@@ -2086,7 +2274,7 @@ export class ArenaPhysicsEngine {
         }
       }
 
-      // Pizarra táctica: decidir estado de IA híbrida (reglas tácticas + sesgos evolutivos de red neuronal)
+      // Capa 3 & 4: Utility AI con memoria de contactos + Planificador GOAP (puertas, cobertura, terreno elevado)
       s.repathTimer = Math.max(0, s.repathTimer - DT);
       const squadFocus = teamFocusTarget[s.team];
       const woundedAlly = teamWoundedAlly[s.team];
@@ -2094,6 +2282,9 @@ export class ArenaPhysicsEngine {
       const primaryEnemy = bestEnemy ?? squadFocus;
       const slot = s.id % 5;
       const flankSide = slot === 1 || slot === 4 ? 1 : -1;
+      const hasRecentMemory = this.elapsedTime - s.lastEnemyTime <= 5.5;
+      const memTargetX = primaryEnemy ? primaryEnemy.x : hasRecentMemory ? s.lastEnemyX : cx;
+      const memTargetY = primaryEnemy ? primaryEnemy.y : hasRecentMemory ? s.lastEnemyY : cy;
 
       // Determinar si este operador es quien debe acudir a reanimar al compañero caído
       let shouldReviveDowned = false;
@@ -2101,7 +2292,6 @@ export class ArenaPhysicsEngine {
         if (s.role === 'medic') {
           shouldReviveDowned = true;
         } else {
-          // Si no hay médico disponible en pie, acude el compañero sano más cercano
           let medicAvailable = false;
           let closerStandingAlly = false;
           const myDist = Math.hypot(downedAlly.x - s.x, downedAlly.y - s.y);
@@ -2132,21 +2322,133 @@ export class ArenaPhysicsEngine {
         }
       }
 
+      // Planificador GOAP: detectar puerta cerrada para brecha/apertura táctica
+      let goapDoorTarget: { door: ArenaDoor; mx: number; my: number; dist: number } | null = null;
+      if (bb && bb.breacherId === s.id && bb.breachDoorId >= 0) {
+        let door: ArenaDoor | undefined;
+        for (let dIdx = 0; dIdx < this.doors.length; dIdx++) {
+          const dr = this.doors[dIdx];
+          if (dr.id === bb.breachDoorId && dr.state === 'closed') {
+            door = dr;
+            break;
+          }
+        }
+        if (door) {
+          const seg = getDoorSegment(door);
+          const mx = (seg.x1 + seg.x2) * 0.5;
+          const my = (seg.y1 + seg.y2) * 0.5;
+          const dist = Math.hypot(s.x - mx, s.y - my);
+          goapDoorTarget = { door, mx, my, dist };
+          if (dist < 48 && !isStunned && !isFlashed) {
+            if (s.role === 'cqb' || s.role === 'assault') {
+              door.state = 'open';
+              door.targetAngle = 0.94;
+              door.openAngle = Math.max(door.openAngle, 0.55);
+              s.kickTimer = 0.35;
+              s.tacticalAction = 'kick_door';
+              this.doorNavDirty = true;
+              this.pushEvent('door_breach', mx, my, s.team, door.length, s.id, -1);
+            } else {
+              door.state = 'ajar';
+              door.targetAngle = 0.85;
+              s.tacticalAction = 'peek_door';
+              this.pushEvent('door_open', mx, my, s.team, door.length, s.id, -1);
+            }
+          }
+        }
+      }
+
       // Umbral adaptativo de retirada modulado por la red neuronal (más cauteloso o agresivo según evolución)
       const retreatHpRatio = Math.max(0.28, Math.min(0.55, 0.40 - fwdCmd * 0.12));
+      const hpRatio = s.hp / Math.max(1, s.maxHp);
+      const localHeat = this.navGrid.getInfluenceAt(s.x, s.y);
+      const isSuppressor = Boolean(bb && bb.suppressorId === s.id);
+      const isFlanker = Boolean(bb && bb.flankerId === s.id);
+      let standingOnFire = false;
+      for (let fzIdx = 0; fzIdx < this.fireZones.length; fzIdx++) {
+        const fz = this.fireZones[fzIdx];
+        const r = fz.radius + 14;
+        const dx = s.x - fz.x;
+        const dy = s.y - fz.y;
+        if (dx * dx + dy * dy <= r * r) {
+          standingOnFire = true;
+          break;
+        }
+      }
+
+      // Puntuación Utility AI (0..1) por intención táctica combinando estado, entorno, influencia y salida neuronal
+      const uEvade =
+        incomingAirstrikeThreat > 0.22 || incomingGrenadeThreat > 0.45 || standingOnFire ? 1.0 : 0.0;
+      const uRingReturn = distCenter > this.zoneRadius * 0.88 ? 0.96 : 0.0;
+      const uRevive = shouldReviveDowned && downedAlly ? 0.93 : 0.0;
+      const uBandage =
+        s.bleedRate > 0 && (s.inCover || !bestEnemyVisible) && !s.reloading && !s.pendingGrenade ? 0.89 : 0.0;
+      const uReloadCover =
+        s.reloading && primaryEnemy && (bestEnemyVisible || s.suppression > 45 || nearCoverDist < 110) ? 0.85 : 0.0;
+      const uReloadHold = s.reloading && !bestEnemyVisible && uReloadCover === 0 ? 0.84 : 0.0;
+      const uResupply = nearbySupply ? 0.81 : 0.0;
+      const uRetreatCover =
+        (hpRatio < retreatHpRatio || s.suppression > 62) && primaryEnemy && !s.inCover ? 0.78 : 0.0;
+      const uMedicHeal = s.role === 'medic' && woundedAlly && woundedAlly.id !== s.id && s.hp > 32 ? 0.83 : 0.0;
+      const uDoorBreach = goapDoorTarget && goapDoorTarget.dist < 175 && !bestEnemyVisible ? 0.69 : 0.0;
+      const uHighGround =
+        (s.role === 'sniper' || (s.role === 'assault' && isSuppressor && bestEnemyVisible)) &&
+        s.groundZ < 10 &&
+        (!bestEnemy || bestEnemyDist > 230) &&
+        crouchCmd > -0.2
+          ? 0.56 + Math.max(0, crouchCmd) * 0.12
+          : 0.0;
+      const uFlankScore =
+        !bestEnemyVisible && (primaryEnemy || hasRecentMemory)
+          ? 0.54 + (isFlanker ? 0.16 : 0) + Math.max(0, fwdCmd) * 0.1
+          : bestEnemy && bestEnemyVisible && (s.role === 'cqb' || isFlanker) && bestEnemyDist > 125
+            ? 0.58 + (isFlanker ? 0.14 : 0) + Math.max(0, fwdCmd) * 0.08
+            : 0.0;
+      const uHoldSniper = s.role === 'sniper' && bestEnemy && bestEnemyVisible ? 0.67 : 0.0;
+      const uEngage = bestEnemy && bestEnemyVisible ? 0.55 + (1 - Math.min(1, localHeat / 6)) * 0.1 : 0.0;
 
       let nextState: SoldierAIState = 'advance';
-      let goalX = primaryEnemy ? primaryEnemy.x : cx;
-      let goalY = primaryEnemy ? primaryEnemy.y : cy;
-
+      let goalX = memTargetX;
+      let goalY = memTargetY;
       const preferElevation = s.role === 'sniper' || s.role === 'assault';
 
-      if (incomingAirstrikeThreat > 0.22 || incomingGrenadeThreat > 0.45) {
+      const maxUtil = Math.max(
+        uEvade,
+        uRingReturn,
+        uRevive,
+        uBandage,
+        uReloadCover,
+        uReloadHold,
+        uResupply,
+        uRetreatCover,
+        uMedicHeal,
+        uDoorBreach,
+        uHoldSniper,
+        uHighGround,
+        uFlankScore,
+        uEngage
+      );
+
+      if (uEvade >= maxUtil && uEvade > 0) {
         nextState = 'evade_hazard';
         s.bandageTimer = Math.max(0, s.bandageTimer - DT);
         if (incomingAirstrikeThreat > 0.22) {
           goalX = Math.max(40, Math.min(this.map.width - 40, s.x + evadeStrikeX * 190));
           goalY = Math.max(40, Math.min(this.map.height - 40, s.y + evadeStrikeY * 190));
+        } else if (standingOnFire) {
+          let fxSum = 0;
+          let fySum = 0;
+          for (let fzIdx = 0; fzIdx < this.fireZones.length; fzIdx++) {
+            const fz = this.fireZones[fzIdx];
+            const d = Math.hypot(s.x - fz.x, s.y - fz.y) || 1;
+            if (d <= fz.radius + 32) {
+              fxSum += (s.x - fz.x) / d;
+              fySum += (s.y - fz.y) / d;
+            }
+          }
+          const fl = Math.hypot(fxSum, fySum) || 1;
+          goalX = Math.max(40, Math.min(this.map.width - 40, s.x + (fxSum / fl) * 140));
+          goalY = Math.max(40, Math.min(this.map.height - 40, s.y + (fySum / fl) * 140));
         } else {
           let gxSum = 0;
           let gySum = 0;
@@ -2163,11 +2465,11 @@ export class ArenaPhysicsEngine {
           goalX = Math.max(40, Math.min(this.map.width - 40, s.x + (gxSum / gl) * 160));
           goalY = Math.max(40, Math.min(this.map.height - 40, s.y + (gySum / gl) * 160));
         }
-      } else if (distCenter > this.zoneRadius * 0.88) {
+      } else if (uRingReturn >= maxUtil && uRingReturn > 0) {
         nextState = 'advance';
         goalX = cx + flankSide * 48;
         goalY = cy;
-      } else if (shouldReviveDowned && downedAlly) {
+      } else if (uRevive >= maxUtil && downedAlly) {
         nextState = 'revive_ally';
         goalX = downedAlly.x;
         goalY = downedAlly.y;
@@ -2189,7 +2491,7 @@ export class ArenaPhysicsEngine {
             this.pushEvent('revive', downedAlly.x, downedAlly.y, s.team, 26, s.id, downedAlly.id);
           }
         }
-      } else if (s.bleedRate > 0 && (s.inCover || !bestEnemyVisible) && !s.reloading && !s.pendingGrenade) {
+      } else if (uBandage >= maxUtil && uBandage > 0) {
         nextState = 'bandage';
         goalX = s.x;
         goalY = s.y;
@@ -2203,7 +2505,7 @@ export class ArenaPhysicsEngine {
           s.healTimer = 0.25;
           this.pushEvent('bandage', s.x, s.y, s.team, 22, s.id, s.id);
         }
-      } else if (s.reloading && primaryEnemy) {
+      } else if (uReloadCover >= maxUtil && primaryEnemy) {
         nextState = 'reload_cover';
         const cover = this.navGrid.findCoverPoint(
           s.x,
@@ -2211,18 +2513,23 @@ export class ArenaPhysicsEngine {
           primaryEnemy.x,
           primaryEnemy.y,
           240,
-          preferElevation
+          false
         );
         if (cover) {
           goalX = cover.x;
           goalY = cover.y;
         }
-      } else if (nearbySupply) {
+      } else if (uReloadHold >= maxUtil && uReloadHold > 0) {
+        nextState = 'hold_angle';
+        goalX = s.x;
+        goalY = s.y;
+        s.crouching = true;
+      } else if (uResupply >= maxUtil && nearbySupply) {
         nextState = 'take_cover';
         goalX = nearbySupply.x;
         goalY = nearbySupply.y;
-      } else if ((s.hp < s.maxHp * retreatHpRatio || s.suppression > 62) && primaryEnemy && !s.inCover) {
-        nextState = s.suppression > 62 && s.hp >= s.maxHp * retreatHpRatio ? 'take_cover' : 'retreat';
+      } else if (uRetreatCover >= maxUtil && primaryEnemy) {
+        nextState = s.suppression > 62 && hpRatio >= retreatHpRatio ? 'take_cover' : 'retreat';
         const cover = this.navGrid.findCoverPoint(
           s.x,
           s.y,
@@ -2241,7 +2548,7 @@ export class ArenaPhysicsEngine {
           goalX = Math.max(45, Math.min(this.map.width - 45, s.x + (ax / al) * 180));
           goalY = Math.max(45, Math.min(this.map.height - 45, s.y + (ay / al) * 180));
         }
-      } else if (s.role === 'medic' && woundedAlly && woundedAlly.id !== s.id && s.hp > 32) {
+      } else if (uMedicHeal >= maxUtil && woundedAlly) {
         nextState = 'heal_ally';
         const distToWounded = Math.hypot(woundedAlly.x - s.x, woundedAlly.y - s.y);
         if (distToWounded > 125 && bestEnemy && bestEnemyVisible) {
@@ -2264,7 +2571,11 @@ export class ArenaPhysicsEngine {
           goalX = woundedAlly.x;
           goalY = woundedAlly.y;
         }
-      } else if (s.role === 'sniper' && bestEnemy && bestEnemyVisible) {
+      } else if (uDoorBreach >= maxUtil && goapDoorTarget) {
+        nextState = 'breach';
+        goalX = goapDoorTarget.mx;
+        goalY = goapDoorTarget.my;
+      } else if (uHoldSniper >= maxUtil && bestEnemy) {
         if (bestEnemyDist < 260) {
           nextState = 'retreat';
           const cover = this.navGrid.findCoverPoint(
@@ -2290,12 +2601,23 @@ export class ArenaPhysicsEngine {
           goalX = s.x;
           goalY = s.y;
         }
+      } else if (uHighGround >= maxUtil && uHighGround > 0) {
+        const highPt = this.navGrid.findBestHighGround(s.x, s.y, memTargetX, memTargetY, 340);
+        if (highPt && Math.hypot(highPt.x - s.x, highPt.y - s.y) > 42) {
+          nextState = 'advance';
+          goalX = highPt.x;
+          goalY = highPt.y;
+        } else {
+          nextState = 'hold_angle';
+          goalX = s.x;
+          goalY = s.y;
+        }
       } else if (bestEnemy && bestEnemyVisible) {
         if (bestEnemy.flashedTimer > 0 && (s.role === 'cqb' || s.role === 'assault')) {
           nextState = 'breach';
           goalX = bestEnemy.x;
           goalY = bestEnemy.y;
-        } else if (s.role === 'cqb' && bestEnemyDist > 125) {
+        } else if (uFlankScore >= maxUtil && bestEnemyDist > 125) {
           nextState = 'flank';
           const fp = this.navGrid.findFlankPoint(s.x, s.y, bestEnemy.x, bestEnemy.y, flankSide, 85);
           goalX = fp.x;
@@ -2319,12 +2641,12 @@ export class ArenaPhysicsEngine {
           goalX = bestEnemy.x;
           goalY = bestEnemy.y;
         }
-      } else if (primaryEnemy) {
+      } else if (primaryEnemy || hasRecentMemory) {
         nextState = 'flank';
         const baseDesiredDist = s.role === 'sniper' ? 380 : s.role === 'cqb' ? 95 : 210;
         const desiredDist = baseDesiredDist + ((slot % 3) - 1) * 32;
         const activeFlank = s.stallTicks >= 10 ? -flankSide : flankSide;
-        const fp = this.navGrid.findFlankPoint(s.x, s.y, primaryEnemy.x, primaryEnemy.y, activeFlank, desiredDist);
+        const fp = this.navGrid.findFlankPoint(s.x, s.y, memTargetX, memTargetY, activeFlank, desiredDist);
         goalX = fp.x;
         goalY = fp.y;
       }
@@ -2345,11 +2667,12 @@ export class ArenaPhysicsEngine {
       s.aiState = nextState;
 
       // Recalcular ruta A* de forma escalonada o cuando cambia el estado/objetivo
+      const directVisibleBreach = nextState === 'breach' && Boolean(bestEnemy && bestEnemyVisible);
       const goalMoved = Math.hypot(goalX - s.aiGoalX, goalY - s.aiGoalY);
       if (
         nextState !== 'hold_angle' &&
         nextState !== 'engage' &&
-        nextState !== 'breach' &&
+        !directVisibleBreach &&
         nextState !== 'bandage' &&
         (stateChanged || s.repathTimer <= 0 || goalMoved > 68 || s.aiPath.length === 0)
       ) {
@@ -2357,7 +2680,7 @@ export class ArenaPhysicsEngine {
         s.aiGoalY = goalY;
         s.aiPath = this.navGrid.findPath(s.x, s.y, goalX, goalY, 6, nextState !== 'evade_hazard');
         s.repathTimer = nextState === 'evade_hazard' ? 0.14 : 0.22 + (s.id % 5) * 0.03;
-      } else if (nextState === 'engage' || nextState === 'hold_angle' || nextState === 'breach' || nextState === 'bandage') {
+      } else if (nextState === 'engage' || nextState === 'hold_angle' || directVisibleBreach || nextState === 'bandage') {
         s.aiPath = [];
       }
 
@@ -2416,12 +2739,12 @@ export class ArenaPhysicsEngine {
       // Cálculo de velocidad combinando ruta A*, separación de aliados y modulación neuronal
       let desiredMoveX = 0;
       let desiredMoveY = 0;
-      const useNavPath = Boolean(activeWp) && nextState !== 'engage' && nextState !== 'hold_angle' && nextState !== 'breach' && nextState !== 'bandage';
+      const useNavPath = Boolean(activeWp) && nextState !== 'engage' && nextState !== 'hold_angle' && !directVisibleBreach && nextState !== 'bandage';
 
       if (nextState === 'bandage') {
         desiredMoveX = 0;
         desiredMoveY = 0;
-      } else if (nextState === 'breach' && bestEnemy) {
+      } else if (directVisibleBreach && bestEnemy) {
         const bdx = bestEnemy.x - s.x;
         const bdy = bestEnemy.y - s.y;
         const bl = Math.hypot(bdx, bdy) || 1;
@@ -2437,8 +2760,13 @@ export class ArenaPhysicsEngine {
         desiredMoveX = dirX - dirY * strafeBias;
         desiredMoveY = dirY + dirX * strafeBias;
       } else if (nextState === 'hold_angle') {
-        desiredMoveX = lx * strafeCmd * 0.18;
-        desiredMoveY = ly * strafeCmd * 0.18;
+        if (s.reloading) {
+          desiredMoveX = 0;
+          desiredMoveY = 0;
+        } else {
+          desiredMoveX = lx * strafeCmd * 0.18;
+          desiredMoveY = ly * strafeCmd * 0.18;
+        }
       } else {
         let moveFwd = fwdCmd;
         let moveStrafe = strafeCmd;
@@ -2656,7 +2984,20 @@ export class ArenaPhysicsEngine {
         }
       }
 
-      // Lanzamiento táctico estricto de granadas (incluyendo Flashbangs para breach CQB)
+      // Lanzamiento táctico estricto + GOAP de granadas (flush tras cobertura, smoke en cruce peligroso o flash tras brecha)
+      const goapGrenadeTarget =
+        bestEnemy && bestEnemyVisible
+          ? bestEnemy
+          : primaryEnemy && this.elapsedTime - s.lastEnemyTime < 2.8
+            ? primaryEnemy
+            : null;
+      const goapDist = goapGrenadeTarget ? Math.hypot(goapGrenadeTarget.x - s.x, goapGrenadeTarget.y - s.y) : Infinity;
+      const goapFlushUrgency =
+        goapGrenadeTarget && (goapGrenadeTarget.inCover || goapGrenadeTarget.braced || goapGrenadeTarget.crouching || !bestEnemyVisible)
+          ? 0.82
+          : localHeat > 1.75
+            ? 0.78
+            : 0.0;
       if (
         !isStunned &&
         !isFlashed &&
@@ -2664,14 +3005,13 @@ export class ArenaPhysicsEngine {
         !s.reloading &&
         s.grenadeCd <= 0 &&
         s.grenadeQueue.length > 0 &&
-        bestEnemy &&
-        bestEnemyVisible &&
-        bestEnemyDist >= 105 &&
-        bestEnemyDist < 345 &&
-        utilityCmd > 0.32
+        goapGrenadeTarget &&
+        goapDist >= 105 &&
+        goapDist < 345 &&
+        (utilityCmd > 0.32 || (goapFlushUrgency >= 0.78 && utilityCmd > -0.15))
       ) {
-        const leadTx = Math.max(30, Math.min(this.map.width - 30, bestEnemy.x + bestEnemy.vx * 0.38));
-        const leadTy = Math.max(30, Math.min(this.map.height - 30, bestEnemy.y + bestEnemy.vy * 0.38));
+        const leadTx = Math.max(30, Math.min(this.map.width - 30, goapGrenadeTarget.x + goapGrenadeTarget.vx * 0.38));
+        const leadTy = Math.max(30, Math.min(this.map.height - 30, goapGrenadeTarget.y + goapGrenadeTarget.vy * 0.38));
         const gDist = Math.hypot(leadTx - s.x, leadTy - s.y) || 1;
         const gDirX = (leadTx - s.x) / gDist;
         const gDirY = (leadTy - s.y) / gDist;
@@ -2683,7 +3023,7 @@ export class ArenaPhysicsEngine {
           s.y + gDirY * checkReach,
           this.map.obstacles
         );
-        if (!tallBlockAhead && hasLineOfSight(s.x, s.y, leadTx, leadTy, this.map.obstacles, [])) {
+        if (!tallBlockAhead && (!bestEnemyVisible || hasLineOfSight(s.x, s.y, leadTx, leadTy, this.map.obstacles, []))) {
           let allyTooClose = false;
           let fragAllyTooClose = false;
           for (let j = 0; j < this.soldiers.length; j++) {
@@ -2698,54 +3038,93 @@ export class ArenaPhysicsEngine {
             }
           }
           let preferredType: GrenadeKind | undefined;
+          let throwTx = leadTx;
+          let throwTy = leadTy;
           if (
-            (s.hp < s.maxHp * 0.52 || bestEnemy.role === 'sniper' || allyTooClose) &&
+            (s.hp < s.maxHp * 0.52 || goapGrenadeTarget.role === 'sniper' || localHeat > 1.75 || allyTooClose) &&
             s.grenadeQueue.includes('smoke')
           ) {
             preferredType = 'smoke';
+            if (localHeat > 1.75) {
+              throwTx = Math.max(35, Math.min(this.map.width - 35, s.x + (leadTx - s.x) * 0.42));
+              throwTy = Math.max(35, Math.min(this.map.height - 35, s.y + (leadTy - s.y) * 0.42));
+            }
           } else if (
             !allyTooClose &&
-            (bestEnemy.inCover || bestEnemy.braced || bestEnemyDist < 240) &&
-            bestEnemy.flashedTimer <= 0 &&
+            (goapGrenadeTarget.inCover || goapGrenadeTarget.braced || goapDist < 240) &&
+            goapGrenadeTarget.flashedTimer <= 0 &&
             s.grenadeQueue.includes('flashbang')
           ) {
             preferredType = 'flashbang';
           } else if (
             !allyTooClose &&
-            (bestEnemy.aiming || bestEnemy.reloading || bestEnemy.crouching) &&
+            (goapGrenadeTarget.aiming || goapGrenadeTarget.reloading || goapGrenadeTarget.crouching) &&
             s.grenadeQueue.includes('emp')
           ) {
             preferredType = 'emp';
           } else if (!fragAllyTooClose && s.grenadeQueue.includes('frag')) {
             preferredType = 'frag';
           }
-          if (preferredType && this.startGrenadeWindup(s, leadTx, leadTy, preferredType)) {
+          if (preferredType && this.startGrenadeWindup(s, throwTx, throwTy, preferredType)) {
             s.grenadeCd = s.role === 'cqb' ? 3.8 : 4.8;
           }
         }
       }
 
-      // Disparo con arma de fuego (múltiples perdigones, fatiga/respiración, supresión, flinch, postura y apoyo)
+      // Disparo con arma de fuego + Fuego de Supresión coordinado desde el Suppressor de la pizarra
       const highGround = bestEnemy ? s.groundZ > bestEnemy.groundZ + 10 : false;
       const effectiveRange =
         (s.aiming ? wSpec.range * wSpec.aimRangeMult : wSpec.range) * (highGround ? 1.08 : 1.0);
+      const isLauncher = wSpec.weaponClass === 'launcher';
+      let launcherUnsafe = false;
+      if (isLauncher && bestEnemy) {
+        if (bestEnemyDist < 68) {
+          launcherUnsafe = true;
+        } else {
+          for (let j = 0; j < this.soldiers.length; j++) {
+            const ally = this.soldiers[j];
+            if (!ally.alive || ally.team !== s.team) continue;
+            if (Math.hypot(ally.x - bestEnemy.x, ally.y - bestEnemy.y) < 64) {
+              launcherUnsafe = true;
+              break;
+            }
+          }
+        }
+      }
+      const canSuppressLastKnown =
+        !bestEnemyVisible &&
+        !isLauncher &&
+        isSuppressor &&
+        s.ammo > s.maxAmmo * 0.35 &&
+        this.elapsedTime - s.lastEnemyTime <= 1.75 &&
+        Math.hypot(s.lastEnemyX - s.x, s.lastEnemyY - s.y) <= effectiveRange * 0.9 &&
+        !hasTallObstacleBlocking(s.x, s.y, s.lastEnemyX, s.lastEnemyY, this.map.obstacles);
+
+      const fireTargetX = bestEnemy && bestEnemyVisible ? bestEnemy.x : s.lastEnemyX;
+      const fireTargetY = bestEnemy && bestEnemyVisible ? bestEnemy.y : s.lastEnemyY;
+      const fireTargetDist = bestEnemy && bestEnemyVisible ? bestEnemyDist : Math.hypot(fireTargetX - s.x, fireTargetY - s.y);
+      const fireAngleErr =
+        bestEnemy && bestEnemyVisible
+          ? enemyAngleNorm
+          : normalizeAngle(Math.atan2(fireTargetY - s.y, fireTargetX - s.x) - s.angle) / Math.PI;
+
       if (
         !isStunned &&
+        !launcherUnsafe &&
         s.flashedTimer < 0.7 &&
         !s.reloading &&
         !s.pendingGrenade &&
         s.ammo > 0 &&
-        bestEnemy &&
-        bestEnemyVisible &&
-        bestEnemyDist <= effectiveRange &&
+        ((bestEnemy && bestEnemyVisible && bestEnemyDist <= effectiveRange) || canSuppressLastKnown) &&
         s.fireCd <= 0 &&
-        Math.abs(enemyAngleNorm) < (s.aiming ? 0.2 : 0.16) &&
+        Math.abs(fireAngleErr) < (s.aiming ? 0.2 : 0.16) &&
         actCmd > -0.35
       ) {
         s.ammo -= 1;
         s.shotsFired += 1;
-        s.fireCd = wSpec.fireCd * (s.suppression > 70 ? 1.25 : 1.0);
+        s.fireCd = wSpec.fireCd * (s.suppression > 70 ? 1.25 : 1.0) * (canSuppressLastKnown ? 1.15 : 1.0);
         s.firingTimer = 0.14;
+        this.navGrid.stampInfluence(s.x, s.y, 125, wSpec.weaponClass === 'lmg' ? 1.15 : 0.6);
 
         let spread = wSpec.spread * (1 + s.recoilBloom * 1.15);
         if (s.aiming) spread *= wSpec.aimSpreadMult;
@@ -2760,7 +3139,10 @@ export class ArenaPhysicsEngine {
         spread += (s.suppression / 100) * 0.075;
         if (s.flinchTimer > 0) spread += 0.14;
         if (s.flashedTimer > 0) spread += 0.34;
-        if (isInSmoke(s.x, s.y, this.smokeClouds) || isInSmoke(bestEnemy.x, bestEnemy.y, this.smokeClouds)) {
+        if (
+          isInSmoke(s.x, s.y, this.smokeClouds) ||
+          isInSmoke(fireTargetX, fireTargetY, this.smokeClouds)
+        ) {
           spread *= 2.4;
         }
         if (teamHasRecon[s.team]) {
@@ -2776,9 +3158,10 @@ export class ArenaPhysicsEngine {
         const breathSway =
           ((1 - s.stamina / 100) * 0.038 + (s.wounds.arms ? 0.032 : 0)) *
           Math.sin(this.elapsedTime * 5.2 + s.id * 1.7);
-        const baseAimAng = Math.atan2(bestEnemy.y - s.y, bestEnemy.x - s.x) + breathSway;
+        const baseAimAng = Math.atan2(fireTargetY - s.y, fireTargetX - s.x) + breathSway;
         const weaponKind = this.weaponClassToEventWeapon(wSpec);
-        const projKind: 'bullet' | 'sniper' = wSpec.weaponClass === 'sniper' ? 'sniper' : 'bullet';
+        const projKind: ActiveProjectile['kind'] =
+          isLauncher ? 'rocket' : wSpec.weaponClass === 'sniper' ? 'sniper' : 'bullet';
         const shotDmg = Math.max(
           3,
           Math.round(wSpec.damage * aSpec.damageMult * (s.aiming ? 1.1 : 1.0))
@@ -2804,9 +3187,9 @@ export class ArenaPhysicsEngine {
             z: s.z + 18,
             vx: Math.cos(shotAng) * wSpec.bulletSpeed * speedJitter,
             vy: Math.sin(shotAng) * wSpec.bulletSpeed * speedJitter,
-            vz: 0,
+            vz: isLauncher ? 26 : 0,
             damage: shotDmg,
-            distLeft: effectiveRange,
+            distLeft: isLauncher ? Math.min(effectiveRange, fireTargetDist + 28) : effectiveRange,
             fuse: 0,
           });
         }
@@ -3023,6 +3406,91 @@ export class ArenaPhysicsEngine {
         continue;
       }
 
+      // Granada de 40mm lanzada desde M32: impacto explosivo directo contra puertas, muros, soldados o suelo
+      if (p.kind === 'rocket') {
+        p.vz -= 120 * DT;
+        p.z = Math.max(getMapElevationAt(this.map, p.x, p.y) + 2, p.z + p.vz * DT);
+        const stepX = p.vx * DT;
+        const stepY = p.vy * DT;
+        const nextPx = p.x + stepX;
+        const nextPy = p.y + stepY;
+        p.distLeft -= Math.hypot(stepX, stepY);
+
+        const blastRad = (p.weaponId ? WEAPON_CATALOG[p.weaponId]?.blastRadius : undefined) ?? 68;
+        let detonateX: number | null = null;
+        let detonateY: number | null = null;
+
+        if (nextPx < 20 || nextPx > this.map.width - 20 || nextPy < 20 || nextPy > this.map.height - 20) {
+          detonateX = Math.max(20, Math.min(this.map.width - 20, nextPx));
+          detonateY = Math.max(20, Math.min(this.map.height - 20, nextPy));
+        }
+
+        if (detonateX === null) {
+          for (let dIdx = 0; dIdx < this.doors.length; dIdx++) {
+            const d = this.doors[dIdx];
+            if (d.state === 'open' || d.state === 'breached' || d.openAngle >= 0.45) continue;
+            const seg = getDoorSegment(d);
+            const dtHit = segmentsIntersectT(p.x, p.y, nextPx, nextPy, seg.x1, seg.y1, seg.x2, seg.y2);
+            if (dtHit !== null) {
+              detonateX = p.x + stepX * dtHit;
+              detonateY = p.y + stepY * dtHit;
+              break;
+            }
+          }
+        }
+
+        if (detonateX === null) {
+          let bestT = 2;
+          for (let o = 0; o < this.map.obstacles.length; o++) {
+            const ob = this.map.obstacles[o];
+            if (ob.destroyed) continue;
+            const t = segmentIntersectsRect(p.x, p.y, nextPx, nextPy, ob);
+            if (t !== null && t < bestT) {
+              bestT = t;
+            }
+          }
+          if (bestT <= 1) {
+            detonateX = p.x + stepX * bestT;
+            detonateY = p.y + stepY * bestT;
+          }
+        }
+
+        if (detonateX === null) {
+          const segDx = nextPx - p.x;
+          const segDy = nextPy - p.y;
+          const segLenSq = segDx * segDx + segDy * segDy || 1;
+          for (let sIdx = 0; sIdx < this.soldiers.length; sIdx++) {
+            const target = this.soldiers[sIdx];
+            if (!target.alive || target.team === p.team) continue;
+            const t = Math.max(0, Math.min(1, ((target.x - p.x) * segDx + (target.y - p.y) * segDy) / segLenSq));
+            const cx = p.x + segDx * t;
+            const cy = p.y + segDy * t;
+            if (Math.hypot(target.x - cx, target.y - cy) <= SOLDIER_RADIUS + 4) {
+              detonateX = cx;
+              detonateY = cy;
+              break;
+            }
+          }
+        }
+
+        if (detonateX === null && p.distLeft <= 0) {
+          detonateX = nextPx;
+          detonateY = nextPy;
+        }
+
+        if (detonateX !== null && detonateY !== null) {
+          const owner = p.ownerId >= 0 ? this.soldiers[p.ownerId] : null;
+          if (owner) owner.shotsHit += 1;
+          this.triggerExplosion(detonateX, detonateY, p.team, blastRad, p.damage, p.ownerId, 'launcher');
+          continue;
+        }
+
+        p.x = nextPx;
+        p.y = nextPy;
+        survivingProjectiles.push(p);
+        continue;
+      }
+
       // Bala o tiro de francotirador con arrastre aerodinámico, supresión, penetración, rebote y blindaje por zona
       const airDrag = Math.exp((p.kind === 'sniper' ? -0.14 : -0.26) * DT);
       p.vx *= airDrag;
@@ -3225,8 +3693,9 @@ export class ArenaPhysicsEngine {
           hitDistFromCenter = distToRay;
           hitRadiusUsed = hitRadius;
         } else if (!target.downed && distToRay <= 36) {
-          // Supresión táctica por bala rasante cercana
-          target.suppression = Math.min(100, target.suppression + (p.kind === 'sniper' ? 24 : 12));
+          // Supresión táctica por bala rasante cercana (ametralladoras ligeras y rifles de calibre pesado suprimen más)
+          const extraSup = (p.weaponId ? WEAPON_CATALOG[p.weaponId]?.suppressionBonus : undefined) ?? (p.weapon === 'lmg' ? 12 : 0);
+          target.suppression = Math.min(100, target.suppression + (p.kind === 'sniper' ? 24 : 12) + extraSup);
         }
       }
 
@@ -3334,7 +3803,8 @@ export class ArenaPhysicsEngine {
         const finalHpDmg = hitSoldier.juggernautTimer > 0 ? Math.max(2, Math.round(hpDmg * 0.6)) : hpDmg;
         hitSoldier.hp -= finalHpDmg;
         hitSoldier.flinchTimer = Math.max(hitSoldier.flinchTimer, 0.22);
-        hitSoldier.suppression = Math.min(100, hitSoldier.suppression + 26);
+        const hitSupBonus = (p.weaponId ? WEAPON_CATALOG[p.weaponId]?.suppressionBonus : undefined) ?? (p.weapon === 'lmg' ? 12 : 0);
+        hitSoldier.suppression = Math.min(100, hitSoldier.suppression + 26 + hitSupBonus);
         if (owner && owner.team !== hitSoldier.team) {
           hitSoldier.downedById = owner.id;
           hitSoldier.downedWeapon = p.weapon;
@@ -3411,9 +3881,9 @@ export class ArenaPhysicsEngine {
     }
     this.projectiles = survivingProjectiles;
 
-    // 4. Actualizar fitness evolutivo y comprobar victoria de escuadrón
-    const teamStanding = [0, 0, 0];
-    const teamScore = [0, 0, 0];
+    // 4. Actualizar fitness evolutivo y comprobar victoria de escuadrón (2..6 equipos)
+    const teamStanding = new Array<number>(this.teamCount).fill(0);
+    const teamScore = new Array<number>(this.teamCount).fill(0);
 
     for (let i = 0; i < this.soldiers.length; i++) {
       const s = this.soldiers[i];
@@ -3433,14 +3903,16 @@ export class ArenaPhysicsEngine {
           stallPenalty
       );
 
-      if (s.alive && !s.downed) {
-        teamStanding[s.team] += 1;
+      if (s.team >= 0 && s.team < this.teamCount) {
+        if (s.alive && !s.downed) {
+          teamStanding[s.team] += 1;
+        }
+        teamScore[s.team] += s.fitness;
       }
-      teamScore[s.team] += s.fitness;
     }
 
     const aliveTeamsList: number[] = [];
-    for (let t = 0; t < 3; t++) {
+    for (let t = 0; t < this.teamCount; t++) {
       if (teamStanding[t] > 0) aliveTeamsList.push(t);
     }
 
@@ -3449,15 +3921,17 @@ export class ArenaPhysicsEngine {
       winnerTeam = aliveTeamsList[0];
     } else if (aliveTeamsList.length === 0) {
       winnerTeam = 0;
-      if (teamScore[1] > teamScore[winnerTeam]) winnerTeam = 1;
-      if (teamScore[2] > teamScore[winnerTeam]) winnerTeam = 2;
+      for (let t = 1; t < this.teamCount; t++) {
+        if (teamScore[t] > teamScore[winnerTeam]) winnerTeam = t;
+      }
     }
 
     let mvpName = 'Soldado';
     if (winnerTeam !== null) {
       const mvp = [...this.soldiers].sort((a, b) => b.fitness - a.fitness)[0];
       if (mvp) {
-        const teamTag = mvp.team === 0 ? 'Cian' : mvp.team === 1 ? 'Ámbar' : 'Carmesí';
+        const sqMeta = SQUAD_ROSTER[mvp.team];
+        const teamTag = sqMeta ? sqMeta.name.replace('Escuadrón ', '') : `Eq.${mvp.team + 1}`;
         mvpName = `${teamTag} #${(mvp.id % 5) + 1} (${mvp.kills} bajas)`;
       }
     }
@@ -3681,7 +4155,7 @@ export class ArenaPhysicsEngine {
         dp.activeTimer = 0.25;
         for (let pIdx = this.projectiles.length - 1; pIdx >= 0; pIdx--) {
           const pr = this.projectiles[pIdx];
-          if (pr.kind !== 'grenade' || pr.team === dp.team) continue;
+          if ((pr.kind !== 'grenade' && pr.kind !== 'rocket') || pr.team === dp.team) continue;
           if (Math.hypot(pr.x - dp.x, pr.y - dp.y) <= 165) {
             this.pushEvent('trophy_intercept', pr.x, pr.y, dp.team, 36, dp.ownerId, -1);
             this.projectiles.splice(pIdx, 1);

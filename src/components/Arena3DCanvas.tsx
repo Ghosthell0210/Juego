@@ -1014,12 +1014,16 @@ export const Arena3DCanvas: React.FC<Arena3DCanvasProps> = ({
     zoneWall.visible = false;
     scene.add(zoneWall);
 
-    // 15 Sculpted Special Forces Soldier 3D Rigs (shared PBR bundle + shared read-only materials/geometries)
+    // Dynamic Sculpted Special Forces Soldier 3D Rigs (10..30 soldiers for 2..6 squads)
+    const soldierCount = Math.max(
+      10,
+      Math.min(30, (arenaMap.teamCount ?? squadsMeta.length ?? 3) * 5)
+    );
     const shadowTex = createRadialShadowTexture();
     const soldierPBR = createSoldierPBRBundle(maxAniso);
     const soldierShared = createSoldierSharedAssets(soldierPBR);
     const soldierRigs: SoldierRig3D[] = [];
-    for (let id = 0; id < 15; id++) {
+    for (let id = 0; id < soldierCount; id++) {
       const team = Math.floor(id / 5);
       const role = SQUAD_ROLE_PATTERN[id % 5] ?? 'assault';
       const sq = squadsMeta[team] || squadsMeta[0];
@@ -1038,8 +1042,8 @@ export const Arena3DCanvas: React.FC<Arena3DCanvasProps> = ({
     );
     scene.add(sensorLine);
 
-    // Optional A* path overlay (up to 15 soldiers * 6 segments * 2 verts * 3 floats)
-    const MAX_PATH_SEGS = 15 * 6;
+    // Optional A* path overlay (up to soldierCount * 6 segments * 2 verts * 3 floats)
+    const MAX_PATH_SEGS = soldierCount * 6;
     const aiPathPositions = new Float32Array(MAX_PATH_SEGS * 2 * 3);
     const aiPathColors = new Float32Array(MAX_PATH_SEGS * 2 * 3);
     const aiPathGeo = new THREE.BufferGeometry();
@@ -1167,7 +1171,7 @@ export const Arena3DCanvas: React.FC<Arena3DCanvasProps> = ({
       life: number;
       maxLife: number;
     }[] = [];
-    for (let i = 0; i < 42; i++) {
+    for (let i = 0; i < 68; i++) {
       const mat = new THREE.MeshBasicMaterial({
         color: 0x9ca3af,
         transparent: true,
@@ -1180,7 +1184,7 @@ export const Arena3DCanvas: React.FC<Arena3DCanvasProps> = ({
       gunSmokePool.push({ mesh, mat, vx: 0, vy: 0, vz: 0, life: 0, maxLife: 0.55 });
     }
     let gunSmokeCursor = 0;
-    const lastSmokeAt = new Float64Array(15);
+    const lastSmokeAt = new Float64Array(soldierCount);
 
     // 3D Killstreak Drones Pool
     const dronePool: DroneRig3D[] = [];
@@ -1263,9 +1267,9 @@ export const Arena3DCanvas: React.FC<Arena3DCanvasProps> = ({
 
     // Visual Pulse Effects Pool + Grounded Scorch Decals + Debris Burst Pool
     const expGeo = new THREE.SphereGeometry(1, 16, 12);
-    const ringPulseGeo = new THREE.RingGeometry(0.85, 1, 28).rotateX(-Math.PI / 2);
+    const ringPulseGeo = new THREE.RingGeometry(0.84, 1, 32).rotateX(-Math.PI / 2);
     const pulsePool: PulseEffect3D[] = [];
-    for (let i = 0; i < 24; i++) {
+    for (let i = 0; i < 36; i++) {
       const mat = new THREE.MeshBasicMaterial({
         color: 0xfb923c,
         transparent: true,
@@ -1302,7 +1306,7 @@ export const Arena3DCanvas: React.FC<Arena3DCanvasProps> = ({
     const debrisGeo = new THREE.BoxGeometry(0.18, 0.14, 0.18);
     const debrisMat = new THREE.MeshStandardMaterial({ color: 0x3f3c37, roughness: 0.88, metalness: 0.15 });
     const debrisPool: { mesh: THREE.Mesh; vx: number; vy: number; vz: number; life: number }[] = [];
-    for (let i = 0; i < 48; i++) {
+    for (let i = 0; i < 72; i++) {
       const m = new THREE.Mesh(debrisGeo, debrisMat);
       m.visible = false;
       scene.add(m);
@@ -1322,13 +1326,13 @@ export const Arena3DCanvas: React.FC<Arena3DCanvasProps> = ({
       casingPool.push({ mesh: m, vx: 0, vy: 0, vz: 0, wx: 0, wz: 0, life: 0 });
     }
     let casingCursor = 0;
-    const lastCasingAt = new Float64Array(15);
+    const lastCasingAt = new Float64Array(soldierCount);
 
     // Pooled metallic/concrete impact sparks
     const sparkGeo = new THREE.BoxGeometry(0.06, 0.06, 0.14);
     const sparkMat = new THREE.MeshBasicMaterial({ color: 0xffd166 });
     const sparkPool: { mesh: THREE.Mesh; vx: number; vy: number; vz: number; life: number }[] = [];
-    for (let i = 0; i < 40; i++) {
+    for (let i = 0; i < 72; i++) {
       const m = new THREE.Mesh(sparkGeo, sparkMat);
       m.visible = false;
       scene.add(m);
@@ -1470,9 +1474,15 @@ export const Arena3DCanvas: React.FC<Arena3DCanvasProps> = ({
       }
 
       const soldiers = soldiersRef.current;
+      for (let i = 0; i < soldierRigs.length; i++) {
+        soldierRigs[i].root.visible = i < soldiers.length;
+      }
       for (let i = 0; i < soldiers.length && i < soldierRigs.length; i++) {
         const s = soldiers[i];
         const rig = soldierRigs[i];
+        if (s.weaponId && rig.weaponId !== s.weaponId) {
+          rig.syncWeapon(s.weaponId);
+        }
         const tx = to3DX(s.x, arenaMap.width);
         const tz = to3DZ(s.y, arenaMap.height);
         const terrainZ = getClientMapElevationAt(arenaMap, s.x, s.y);
@@ -1572,7 +1582,7 @@ export const Arena3DCanvas: React.FC<Arena3DCanvasProps> = ({
 
           if (s.firing) {
             rig.muzzleFlash.rotation.x = Math.random() * Math.PI * 2;
-            if (now - lastSmokeAt[s.id] > 85) {
+            if (s.id >= 0 && s.id < lastSmokeAt.length && now - lastSmokeAt[s.id] > 85) {
               lastSmokeAt[s.id] = now;
               const cosF = Math.cos(st.angle);
               const sinF = Math.sin(st.angle);
@@ -1598,7 +1608,7 @@ export const Arena3DCanvas: React.FC<Arena3DCanvasProps> = ({
           }
 
           // Eject spinning brass shell casings when firing
-          if (s.firing && now - lastCasingAt[s.id] > 95) {
+          if (s.firing && s.id >= 0 && s.id < lastCasingAt.length && now - lastCasingAt[s.id] > 95) {
             lastCasingAt[s.id] = now;
             const cs = casingPool[casingCursor];
             casingCursor = (casingCursor + 1) % casingPool.length;
@@ -1893,14 +1903,19 @@ export const Arena3DCanvas: React.FC<Arena3DCanvasProps> = ({
           slot.gShadow.visible = false;
           slot.core.visible = true;
           slot.wake.visible = true;
-          const bulletY = floorY + (p.kind === 'drone' ? 1.85 : 1.04);
+          const bulletY = floorY + (p.kind === 'drone' ? 1.85 : p.kind === 'rocket' ? Math.max(0.4, (p.z ?? floorZ + 12) * WORLD_SCALE) : 1.04);
           slot.root.position.set(px, bulletY, pz);
           const isSniper = p.kind === 'sniper';
           const isDrone = p.kind === 'drone';
-          slot.core.scale.setScalar(isSniper ? 1.45 : isDrone ? 0.95 : 1.1);
-          const targetWakeMat = isSniper ? wakeSniperMat : wakeBulletMat;
+          const isRocket = p.kind === 'rocket';
+          slot.core.scale.setScalar(isRocket ? 2.25 : isSniper ? 1.45 : isDrone ? 0.95 : 1.1);
+          const targetWakeMat = isSniper || isRocket ? wakeSniperMat : wakeBulletMat;
           if (slot.wake.material !== targetWakeMat) slot.wake.material = targetWakeMat;
-          slot.wake.scale.set(isSniper ? 1.25 : isDrone ? 0.5 : 0.62, isSniper ? 1.15 : 0.8, isSniper ? 1.15 : 0.8);
+          slot.wake.scale.set(
+            isRocket ? 1.75 : isSniper ? 1.25 : isDrone ? 0.5 : 0.62,
+            isRocket ? 1.55 : isSniper ? 1.15 : 0.8,
+            isRocket ? 1.55 : isSniper ? 1.15 : 0.8
+          );
           slot.root.rotation.set(0, -Math.atan2(p.vy, p.vx), 0);
         }
       }
@@ -2294,35 +2309,85 @@ export const Arena3DCanvas: React.FC<Arena3DCanvasProps> = ({
               actionFocusZ = ez;
               actionFocusTime = now;
               const distToCam = Math.hypot(camera.position.x - ex, camera.position.z - ez);
-              const shakeAmt = (ev.weapon === 'airstrike' ? 0.72 : 0.52) * (1 - Math.min(1, distToCam / 68));
-              camTrauma = Math.min(1, camTrauma + Math.max(0.12, shakeAmt));
-              emitSparks(ex, evFloorY + 0.6, ez, 0, 0, Math.max(4, Math.round(12 * quality.particleScale)));
+              const shakeAmt =
+                (ev.weapon === 'airstrike' ? 0.78 : ev.weapon === 'launcher' ? 0.56 : 0.58) *
+                (1 - Math.min(1, distToCam / 72));
+              camTrauma = Math.min(1, camTrauma + Math.max(0.14, shakeAmt));
+
+              // 1) Blinding white-yellow plasma flash core (fast expansion & fade)
+              const coreSlot = pulsePool[pulseCursor];
+              pulseCursor = (pulseCursor + 1) % pulsePool.length;
+              if (coreSlot.mesh.geometry !== expGeo) coreSlot.mesh.geometry = expGeo;
+              coreSlot.mat.color.setHex(0xfffbeb);
+              coreSlot.mat.blending = THREE.AdditiveBlending;
+              coreSlot.mat.opacity = 0.98;
+              coreSlot.mesh.position.set(ex, evFloorY + 0.55, ez);
+              coreSlot.mesh.scale.setScalar(0.35);
+              coreSlot.mesh.visible = true;
+              coreSlot.active = true;
+              coreSlot.life = 0;
+              coreSlot.maxLife = 0.22;
+              coreSlot.maxScale = blastRad3D * 0.72;
+
+              // 2) Secondary outer orange ground blast wave ring
+              const outerRing = pulsePool[pulseCursor];
+              pulseCursor = (pulseCursor + 1) % pulsePool.length;
+              if (outerRing.mesh.geometry !== ringPulseGeo) outerRing.mesh.geometry = ringPulseGeo;
+              outerRing.mat.color.setHex(0xf97316);
+              outerRing.mat.blending = THREE.AdditiveBlending;
+              outerRing.mat.opacity = 0.85;
+              outerRing.mesh.position.set(ex, evFloorY + 0.16, ez);
+              outerRing.mesh.scale.setScalar(0.45);
+              outerRing.mesh.visible = true;
+              outerRing.active = true;
+              outerRing.life = 0;
+              outerRing.maxLife = 0.68;
+              outerRing.maxScale = blastRad3D * 1.48;
+
+              // 3) Elevated shockwave halo
+              const upperRing = pulsePool[pulseCursor];
+              pulseCursor = (pulseCursor + 1) % pulsePool.length;
+              if (upperRing.mesh.geometry !== ringPulseGeo) upperRing.mesh.geometry = ringPulseGeo;
+              upperRing.mat.color.setHex(0xfef08a);
+              upperRing.mat.blending = THREE.AdditiveBlending;
+              upperRing.mat.opacity = 0.72;
+              upperRing.mesh.position.set(ex, evFloorY + 0.85, ez);
+              upperRing.mesh.scale.setScalar(0.3);
+              upperRing.mesh.visible = true;
+              upperRing.active = true;
+              upperRing.life = 0;
+              upperRing.maxLife = 0.44;
+              upperRing.maxScale = blastRad3D * 1.08;
+
+              // 4) High-velocity glowing sparks + upward fiery ember burst
+              emitSparks(ex, evFloorY + 0.65, ez, 0, 0, Math.max(8, Math.round(22 * quality.particleScale)));
 
               if (expFlashLights.length > 0) {
                 const fl = expFlashLights[expFlashCursor];
                 expFlashCursor = (expFlashCursor + 1) % expFlashLights.length;
-                fl.light.position.set(ex, evFloorY + 1.5, ez);
-                fl.light.intensity = 28;
+                fl.light.position.set(ex, evFloorY + 1.8, ez);
+                fl.light.intensity = 42;
                 fl.light.visible = true;
-                fl.maxLife = 0.34;
-                fl.life = 0.34;
+                fl.maxLife = 0.4;
+                fl.life = 0.4;
               }
 
-              // Blast smoke puffs
-              const smokeCount = Math.max(2, Math.round(4 * quality.particleScale));
+              // 5) Dense layered blast smoke plumes (charcoal + warm amber base glow)
+              const smokeCount = Math.max(5, Math.round(10 * quality.particleScale));
               for (let k = 0; k < smokeCount; k++) {
                 const sm = gunSmokePool[gunSmokeCursor];
                 gunSmokeCursor = (gunSmokeCursor + 1) % gunSmokePool.length;
-                const a = Math.random() * Math.PI * 2;
-                sm.mesh.position.set(ex + Math.cos(a) * 0.4, evFloorY + 0.45, ez + Math.sin(a) * 0.4);
-                sm.mesh.scale.setScalar(2.4 + Math.random() * 1.4);
-                sm.mat.color.setHex(0x64748b);
-                sm.mat.opacity = 0.44;
-                sm.vx = Math.cos(a) * (1.2 + Math.random() * 1.6);
-                sm.vy = 1.4 + Math.random() * 1.4;
-                sm.vz = Math.sin(a) * (1.2 + Math.random() * 1.6);
-                sm.maxLife = 0.95;
-                sm.life = 0.95;
+                const a = (k / smokeCount) * Math.PI * 2 + Math.random() * 0.45;
+                const rOff = 0.25 + Math.random() * 0.75;
+                sm.mesh.position.set(ex + Math.cos(a) * rOff, evFloorY + 0.4 + Math.random() * 0.45, ez + Math.sin(a) * rOff);
+                sm.mesh.scale.setScalar(2.6 + Math.random() * 1.9);
+                sm.mat.color.setHex(k % 4 === 0 ? 0xf59e0b : k % 2 === 0 ? 0x334155 : 0x64748b);
+                sm.mat.opacity = k % 4 === 0 ? 0.56 : 0.48;
+                sm.vx = Math.cos(a) * (1.5 + Math.random() * 2.2);
+                sm.vy = 1.8 + Math.random() * 2.1;
+                sm.vz = Math.sin(a) * (1.5 + Math.random() * 2.2);
+                sm.maxLife = 1.15 + Math.random() * 0.45;
+                sm.life = sm.maxLife;
                 sm.mesh.visible = true;
               }
 
@@ -2335,22 +2400,22 @@ export const Arena3DCanvas: React.FC<Arena3DCanvasProps> = ({
               const sm = scorchPool[scorchCursor];
               scorchCursor = (scorchCursor + 1) % scorchPool.length;
               sm.position.set(ex, evFloorY + 0.018, ez);
-              const sr = Math.max(0.85, ev.radius * WORLD_SCALE * 0.52);
+              const sr = Math.max(0.95, ev.radius * WORLD_SCALE * 0.6);
               sm.scale.setScalar(sr);
               sm.visible = true;
 
-              const debCount = Math.max(3, Math.round(8 * quality.particleScale));
+              const debCount = Math.max(6, Math.round(14 * quality.particleScale));
               for (let d = 0; d < debCount; d++) {
                 const db = debrisPool[debrisCursor];
                 debrisCursor = (debrisCursor + 1) % debrisPool.length;
                 const ang = Math.random() * Math.PI * 2;
-                const spd = 2.5 + Math.random() * 6.5;
+                const spd = 3.0 + Math.random() * 7.8;
                 db.mesh.position.set(ex, evFloorY + 0.35, ez);
                 db.mesh.visible = true;
                 db.vx = Math.cos(ang) * spd;
-                db.vy = 4.2 + Math.random() * 5.2;
+                db.vy = 4.8 + Math.random() * 6.4;
                 db.vz = Math.sin(ang) * spd;
-                db.life = 0.65 + Math.random() * 0.35;
+                db.life = 0.72 + Math.random() * 0.42;
               }
             }
           }
@@ -2464,7 +2529,7 @@ export const Arena3DCanvas: React.FC<Arena3DCanvasProps> = ({
           fl.light.visible = false;
           fl.light.intensity = 0;
         } else {
-          fl.light.intensity = 28 * (fl.life / fl.maxLife);
+          fl.light.intensity = 42 * (fl.life / fl.maxLife);
         }
       }
 
@@ -2884,7 +2949,7 @@ export const Arena3DCanvas: React.FC<Arena3DCanvasProps> = ({
       {/* Contenedor aislado exclusivamente para WebGL */}
       <div
         ref={mountRef}
-        aria-label="Arena táctica 3D con 3 escuadrones de 5 soldados autónomos"
+        aria-label={`Arena táctica 3D con ${squadsMeta.length} escuadrones de 5 soldados autónomos`}
         className="absolute inset-0 w-full h-full cursor-grab active:cursor-grabbing"
       />
 

@@ -13,7 +13,14 @@ import {
   Users,
   Zap,
 } from 'lucide-react';
-import { ArenaMapKey, ArenaSubMode, RoomSnapshot, WeatherMode } from '../../shared/types.ts';
+import {
+  ArenaMapKey,
+  ArenaSubMode,
+  clampTeamCount,
+  DEFAULT_TEAM_COUNT,
+  RoomSnapshot,
+  WeatherMode,
+} from '../../shared/types.ts';
 
 interface ModeSelectScreenProps {
   room: RoomSnapshot | null;
@@ -22,7 +29,11 @@ interface ModeSelectScreenProps {
   isHostOrGlobal: boolean;
   wsReady: boolean;
   onSelectMode: (arenaSubMode: ArenaSubMode) => void;
-  onConfigRoom: (cfg: { arenaMapKey?: ArenaMapKey; weather?: WeatherMode }) => void;
+  onConfigRoom: (cfg: {
+    arenaMapKey?: ArenaMapKey;
+    weather?: WeatherMode;
+    teamCount?: number;
+  }) => void;
   onOpenRooms: () => void;
   onOpenHistory: () => void;
   onResumeBattle: () => void;
@@ -57,6 +68,7 @@ export const ModeSelectScreen: React.FC<ModeSelectScreenProps> = ({
 }) => {
   const activeMapKey = room?.arenaMap.key ?? 'bunker';
   const activeWeather = room?.weather ?? 'dry';
+  const activeTeamCount = clampTeamCount(room?.teamCount ?? room?.squadsMeta?.length, DEFAULT_TEAM_COUNT);
   const battleInProgress = room?.phase === 'RACING';
 
   return (
@@ -72,7 +84,7 @@ export const ModeSelectScreen: React.FC<ModeSelectScreenProps> = ({
               EvoRace Bet
             </span>
             <span className="text-[11px] text-slate-400 font-mono truncate block">
-              Menú Principal · Fuerzas Especiales 3×5
+              Menú Principal · Fuerzas Especiales {activeTeamCount}×5
             </span>
           </div>
         </div>
@@ -196,6 +208,40 @@ export const ModeSelectScreen: React.FC<ModeSelectScreenProps> = ({
             </div>
 
             <div className="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-[#243044]">
+              <div className="flex items-center gap-2">
+                <span className="text-xs font-semibold text-slate-300">Escuadrones en combate</span>
+                <span className="text-xs font-mono tabular-nums text-cyan-300">
+                  {activeTeamCount * 5} bots
+                </span>
+              </div>
+              <div
+                className="grid grid-cols-5 gap-1.5 w-full sm:w-auto"
+                role="group"
+                aria-label="Seleccionar cantidad de equipos"
+              >
+                {[2, 3, 4, 5, 6].map((cnt) => {
+                  const active = activeTeamCount === cnt;
+                  return (
+                    <button
+                      key={cnt}
+                      type="button"
+                      disabled={!room || !isHostOrGlobal || battleInProgress}
+                      aria-pressed={active}
+                      onClick={() => onConfigRoom({ teamCount: cnt })}
+                      className={`min-h-[44px] px-3 rounded-lg border text-xs font-mono font-bold whitespace-nowrap transition-colors disabled:opacity-50 ${focusRing} ${
+                        active
+                          ? 'bg-cyan-400 text-slate-950 border-cyan-300'
+                          : 'bg-[#090D16] border-[#243044] text-slate-300 hover:text-white'
+                      }`}
+                    >
+                      {cnt} eq
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-[#243044]">
               <span className="text-xs font-semibold text-slate-300">Condición Climática</span>
               <div className="grid grid-cols-2 gap-2 w-full sm:w-auto">
                 <button
@@ -242,14 +288,14 @@ export const ModeSelectScreen: React.FC<ModeSelectScreenProps> = ({
                     <Shield className="w-6 h-6" aria-hidden="true" />
                   </div>
                   <span className="text-[11px] font-mono font-bold uppercase tracking-wider text-emerald-300 bg-emerald-500/10 border border-emerald-400/30 px-2.5 py-1 rounded-md">
-                    Arena 3×5
+                    Arena {activeTeamCount}×5
                   </span>
                 </div>
                 <h2 className="font-display font-bold text-xl text-white">
-                  Combate Novatos (3×5)
+                  Combate Novatos ({activeTeamCount}×5)
                 </h2>
                 <p className="text-xs sm:text-sm text-slate-300 leading-relaxed">
-                  Despliega 3 escuadrones de Fuerzas Especiales (Asalto, Francotirador, Médico y CQB) con armas balísticas reales, apuestas en vivo y evolución en tiempo real.
+                  Despliega {activeTeamCount} escuadrones de Fuerzas Especiales (Asalto, Francotirador, Médico y CQB) con armas balísticas reales, apuestas en vivo y evolución en tiempo real.
                 </p>
               </div>
               <div className="mt-6 pt-4 border-t border-[#243044] flex items-center justify-between text-xs sm:text-sm font-bold text-emerald-400">

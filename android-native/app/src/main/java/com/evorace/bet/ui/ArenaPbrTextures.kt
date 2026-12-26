@@ -4,6 +4,9 @@ import com.google.android.filament.Engine
 import com.google.android.filament.Texture
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.util.concurrent.Callable
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.cos
@@ -70,17 +73,74 @@ class ArenaPbrTextures(
     }
 
     companion object {
+        @Volatile
+        private var cachedLowRes: RawPbrAtlas? = null
+
+        @Volatile
+        private var cachedHighRes: RawPbrAtlas? = null
+
+        private val prewarmLowRunning = AtomicBoolean(false)
+        private val prewarmHighRunning = AtomicBoolean(false)
+        private val buildLockLow = Any()
+        private val buildLockHigh = Any()
+
+        fun getCachedAtlas(highRes: Boolean): RawPbrAtlas? =
+            if (highRes) cachedHighRes else cachedLowRes
+
+        fun prewarmAsync(highRes: Boolean) {
+            if (getCachedAtlas(highRes) != null) return
+            val flag = if (highRes) prewarmHighRunning else prewarmLowRunning
+            if (!flag.compareAndSet(false, true)) return
+            val worker = Thread(
+                {
+                    try {
+                        getOrBuildAtlas(highRes)
+                    } finally {
+                        flag.set(false)
+                    }
+                },
+                if (highRes) "evorace-pbr-prewarm-hi" else "evorace-pbr-prewarm-lo"
+            )
+            worker.isDaemon = true
+            worker.priority = Thread.NORM_PRIORITY - 1
+            worker.start()
+        }
+
+        fun getOrBuildAtlas(highRes: Boolean): RawPbrAtlas {
+            getCachedAtlas(highRes)?.let { return it }
+            val lock = if (highRes) buildLockHigh else buildLockLow
+            synchronized(lock) {
+                getCachedAtlas(highRes)?.let { return it }
+                val built = generateRawAtlas(highRes)
+                if (highRes) cachedHighRes = built else cachedLowRes = built
+                return built
+            }
+        }
+
         fun generateRawAtlas(highRes: Boolean): RawPbrAtlas {
             val res = if (highRes) 512 else 256
-            return RawPbrAtlas(
-                asphalt = generateAsphaltRaw(res),
-                concrete = generateConcreteRaw(res),
-                steel = generateSteelPlateRaw(res),
-                woodCrate = generateWoodCrateRaw(res),
-                kevlar = generateKevlarRaw(if (highRes) 256 else 128),
-                scorchDecal = generateScorchDecalRaw(256),
-                muzzleStar = generateMuzzleStarRaw(128)
-            )
+            val kevlarRes = if (highRes) 256 else 128
+            val pool = Executors.newFixedThreadPool(4)
+            return try {
+                val fAsphalt = pool.submit(Callable { generateAsphaltRaw(res) })
+                val fConcrete = pool.submit(Callable { generateConcreteRaw(res) })
+                val fSteel = pool.submit(Callable { generateSteelPlateRaw(res) })
+                val fWood = pool.submit(Callable { generateWoodCrateRaw(res) })
+                val fKevlar = pool.submit(Callable { generateKevlarRaw(kevlarRes) })
+                val fScorch = pool.submit(Callable { generateScorchDecalRaw(256) })
+                val fMuzzle = pool.submit(Callable { generateMuzzleStarRaw(128) })
+                RawPbrAtlas(
+                    asphalt = fAsphalt.get(),
+                    concrete = fConcrete.get(),
+                    steel = fSteel.get(),
+                    woodCrate = fWood.get(),
+                    kevlar = fKevlar.get(),
+                    scorchDecal = fScorch.get(),
+                    muzzleStar = fMuzzle.get()
+                )
+            } finally {
+                pool.shutdown()
+            }
         }
 
         fun upload(eng: Engine, raw: RawPbrAtlas): ArenaPbrTextures = ArenaPbrTextures(
@@ -100,7 +160,7 @@ class ArenaPbrTextures(
         )
 
         fun build(eng: Engine, highRes: Boolean): ArenaPbrTextures =
-            upload(eng, generateRawAtlas(highRes))
+            upload(eng, getOrBuildAtlas(highRes))
 
         private fun generateAsphaltRaw(size: Int): RawPbrTextureSet {
             val n = size * size

@@ -18,6 +18,7 @@ import {
   ARENA_NN_OUTPUTS,
   ArenaBrain,
   evolveArenaSquads,
+  fitBrainsToTeamCount,
 } from './arenaNeural';
 import { ArenaNavGrid } from './arenaNav';
 import { ArenaPhysicsEngine, hasLineOfSight } from './arenaPhysics';
@@ -27,9 +28,12 @@ import { WsRateLimiter, isOriginAllowed, parseAllowedOrigins } from '../server';
 import {
   AI_STATE_LABELS,
   AMMO_CATALOG,
+  DEFAULT_TEAM_COUNT,
+  getSquadsMeta,
   ROLE_WEAPONS,
   SQUAD_ROLE_PATTERN,
   WEAPON_CATALOG,
+  WEAPON_CLASS_LABELS,
 } from '../shared/types';
 import { AUDIO_MANIFEST, SoundManager, extractNewEvents } from '../src/lib/soundManager';
 import fs from 'node:fs';
@@ -237,7 +241,7 @@ test('ArenaPhysicsEngine handles magazine reload, EMP stun interruption, jump va
   shooter.fireCd = 2.5;
   shooter.ammo = 2;
   assert.equal(engine.startReload(shooter), true);
-  for (let t = 0; t < 140; t++) {
+  for (let t = 0; t < 210; t++) {
     engine.step();
   }
   assert.equal(shooter.reloading, false);
@@ -1547,10 +1551,14 @@ test('SoundManager handles headless environments and volume/mute state safely wi
 
 test('WEAPON_CATALOG, AMMO_CATALOG, and m870 multi-pellet shotgun discharge behave as configured', () => {
   const weaponIds = Object.keys(WEAPON_CATALOG);
-  assert.equal(weaponIds.length, 12, 'expected 12 tactical firearms in WEAPON_CATALOG');
+  assert.equal(weaponIds.length, 28, 'expected 28 tactical firearms across 10 classes in WEAPON_CATALOG');
+  const expectedClasses = Object.keys(WEAPON_CLASS_LABELS).sort();
+  assert.equal(expectedClasses.length, 10, 'expected 10 weapon classes');
+  const actualClasses = [...new Set(Object.values(WEAPON_CATALOG).map((w) => w.weaponClass))].sort();
+  assert.deepEqual(actualClasses, expectedClasses, 'every WeaponClass should have at least one weapon');
   assert.deepEqual(Object.keys(AMMO_CATALOG).sort(), ['ap', 'fmj', 'jhp']);
   for (const role of ['assault', 'sniper', 'medic', 'cqb'] as const) {
-    assert.ok(ROLE_WEAPONS[role].length >= 2, `role ${role} should have multiple weapon options`);
+    assert.ok(ROLE_WEAPONS[role].length >= 5, `role ${role} should have expanded weapon options`);
     for (const wid of ROLE_WEAPONS[role]) {
       assert.ok(WEAPON_CATALOG[wid], `missing weapon spec for ${wid}`);
     }
@@ -1676,8 +1684,8 @@ test('Downed incapacitation triggers Medic revive_ally and restores downed opera
 
   enemy.alive = true;
   enemy.hp = 100;
-  enemy.x = 900;
-  enemy.y = 700;
+  enemy.x = 1480;
+  enemy.y = 900;
 
   // Non-overkill damage (hp -> -2) should put ally into downed state rather than instant kill
   ally.hp = -2;
@@ -2593,5 +2601,393 @@ test('Tiered controlled-random killstreak selector avoids repeats and all 9 new 
   engine.triggerKillstreak(hero, 'reinforcement');
   assert.equal(fallen.alive, true, 'reinforcement revives fallen squadmate');
 });
+
+test('All 5 complex maps include multi-room cover, elevation, doors, roofs, and connected nav paths to center', () => {
+  const staticKeys = ['bunker', 'ruins', 'compound', 'nexus'] as const;
+  for (const key of staticKeys) {
+    const map = generateArenaMap(key, 4201);
+    assert.ok(map.obstacles.length >= 16, `${key} should have rich cover/walls`);
+    assert.ok((map.elevationZones?.length ?? 0) >= 2, `${key} should have multiple elevation zones`);
+    assert.ok((map.doors?.length ?? 0) >= 4, `${key} should have tactical doors`);
+    assert.ok((map.roofZones?.length ?? 0) >= 1, `${key} should have roofed structures`);
+    const nav = new ArenaNavGrid(map);
+    // Open doors to verify rooms & doorways connect cleanly to arena center (when closed, CQB bots breach doors)
+    for (const d of map.doors ?? []) {
+      d.state = 'open';
+      d.openAngle = 1;
+    }
+    nav.updateDoors(map.doors ?? []);
+    for (let t = 0; t < 3; t++) {
+      const sp = map.teamSpawns[t][0];
+      const pathPts = nav.findPath(sp.x, sp.y, 800, 500, 16, false);
+      assert.ok(pathPts.length >= 1, `${key} team ${t} should route toward arena center`);
+      const last = pathPts[pathPts.length - 1];
+      assert.ok(
+        Math.hypot(last.x - 800, last.y - 500) <= 120,
+        `${key} team ${t} nav path should reach near center (800,500), got (${last.x},${last.y})`
+      );
+    }
+  }
+
+  for (const seed of [101, 4201, 7777, 9182]) {
+    const proc = generateArenaMap('arena_proc', seed);
+    assert.ok(proc.obstacles.length >= 18, `arena_proc seed ${seed} should have dense tactical cover`);
+    assert.ok((proc.elevationZones?.length ?? 0) >= 1, `arena_proc seed ${seed} should have elevation zones`);
+    const nav = new ArenaNavGrid(proc);
+    for (const d of proc.doors ?? []) {
+      d.state = 'open';
+      d.openAngle = 1;
+    }
+    nav.updateDoors(proc.doors ?? []);
+    for (let t = 0; t < 3; t++) {
+      const sp = proc.teamSpawns[t][0];
+      const pathPts = nav.findPath(sp.x, sp.y, 800, 500, 16, false);
+      assert.ok(pathPts.length >= 1);
+      const last = pathPts[pathPts.length - 1];
+      assert.ok(
+        Math.hypot(last.x - 800, last.y - 500) <= 120,
+        `arena_proc seed ${seed} team ${t} nav path should reach near center, got (${last.x},${last.y})`
+      );
+    }
+  }
+});
+
+test('m32 launcher fires rocket projectiles that detonate with area blast and Trophy intercepts rockets', () => {
+  const baseMap = generateArenaMap('bunker', 4201);
+  const openMap = { ...baseMap, elevationZones: [], obstacles: [], doors: [] };
+  const engine = new ArenaPhysicsEngine(openMap, 'dry', undefined, 'training');
+  for (const s of engine.soldiers) {
+    s.alive = false;
+    s.hp = 0;
+  }
+
+  const grenadier = engine.soldiers.find((s) => s.team === 0 && s.role === 'cqb')!;
+  const enemy = engine.soldiers.find((s) => s.team === 1)!;
+  grenadier.alive = true;
+  grenadier.hp = 120;
+  grenadier.brain = new ArenaBrain(grenadier.role, new Float64Array(ARENA_GENOME_SIZE));
+  grenadier.weaponId = 'm32';
+  grenadier.ammoType = 'fmj';
+  grenadier.ammo = 6;
+  grenadier.maxAmmo = 6;
+  grenadier.fireCd = 0;
+  grenadier.stunTimer = 0;
+  grenadier.flashedTimer = 0;
+  grenadier.reloading = false;
+  grenadier.x = 300;
+  grenadier.y = 400;
+  grenadier.angle = 0;
+
+  enemy.alive = true;
+  enemy.hp = 120;
+  enemy.x = 520;
+  enemy.y = 400;
+
+  engine.step();
+  const rockets = engine.projectiles.filter((p) => p.ownerId === grenadier.id && p.kind === 'rocket');
+  assert.equal(rockets.length, 1, 'm32 should fire a rocket projectile');
+
+  let sawLauncherExplosion = false;
+  for (let i = 0; i < 60; i++) {
+    engine.step();
+    const evs = engine.drainEvents();
+    if (evs.some((e) => e.kind === 'explosion' && e.weapon === 'launcher')) {
+      sawLauncherExplosion = true;
+      break;
+    }
+  }
+  assert.ok(sawLauncherExplosion, 'rocket should detonate and emit explosion event with weapon=launcher');
+  assert.ok(enemy.hp < 120, 'm32 rocket explosion should deal splash damage to enemy');
+
+  // Trophy intercepts hostile rocket
+  const defender = engine.soldiers.find((s) => s.team === 1 && s.id !== enemy.id)!;
+  defender.alive = true;
+  defender.hp = 100;
+  defender.x = 800;
+  defender.y = 400;
+  engine.triggerKillstreak(defender, 'trophy_system');
+  const trophy = engine.deployables.find((d) => d.kind === 'trophy_system' && d.team === defender.team);
+  assert.ok(trophy, 'defender trophy_system should deploy');
+
+  engine.projectiles.push({
+    id: 8888,
+    ownerId: grenadier.id,
+    team: grenadier.team,
+    kind: 'rocket',
+    weapon: 'launcher',
+    weaponId: 'm32',
+    x: trophy.x + 55,
+    y: trophy.y,
+    z: 18,
+    vx: -400,
+    vy: 0,
+    vz: 0,
+    damage: 90,
+    distLeft: 200,
+    fuse: 1.5,
+  });
+  engine.step();
+  assert.ok(!engine.projectiles.some((p) => p.id === 8888), 'trophy_system should intercept hostile rocket');
+  const interceptEvents = engine.drainEvents();
+  assert.ok(
+    interceptEvents.some((e) => e.kind === 'trophy_intercept'),
+    'trophy_system should emit trophy_intercept event for rocket'
+  );
+});
+
+test('RoomManager compact protocol encodes 28 weaponIds and rocket projectiles cleanly', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'evorace-weapons28-'));
+  const sentMessages: any[] = [];
+  const rm = new RoomManager(
+    path.join(tmpDir, 'evo.json'),
+    path.join(tmpDir, 'econ.json')
+  );
+  try {
+    const fakeWs = {
+      readyState: 1,
+      bufferedAmount: 0,
+      send: (raw: string) => {
+        try {
+          sentMessages.push(JSON.parse(raw));
+        } catch {
+          // ignore
+        }
+      },
+    } as any;
+    const session = rm.registerConnection(fakeWs);
+    rm.authenticateGuest(session, 'WeaponParityTester');
+    const room = (rm as any).rooms.get('GLOBAL');
+    assert.ok(room, 'GLOBAL room should exist');
+
+    room.phase = 'RACING';
+    room.simSpeed = 1;
+    const soldiers = room.arenaEngine.soldiers;
+    soldiers[0].weaponId = 'm32';
+    room.arenaEngine.projectiles.push({
+      id: 7777,
+      ownerId: soldiers[0].id,
+      team: soldiers[0].team,
+      kind: 'rocket',
+      weapon: 'launcher',
+      weaponId: 'm32',
+      x: 500,
+      y: 500,
+      z: 15,
+      vx: 300,
+      vy: 0,
+      vz: 0,
+      damage: 85,
+      distLeft: 200,
+      fuse: 1.5,
+    });
+    room.arenaEngine.pendingEvents.push({
+      seq: 99999,
+      kind: 'explosion',
+      x: 510,
+      y: 500,
+      team: soldiers[0].team,
+      actorId: soldiers[0].id,
+      targetId: -1,
+      weapon: 'launcher',
+    });
+
+    await new Promise((r) => setTimeout(r, 70));
+    const frames = sentMessages.filter((m) => m.type === 'arena:frame');
+    assert.ok(frames.length > 0, 'RoomManager should broadcast compact arena:frame');
+    const latestFrame = frames[frames.length - 1];
+    assert.equal(latestFrame.s[0][25], 27, 'm32 weaponId must pack with index 27 in compact soldier tuple');
+    const rocketTuple = frames.flatMap((f) => f.p ?? []).find((pt: any[]) => pt[0] === 7777);
+    assert.ok(rocketTuple, 'compact frame should include injected rocket projectile');
+    assert.equal(rocketTuple[2], 4, 'rocket projectile kind must pack with index 4');
+    const launcherEv = frames.flatMap((f) => f.ev ?? []).find((ev: any[]) => ev[0] === 99999);
+    assert.ok(launcherEv, 'compact frame should include launcher explosion event');
+    assert.equal(launcherEv[9], 25, 'launcher event weapon must pack with index 25');
+  } finally {
+    rm.stop();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('generateArenaMap supports 2..6 teams with obstacle-clear spawns and A* reachability across all 5 maps', () => {
+  assert.equal(DEFAULT_TEAM_COUNT, 3);
+  for (const tc of [2, 3, 4, 5, 6]) {
+    assert.equal(getSquadsMeta(tc).length, tc);
+    for (const key of ['bunker', 'ruins', 'compound', 'nexus', 'arena_proc'] as const) {
+      const map = generateArenaMap(key, 4201, tc);
+      assert.equal(map.teamCount, tc);
+      assert.equal(map.teamSpawns.length, tc);
+
+      const nav = new ArenaNavGrid(map);
+      for (const d of map.doors ?? []) {
+        d.state = 'open';
+        d.openAngle = 1;
+      }
+      nav.updateDoors(map.doors ?? []);
+
+      for (let t = 0; t < tc; t++) {
+        assert.equal(map.teamSpawns[t].length, 5);
+        for (const sp of map.teamSpawns[t]) {
+          for (const ob of map.obstacles) {
+            const cx = Math.max(ob.x, Math.min(sp.x, ob.x + ob.w));
+            const cy = Math.max(ob.y, Math.min(sp.y, ob.y + ob.h));
+            const dist = Math.hypot(sp.x - cx, sp.y - cy);
+            assert.ok(
+              dist >= 20,
+              `${key} (${tc} teams) spawn (${sp.x},${sp.y}) overlaps obstacle #${ob.id} (${dist.toFixed(1)}px)`
+            );
+          }
+        }
+        const leader = map.teamSpawns[t][0];
+        const pathPts = nav.findPath(leader.x, leader.y, 800, 500, 16, false);
+        assert.ok(pathPts.length >= 1);
+        const endPt = pathPts[pathPts.length - 1];
+        assert.ok(
+          Math.hypot(endPt.x - 800, endPt.y - 500) <= 130,
+          `${key} team ${t}/${tc} should reach near center, got (${endPt.x},${endPt.y})`
+        );
+      }
+    }
+  }
+});
+
+test('fitBrainsToTeamCount and evolveArenaSquads scale cleanly between 2 and 6 squads', () => {
+  const base15 = Array.from({ length: 15 }, (_, idx) => new ArenaBrain(SQUAD_ROLE_PATTERN[idx % 5], undefined, false));
+  const expanded30 = fitBrainsToTeamCount(base15, 6, false);
+  assert.equal(expanded30.length, 30);
+  const shrunk10 = fitBrainsToTeamCount(expanded30, 2, false);
+  assert.equal(shrunk10.length, 10);
+
+  const engine6 = new ArenaPhysicsEngine(generateArenaMap('bunker', 4201, 6), 'dry', expanded30, 'training');
+  assert.equal(engine6.soldiers.length, 30);
+
+  const evolved = evolveArenaSquads(
+    engine6.soldiers.map((s, idx) => ({
+      team: s.team,
+      role: s.role,
+      brain: s.brain,
+      fitness: idx * 50,
+    })),
+    3000,
+    0.18,
+    1200
+  );
+  assert.equal(evolved.nextBrains.length, 30);
+});
+
+test('RoomManager configures 2..6 teams, refunds out-of-range LOBBY bets on shrink, and creates 6-squad private rooms', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'evorace-teams-'));
+  const rm = new RoomManager(path.join(tmpDir, 'evo.json'), path.join(tmpDir, 'econ.json'));
+  const makeWs = (inbox: any[]) =>
+    ({
+      readyState: 1,
+      bufferedAmount: 0,
+      send: (raw: string) => {
+        try {
+          inbox.push(JSON.parse(raw));
+        } catch {
+          // ignore
+        }
+      },
+    }) as any;
+
+  try {
+    const inbox: any[] = [];
+    const host = rm.registerConnection(makeWs(inbox));
+    rm.authenticateGoogle(host, 'uid-team-host', 'SquadHost', undefined);
+    rm.createPrivateRoom(host, { arenaMapKey: 'nexus', teamCount: 6 });
+
+    let st = [...inbox].reverse().find((m) => m.type === 'room:state')?.state;
+    assert.equal(st.teamCount, 6);
+    assert.equal(st.squadsMeta.length, 6);
+    assert.equal(st.carPools.length, 6);
+
+    const initMsg = [...inbox].reverse().find((m) => m.type === 'arena:soldiers_init');
+    assert.equal(initMsg.soldiers.length, 30);
+
+    // Bet on team 5 (6th squad), then shrink room to 3 teams -> bet must refund & team 5 bet rejected
+    rm.placeBet(host, 5, 250);
+    st = [...inbox].reverse().find((m) => m.type === 'room:state')?.state;
+    assert.equal(st.carPools[5], 250);
+
+    rm.configureRoom(host, { teamCount: 3 });
+    st = [...inbox].reverse().find((m) => m.type === 'room:state')?.state;
+    assert.equal(st.teamCount, 3);
+    assert.equal(st.carPools.length, 3);
+    assert.equal(st.bets.length, 0, 'shrinking teamCount in LOBBY must refund out-of-range bet');
+    assert.equal((rm as any).economyStore.getCredits(false, 'uid-team-host'), 1000);
+
+    inbox.length = 0;
+    rm.placeBet(host, 4, 100);
+    assert.ok(inbox.some((m) => m.type === 'error'), 'betting on team >= teamCount must emit error');
+  } finally {
+    rm.stop();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('4-layer tactical AI: influence map decay, squad blackboard contact sharing, and GOAP closed-door breaching', () => {
+  const map = generateArenaMap('bunker', 4201, 2);
+  const nav = new ArenaNavGrid(map);
+  nav.clearInfluence();
+  nav.stampInfluence(520, 500, 140, 8.0);
+  const peakHeat = nav.getInfluenceAt(520, 500);
+  assert.ok(peakHeat >= 7.0, `influence heat should stamp near center, got ${peakHeat}`);
+  nav.decayInfluence(4.0);
+  assert.ok(nav.getInfluenceAt(520, 500) < peakHeat * 0.5, 'influence heat should decay smoothly over time');
+
+  // Flank point avoids lethal heat hotspot
+  nav.clearHazards();
+  nav.stampInfluence(720, 420, 150, 10.0);
+  nav.applyInfluenceToHazards(0.45);
+  const flank = nav.findFlankPoint(400, 500, 750, 500, 1, 180);
+  assert.ok(nav.getInfluenceAt(flank.x, flank.y) < 9.5);
+
+  // Squad blackboard & GOAP closed door breach
+  const engine = new ArenaPhysicsEngine(map, 'dry', undefined, 'training');
+  const doors = (engine as any).doors;
+  assert.ok(doors.length > 0, 'bunker map should have tactical doors');
+  const door = doors[0];
+  door.state = 'closed';
+  door.openAngle = 0;
+  door.targetAngle = 0;
+
+  // Position team 0 CQB breacher right on one side of door and enemy visibly across door line
+  for (const s of engine.soldiers) {
+    s.alive = false;
+    s.hp = 0;
+  }
+  const cqb = engine.soldiers.find((s) => s.team === 0 && s.role === 'cqb')!;
+  const scout = engine.soldiers.find((s) => s.team === 0 && s.role === 'assault')!;
+  const enemy = engine.soldiers.find((s) => s.team === 1)!;
+
+  cqb.alive = true;
+  cqb.hp = cqb.maxHp;
+  cqb.x = door.x + 25;
+  cqb.y = door.y - 26;
+  scout.alive = true;
+  scout.hp = scout.maxHp;
+  scout.x = door.x - 110;
+  scout.y = door.y - 45;
+  enemy.alive = true;
+  enemy.hp = enemy.maxHp;
+  enemy.x = door.x + 35;
+  enemy.y = door.y + 45;
+
+  let breachedDoor = false;
+  for (let t = 0; t < 15; t++) {
+    engine.step();
+    const evs = engine.drainEvents();
+    if (door.state !== 'closed' || evs.some((e) => e.kind === 'door_breach' || e.kind === 'door_open')) {
+      breachedDoor = true;
+      break;
+    }
+  }
+  assert.equal(breachedDoor, true, 'GOAP planner should kick/open closed door blocking line to squad focus target');
+  const bb0 = (engine as any).squadBlackboards[0];
+  assert.ok(bb0.focusTarget, 'squad blackboard should elect focusTarget');
+  assert.ok(bb0.suppressorId >= 0 || bb0.flankerId >= 0, 'squad blackboard should coordinate roles');
+});
+
+
 
 

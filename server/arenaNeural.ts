@@ -1,4 +1,4 @@
-import { SoldierRole } from '../shared/types.ts';
+import { clampTeamCount, DEFAULT_TEAM_COUNT, SoldierRole, SQUAD_ROLE_PATTERN } from '../shared/types.ts';
 
 /**
  * EvoArena — Red Neuronal Especializada por Rol (Zero-Dependency)
@@ -235,4 +235,37 @@ export function evolveArenaSquads(
     bestFitness: Math.max(previousBestFitness, bestFitness),
     nextRollingAvg,
   };
+}
+
+export function fitBrainsToTeamCount(
+  brains: ArenaBrain[],
+  teamCount = DEFAULT_TEAM_COUNT,
+  isRookie = false
+): ArenaBrain[] {
+  const teams = clampTeamCount(teamCount);
+  const targetCount = teams * 5;
+  const byRole = new Map<SoldierRole, ArenaBrain[]>();
+  for (let i = 0; i < brains.length; i++) {
+    const b = brains[i];
+    let arr = byRole.get(b.role);
+    if (!arr) {
+      arr = [];
+      byRole.set(b.role, arr);
+    }
+    arr.push(b);
+  }
+  const usedByRole = new Map<SoldierRole, number>();
+  const out: ArenaBrain[] = [];
+  for (let i = 0; i < targetCount; i++) {
+    const role = SQUAD_ROLE_PATTERN[i % 5] ?? 'assault';
+    const pool = byRole.get(role);
+    const used = usedByRole.get(role) || 0;
+    usedByRole.set(role, used + 1);
+    if (pool && pool.length > 0) {
+      out.push(pool[used % pool.length].clone());
+    } else {
+      out.push(new ArenaBrain(role, undefined, isRookie));
+    }
+  }
+  return out;
 }

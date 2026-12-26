@@ -934,11 +934,11 @@ export class SoundManager {
       switch (ev.kind) {
         case 'explosion':
           this.triggerExplosion(
-            ev.weapon === 'airstrike' || ev.weapon === 'barrel'
-              ? Math.max(0.75, atten)
+            ev.weapon === 'airstrike' || ev.weapon === 'barrel' || ev.weapon === 'launcher'
+              ? Math.max(0.72, atten)
               : Math.max(0.45, atten),
             130,
-            ev.weapon === 'airstrike' || ev.weapon === 'barrel',
+            ev.weapon === 'airstrike' || ev.weapon === 'barrel' || ev.weapon === 'launcher',
             pan,
             occluded
           );
@@ -1078,19 +1078,44 @@ export class SoundManager {
 
     const amp = Math.max(0.18, Math.min(1, intensity)) * (occluded ? 0.65 : 1.0);
     const wClass = weaponId ? WEAPON_CATALOG[weaponId]?.weaponClass : undefined;
+    const isHeavyCal =
+      wClass === 'sniper' || wClass === 'battle_rifle' || wClass === 'dmr' || wClass === 'lmg';
     const sampleKey: AudioAssetKey =
-      wClass === 'sniper' || role === 'sniper'
+      wClass === 'sniper' || wClass === 'dmr' || role === 'sniper'
         ? 'sniper'
-        : wClass === 'shotgun' || role === 'cqb'
+        : wClass === 'shotgun' || wClass === 'launcher' || wClass === 'smg' || role === 'cqb'
         ? 'cqb'
         : wClass === 'pistol' || role === 'medic'
         ? 'medic'
         : 'assault';
     const rate =
-      wClass === 'shotgun' ? 0.84 : wClass === 'pistol' ? 1.12 : wClass === 'smg' ? 1.06 : 1.0;
+      weaponId === 'barrett'
+        ? 0.72
+        : wClass === 'launcher'
+        ? 0.66
+        : wClass === 'shotgun'
+        ? 0.82
+        : wClass === 'lmg'
+        ? 0.86
+        : wClass === 'battle_rifle'
+        ? 0.89
+        : wClass === 'dmr'
+        ? 0.94
+        : wClass === 'pistol'
+        ? weaponId === 'deagle'
+          ? 0.88
+          : 1.15
+        : wClass === 'smg'
+        ? 1.1
+        : wClass === 'carbine'
+        ? 1.04
+        : 1.0;
     if (
       this.playSampled(sampleKey, {
-        intensity: wClass === 'shotgun' ? Math.min(1.15, amp * 1.12) : amp,
+        intensity:
+          wClass === 'launcher' || wClass === 'shotgun' || wClass === 'lmg'
+            ? Math.min(1.18, amp * 1.14)
+            : amp,
         delaySec: delayOffsetSec,
         playbackRate: rate,
         pan,
@@ -1106,25 +1131,41 @@ export class SoundManager {
     const satTarget = this.gunSaturator || this.compressor;
     const randOffset = Math.random() * 0.8;
 
-    const isSniper = role === 'sniper';
-    const isCqb = role === 'cqb';
-    const isMedic = role === 'medic';
+    const isSniper = wClass === 'sniper' || (!wClass && role === 'sniper');
+    const isLauncher = wClass === 'launcher';
+    const isHeavy = isSniper || wClass === 'battle_rifle' || wClass === 'lmg' || wClass === 'dmr';
+    const isPistol = wClass === 'pistol';
+    const isCqb = wClass === 'shotgun' || wClass === 'smg' || (!wClass && role === 'cqb');
+    const isMedic = isPistol || (!wClass && role === 'medic');
 
-    // 1. Chasquido supersónico / estampido de pólvora (cero barrido sinusoidal)
+    // 1. Chasquido supersónico / estampido de pólvora según categoría de arma
     const crackSrc = ctx.createBufferSource();
     crackSrc.buffer = this.crackBuffer;
     const crackFilter = ctx.createBiquadFilter();
-    crackFilter.type = isSniper || role === 'assault' ? 'highpass' : 'bandpass';
+    crackFilter.type = isLauncher ? 'lowpass' : isHeavy || wClass === 'carbine' || wClass === 'rifle' ? 'highpass' : 'bandpass';
     crackFilter.frequency.setValueAtTime(
-      (isSniper ? 1650 : isCqb ? 1280 : isMedic ? 980 : 1850) * jitter,
+      (isLauncher
+        ? 440
+        : isSniper
+        ? 1520
+        : wClass === 'lmg'
+        ? 1380
+        : isHeavyCal
+        ? 1620
+        : isCqb
+        ? 1260
+        : isMedic
+        ? 980
+        : 1850) * jitter,
       now
     );
     if (crackFilter.type === 'bandpass') {
       crackFilter.Q.value = isMedic ? 1.4 : 0.9;
     }
     const crackGain = ctx.createGain();
-    const crackDur = isSniper ? 0.19 : isCqb ? 0.048 : isMedic ? 0.042 : 0.072;
-    const crackPeak = (isSniper ? 0.88 : isMedic ? 0.34 : isCqb ? 0.44 : 0.68) * amp;
+    const crackDur = isLauncher ? 0.14 : isSniper ? 0.19 : wClass === 'lmg' ? 0.11 : isCqb ? 0.052 : isMedic ? 0.042 : 0.072;
+    const crackPeak =
+      (isLauncher ? 0.72 : isSniper ? 0.88 : isHeavyCal ? 0.76 : isMedic ? 0.36 : isCqb ? 0.48 : 0.66) * amp;
     crackGain.gain.setValueAtTime(crackPeak, now);
     crackGain.gain.exponentialRampToValueAtTime(0.001, now + crackDur);
     crackSrc.connect(crackFilter);
@@ -1132,34 +1173,34 @@ export class SoundManager {
     crackGain.connect(satTarget);
     crackSrc.start(now, randOffset, crackDur + 0.02);
 
-    // 2. Golpe de presión de cámara (ruido grave denso, sin tono musical/láser)
+    // 2. Golpe de presión de cámara (ruido grave denso; el M32 añade "thump" de tubo 40mm)
     const thumpSrc = ctx.createBufferSource();
     thumpSrc.buffer = this.noiseBuffer || this.crackBuffer;
     const thumpLp = ctx.createBiquadFilter();
     thumpLp.type = 'lowpass';
-    thumpLp.frequency.setValueAtTime((isSniper ? 380 : isCqb ? 310 : 340) * jitter, now);
-    thumpLp.Q.value = 1.1;
+    thumpLp.frequency.setValueAtTime((isLauncher ? 210 : isSniper ? 380 : isHeavyCal ? 330 : isCqb ? 310 : 340) * jitter, now);
+    thumpLp.Q.value = isLauncher ? 2.4 : 1.1;
     const thumpGain = ctx.createGain();
-    const thumpDur = isSniper ? 0.14 : 0.055;
-    thumpGain.gain.setValueAtTime((isSniper ? 0.92 : isMedic ? 0.38 : 0.64) * amp, now);
+    const thumpDur = isLauncher ? 0.16 : isSniper ? 0.14 : 0.06;
+    thumpGain.gain.setValueAtTime((isLauncher || isSniper ? 0.94 : isMedic ? 0.38 : 0.68) * amp, now);
     thumpGain.gain.exponentialRampToValueAtTime(0.001, now + thumpDur);
     thumpSrc.connect(thumpLp);
     thumpLp.connect(thumpGain);
     thumpGain.connect(satTarget);
     thumpSrc.start(now, randOffset * 0.5, thumpDur + 0.02);
 
-    // 3. Cola acústica de hormigón / eco en arena (para rifles y tirador)
+    // 3. Cola acústica de hormigón / eco en arena
     if (!isMedic) {
       const tailSrc = ctx.createBufferSource();
       tailSrc.buffer = this.noiseBuffer || this.crackBuffer;
       const tailBp = ctx.createBiquadFilter();
       tailBp.type = 'lowpass';
-      tailBp.frequency.setValueAtTime(isSniper ? 920 : 680, now + 0.02);
-      tailBp.frequency.exponentialRampToValueAtTime(160, now + (isSniper ? 0.38 : 0.16));
+      tailBp.frequency.setValueAtTime(isSniper ? 920 : isLauncher ? 540 : 680, now + 0.02);
+      tailBp.frequency.exponentialRampToValueAtTime(160, now + (isSniper ? 0.38 : 0.18));
       const tailGain = ctx.createGain();
-      const tailDur = isSniper ? 0.42 : 0.17;
+      const tailDur = isSniper ? 0.42 : 0.19;
       tailGain.gain.setValueAtTime(0.001, now);
-      tailGain.gain.linearRampToValueAtTime((isSniper ? 0.28 : 0.12) * amp, now + 0.022);
+      tailGain.gain.linearRampToValueAtTime((isSniper ? 0.28 : 0.14) * amp, now + 0.022);
       tailGain.gain.exponentialRampToValueAtTime(0.001, now + tailDur);
       tailSrc.connect(tailBp);
       tailBp.connect(tailGain);
@@ -1183,7 +1224,6 @@ export class SoundManager {
       boltGain.connect(this.compressor);
       boltSrc.start(now + 0.006, 0.1, 0.03);
 
-      // Tintineo metálico de casquillo cayendo al suelo (~165ms) o ciclo de cerrojo de francotirador
       const clinkTime = now + (isSniper ? 0.28 : 0.17);
       const clinkOsc = ctx.createOscillator();
       const clinkGain = ctx.createGain();

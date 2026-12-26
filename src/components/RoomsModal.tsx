@@ -1,13 +1,13 @@
 import React, { useEffect, useState } from 'react';
 import { Check, Copy, Globe, Lock, Plus, Users, X } from 'lucide-react';
-import { RoomSnapshot } from '../../shared/types.ts';
+import { clampTeamCount, DEFAULT_TEAM_COUNT, RoomSnapshot } from '../../shared/types.ts';
 
 interface RoomsModalProps {
   open: boolean;
   onClose: () => void;
   room: RoomSnapshot;
   onJoinRoom: (code: string) => void;
-  onCreatePrivateRoom: () => void;
+  onCreatePrivateRoom: (teamCount: number) => void;
 }
 
 const focusRing =
@@ -22,6 +22,9 @@ export const RoomsModal: React.FC<RoomsModalProps> = ({
 }) => {
   const [joinCode, setJoinCode] = useState('');
   const [copied, setCopied] = useState(false);
+  const [createTeamCount, setCreateTeamCount] = useState<number>(() =>
+    clampTeamCount(room.teamCount, DEFAULT_TEAM_COUNT)
+  );
 
   useEffect(() => {
     if (!open) return;
@@ -94,6 +97,30 @@ export const RoomsModal: React.FC<RoomsModalProps> = ({
           </button>
         </div>
 
+        <div className="space-y-1.5">
+          <div className="flex items-center justify-between text-xs text-slate-300">
+            <span className="font-semibold">Equipos para nueva sala privada</span>
+            <span className="font-mono text-cyan-300">{createTeamCount}×5</span>
+          </div>
+          <div className="grid grid-cols-5 gap-1 p-1 bg-[#090D16] border border-[#243044] rounded-lg">
+            {[2, 3, 4, 5, 6].map((cnt) => (
+              <button
+                key={cnt}
+                type="button"
+                aria-pressed={createTeamCount === cnt}
+                onClick={() => setCreateTeamCount(cnt)}
+                className={`min-h-[38px] rounded-md text-xs font-mono font-bold transition-colors ${focusRing} ${
+                  createTeamCount === cnt
+                    ? 'bg-cyan-400 text-slate-950'
+                    : 'text-slate-300 hover:text-white'
+                }`}
+              >
+                {cnt} eq
+              </button>
+            ))}
+          </div>
+        </div>
+
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
           <button
             type="button"
@@ -114,7 +141,7 @@ export const RoomsModal: React.FC<RoomsModalProps> = ({
           <button
             type="button"
             onClick={() => {
-              onCreatePrivateRoom();
+              onCreatePrivateRoom(createTeamCount);
               onClose();
             }}
             className={`min-h-[44px] px-4 py-2.5 rounded-lg bg-cyan-400 hover:bg-cyan-300 text-slate-950 font-bold text-sm flex items-center justify-center gap-2 ${focusRing}`}

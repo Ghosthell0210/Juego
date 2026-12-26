@@ -61,17 +61,17 @@ enum class ArenaViewMode {
 }
 
 private const val WORLD_SCALE = 0.05f
-private const val MAX_SOLDIERS = 15
-private const val MAX_PROJECTILES = 56
+private const val MAX_SOLDIERS = 30
+private const val MAX_PROJECTILES = 72
 private const val MAX_SMOKE = 16
-private const val MAX_DRONES = 12
-private const val MAX_DEPLOYABLES = 12
-private const val MAX_EXPLOSIONS = 12
+private const val MAX_DRONES = 18
+private const val MAX_DEPLOYABLES = 18
+private const val MAX_EXPLOSIONS = 20
 private const val MAX_ZONE_SEGMENTS = 24
 private const val MAX_DYNAMIC_LIGHTS = 12
 private const val MAX_AIRSTRIKES = 6
 private const val MAX_FIRE_ZONES = 12
-private const val MAX_PARTICLES = 96
+private const val MAX_PARTICLES = 160
 private const val MAX_RAIN = 96
 private const val MAX_DECALS = 56
 
@@ -86,11 +86,13 @@ fun ArenaVulkan3DView(
     quality: GraphicsQuality,
     configStore: ServerConfigStore? = null,
     onBackendResolved: (String) -> Unit,
+    onFirstFrameRendered: () -> Unit = {},
     onRenderError: (String) -> Unit,
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
     val latestOnBackend by rememberUpdatedState(onBackendResolved)
+    val latestOnFirstFrame by rememberUpdatedState(onFirstFrameRendered)
     val latestOnError by rememberUpdatedState(onRenderError)
 
     val controller = remember {
@@ -98,6 +100,7 @@ fun ArenaVulkan3DView(
             context = context,
             configStore = configStore,
             onBackendResolved = { latestOnBackend(it) },
+            onFirstFrameRendered = { latestOnFirstFrame() },
             onRenderError = { latestOnError(it) }
         )
     }
@@ -255,6 +258,7 @@ private class ArenaVulkanController(
     private val context: Context,
     private val configStore: ServerConfigStore?,
     private val onBackendResolved: (String) -> Unit,
+    private val onFirstFrameRendered: () -> Unit,
     private val onRenderError: (String) -> Unit
 ) : Choreographer.FrameCallback {
 
@@ -295,6 +299,8 @@ private class ArenaVulkanController(
     private val dronePool = mutableListOf<DroneRig>()
     private val deployablePool = mutableListOf<DeployableRig>()
     private val explosionPool = mutableListOf<PooledMeshEntity>()
+    private val shockwavePool = mutableListOf<PooledMeshEntity>()
+    private val fireballCorePool = mutableListOf<PooledMeshEntity>()
     private val airstrikePool = mutableListOf<PooledMeshEntity>()
     private val fireZonePool = mutableListOf<PooledMeshEntity>()
     private val zonePool = mutableListOf<PooledMeshEntity>()
@@ -304,6 +310,8 @@ private class ArenaVulkanController(
     private val dynamicLightEntities = mutableListOf<Int>()
 
     private val pulses = Array(MAX_EXPLOSIONS) { TransientPulse() }
+    private val shockwaves = Array(MAX_EXPLOSIONS) { TransientPulse() }
+    private val fireCores = Array(MAX_EXPLOSIONS) { TransientPulse() }
     private val particles = Array(MAX_PARTICLES) { ParticleState() }
     private val rainDrops = Array(MAX_RAIN) {
         RainDrop(
@@ -488,11 +496,18 @@ private class ArenaVulkanController(
             }
         }
 
-        // Generate procedural PBR pixel buffers off the UI thread to prevent ANR on cold start
+        // Use prewarmed PBR atlas immediately when available; otherwise build in parallel off UI thread
         val useHighRes = quality != GraphicsQuality.MEDIUM
+        val cached = ArenaPbrTextures.getCachedAtlas(useHighRes)
+        if (cached != null) {
+            mainHandler.post {
+                if (!destroyed) ensureInitializedWithAtlas(cached)
+            }
+            return
+        }
         val worker = Thread(
             {
-                val rawResult = runCatching { ArenaPbrTextures.generateRawAtlas(highRes = useHighRes) }
+                val rawResult = runCatching { ArenaPbrTextures.getOrBuildAtlas(highRes = useHighRes) }
                 mainHandler.post {
                     if (destroyed) return@post
                     rawResult.onSuccess { raw ->
@@ -1038,6 +1053,14 @@ private class ArenaVulkanController(
             val e = createUnlitSolidEntity(eng, sc, m.sphere)
             hide(eng, e.entity)
             explosionPool.add(e)
+
+            val sw = createUnlitSolidEntity(eng, sc, m.ring)
+            hide(eng, sw.entity)
+            shockwavePool.add(sw)
+
+            val fc = createUnlitSolidEntity(eng, sc, m.sphere)
+            hide(eng, fc.entity)
+            fireballCorePool.add(fc)
         }
         repeat(MAX_AIRSTRIKES) {
             val e = createUnlitSolidEntity(eng, sc, m.cube)
@@ -1196,14 +1219,32 @@ private class ArenaVulkanController(
                     setPbrParams(box.matInstance, 0.96f, 0.92f, 0.86f, 1.0f, 1.0f, 1.2f, 0.04f, 0f, 0f)
                     parts.add(PartPlacement(box, cx, h * 0.5f + 0.01f, cz, sx, h, sz))
                 }
-                "barrier" -> {
-                    val base = createPbrEntity(eng, sc, m.bevelBox, tx.concrete, castShadow = true)
-                    setPbrParams(base.matInstance, 0.78f, 0.79f, 0.80f, max(1f, max(sx, sz) * 0.4f), 0.7f, 1.2f, 0.04f, 0f, 0f)
+                "barrier", "cover" -> {
+                    val isSandbag = ob.material == "sandbag"
+                    val base = createPbrEntity(eng, sc, m.bevelBox, if (isSandbag) tx.woodCrate else tx.concrete, castShadow = true)
+                    if (isSandbag) {
+                        setPbrParams(base.matInstance, 0.72f, 0.64f, 0.46f, max(1f, max(sx, sz) * 0.4f), 0.7f, 1.3f, 0.08f, -0.05f, 0f)
+                    } else {
+                        setPbrParams(base.matInstance, 0.78f, 0.79f, 0.80f, max(1f, max(sx, sz) * 0.4f), 0.7f, 1.2f, 0.04f, 0f, 0f)
+                    }
                     parts.add(PartPlacement(base, cx, 0.33f, cz, sx, 0.64f, sz))
 
-                    val top = createPbrEntity(eng, sc, m.bevelBox, tx.concrete, castShadow = true)
-                    setPbrParams(top.matInstance, 0.84f, 0.76f, 0.56f, max(1f, max(sx, sz) * 0.4f), 0.5f, 1.0f, 0.06f, 0f, 0f)
-                    parts.add(PartPlacement(top, cx, 0.87f, cz, sx * 0.68f, 0.48f, sz * 0.68f))
+                    val top = createPbrEntity(eng, sc, m.bevelBox, if (isSandbag) tx.woodCrate else tx.concrete, castShadow = true)
+                    if (isSandbag) {
+                        setPbrParams(top.matInstance, 0.80f, 0.72f, 0.52f, max(1f, max(sx, sz) * 0.4f), 0.5f, 1.1f, 0.08f, -0.05f, 0f)
+                    } else {
+                        setPbrParams(top.matInstance, 0.84f, 0.76f, 0.56f, max(1f, max(sx, sz) * 0.4f), 0.5f, 1.0f, 0.06f, 0f, 0f)
+                    }
+                    parts.add(PartPlacement(top, cx, 0.87f, cz, sx * 0.72f, 0.46f, sz * 0.72f))
+                }
+                "barrel" -> {
+                    val drum = createPbrEntity(eng, sc, m.cylinder, tx.steel, castShadow = true)
+                    setPbrParams(drum.matInstance, 0.82f, 0.18f, 0.14f, 1f, 1f, 0.9f, -0.04f, 0.10f, 0f)
+                    parts.add(PartPlacement(drum, cx, 0.66f, cz, sx, 1.30f, sz))
+
+                    val rim = createPbrEntity(eng, sc, m.cylinder, tx.steel, castShadow = false)
+                    setPbrParams(rim.matInstance, 0.95f, 0.68f, 0.12f, 1f, 0.4f, 0.8f, -0.08f, 0.15f, 0f)
+                    parts.add(PartPlacement(rim, cx, 1.33f, cz, sx * 1.04f, 0.08f, sz * 1.04f))
                 }
                 "glass" -> {
                     val h = 2.15f
@@ -1347,6 +1388,7 @@ private class ArenaVulkanController(
                 if (!firstFrameCommitted) {
                     firstFrameCommitted = true
                     configStore?.setPending3dInit(null)
+                    mainHandler.post { if (!destroyed) onFirstFrameRendered() }
                 }
             }
         } catch (err: Throwable) {
@@ -1432,40 +1474,48 @@ private class ArenaVulkanController(
             val wz = (ev.y - mapH * 0.5f) * WORLD_SCALE
             when (ev.kind) {
                 "explosion" -> {
-                    val radM = max(1.8f, ev.radius * WORLD_SCALE * 0.95f)
-                    spawnPulse(ev.x, ev.y, 1.25f, radM, 0.55f, 1.0f, 0.44f, 0.10f)
-                    spawnBurst(wx, 0.9f, wz, 18, 8.5f, 1.0f, 0.58f, 0.16f, 0.16f, 0.55f, maxParticlesActive)
-                    spawnBurst(wx, 0.6f, wz, 10, 6.2f, 0.28f, 0.29f, 0.31f, 0.24f, 0.95f, maxParticlesActive)
-                    spawnDecal(wx, wz, radM * 1.35f, maxDecalsActive)
-                    triggerBlastShake(wx, wz, mapW, mapH, frame, 0.55f)
+                    val radM = max(2.2f, ev.radius * WORLD_SCALE * 1.10f)
+                    spawnFireCore(ev.x, ev.y, 1.35f, radM * 0.78f, 0.24f, 1.0f, 0.97f, 0.82f)
+                    spawnPulse(ev.x, ev.y, 1.25f, radM, 0.62f, 1.0f, 0.44f, 0.10f)
+                    spawnShockwave(ev.x, ev.y, 0.16f, radM * 1.48f, 0.52f, 1.0f, 0.72f, 0.24f)
+                    spawnBurst(wx, 1.05f, wz, 28, 10.5f, 1.0f, 0.64f, 0.18f, 0.18f, 0.62f, maxParticlesActive)
+                    spawnBurst(wx, 0.70f, wz, 16, 6.8f, 0.24f, 0.25f, 0.27f, 0.30f, 1.15f, maxParticlesActive)
+                    spawnDecal(wx, wz, radM * 1.65f, maxDecalsActive)
+                    triggerBlastShake(wx, wz, mapW, mapH, frame, 0.68f)
                 }
                 "flash" -> {
-                    spawnPulse(ev.x, ev.y, 1.4f, 4.6f, 0.34f, 1.0f, 0.96f, 0.78f)
-                    spawnBurst(wx, 1.2f, wz, 10, 5.5f, 1.0f, 0.98f, 0.80f, 0.10f, 0.35f, maxParticlesActive)
-                    triggerBlastShake(wx, wz, mapW, mapH, frame, 0.26f)
+                    spawnFireCore(ev.x, ev.y, 1.45f, 3.2f, 0.22f, 1.0f, 1.0f, 0.96f)
+                    spawnPulse(ev.x, ev.y, 1.4f, 5.2f, 0.38f, 1.0f, 0.96f, 0.78f)
+                    spawnShockwave(ev.x, ev.y, 0.18f, 6.4f, 0.32f, 1.0f, 0.98f, 0.78f)
+                    spawnBurst(wx, 1.2f, wz, 14, 6.5f, 1.0f, 0.98f, 0.84f, 0.12f, 0.38f, maxParticlesActive)
+                    triggerBlastShake(wx, wz, mapW, mapH, frame, 0.32f)
                 }
                 "door_breach" -> {
-                    spawnPulse(ev.x, ev.y, 1.2f, 2.1f, 0.36f, 0.96f, 0.62f, 0.14f)
-                    spawnBurst(wx, 1.1f, wz, 12, 5.4f, 0.52f, 0.38f, 0.24f, 0.18f, 0.65f, maxParticlesActive)
-                    spawnDecal(wx, wz, 1.6f, maxDecalsActive)
+                    spawnPulse(ev.x, ev.y, 1.2f, 2.3f, 0.40f, 0.96f, 0.62f, 0.14f)
+                    spawnShockwave(ev.x, ev.y, 0.16f, 3.0f, 0.38f, 0.98f, 0.74f, 0.30f)
+                    spawnBurst(wx, 1.1f, wz, 14, 5.8f, 0.52f, 0.38f, 0.24f, 0.18f, 0.68f, maxParticlesActive)
+                    spawnDecal(wx, wz, 1.8f, maxDecalsActive)
                 }
                 "shield_block" -> {
                     spawnPulse(ev.x, ev.y, 1.15f, 0.85f, 0.20f, 0.30f, 0.88f, 1.0f)
                     spawnBurst(wx, 1.15f, wz, 6, 4.8f, 0.95f, 0.85f, 0.42f, 0.08f, 0.28f, maxParticlesActive)
                 }
                 "destroy" -> {
-                    spawnBurst(wx, 0.85f, wz, 14, 5.8f, 0.38f, 0.36f, 0.34f, 0.22f, 0.85f, maxParticlesActive)
-                    spawnDecal(wx, wz, 2.1f, maxDecalsActive)
+                    spawnBurst(wx, 0.85f, wz, 16, 6.2f, 0.38f, 0.36f, 0.34f, 0.24f, 0.90f, maxParticlesActive)
+                    spawnDecal(wx, wz, 2.3f, maxDecalsActive)
                 }
                 "claymore_trip" -> {
-                    spawnPulse(ev.x, ev.y, 1.0f, 3.2f, 0.45f, 1.0f, 0.28f, 0.14f)
-                    spawnBurst(wx, 0.9f, wz, 14, 7.6f, 1.0f, 0.46f, 0.14f, 0.14f, 0.48f, maxParticlesActive)
-                    spawnDecal(wx, wz, 2.4f, maxDecalsActive)
-                    triggerBlastShake(wx, wz, mapW, mapH, frame, 0.44f)
+                    spawnFireCore(ev.x, ev.y, 1.1f, 2.6f, 0.22f, 1.0f, 0.95f, 0.78f)
+                    spawnPulse(ev.x, ev.y, 1.0f, 3.6f, 0.50f, 1.0f, 0.30f, 0.12f)
+                    spawnShockwave(ev.x, ev.y, 0.16f, 5.2f, 0.44f, 1.0f, 0.48f, 0.18f)
+                    spawnBurst(wx, 0.9f, wz, 20, 8.8f, 1.0f, 0.52f, 0.16f, 0.16f, 0.56f, maxParticlesActive)
+                    spawnDecal(wx, wz, 2.7f, maxDecalsActive)
+                    triggerBlastShake(wx, wz, mapW, mapH, frame, 0.52f)
                 }
                 "trophy_intercept" -> {
                     spawnPulse(ev.x, ev.y, 1.4f, 1.8f, 0.30f, 0.18f, 0.88f, 1.0f)
-                    spawnBurst(wx, 1.4f, wz, 8, 5.2f, 0.35f, 0.92f, 1.0f, 0.08f, 0.30f, maxParticlesActive)
+                    spawnShockwave(ev.x, ev.y, 0.25f, 2.6f, 0.28f, 0.20f, 0.92f, 1.0f)
+                    spawnBurst(wx, 1.4f, wz, 10, 5.6f, 0.35f, 0.92f, 1.0f, 0.08f, 0.32f, maxParticlesActive)
                 }
                 "streak_napalm" -> {
                     spawnPulse(ev.x, ev.y, 1.1f, 3.6f, 0.55f, 0.98f, 0.52f, 0.12f)
@@ -1587,12 +1637,18 @@ private class ArenaVulkanController(
                     0.12f, 0.09f, 0.26f, yaw
                 )
 
-                // Role-differentiated weapon silhouettes with firing recoil kick
-                val (bodyLen, barrelLen, bodyThick) = when (s.weaponId.lowercase()) {
-                    "awm", "sniper" -> Triple(0.88f, 0.78f, 0.12f)
-                    "mp5", "smg" -> Triple(0.52f, 0.30f, 0.13f)
-                    "shotgun", "m870" -> Triple(0.68f, 0.48f, 0.15f)
-                    else -> Triple(0.66f, 0.46f, 0.13f)
+                // Weapon class differentiated silhouettes (all 28 weapons across 10 categories)
+                val (bodyLen, barrelLen, bodyThick) = when (com.evorace.bet.data.weaponClassEs(s.weaponId)) {
+                    "sniper" -> Triple(0.92f, 0.84f, 0.12f)
+                    "dmr" -> Triple(0.80f, 0.64f, 0.13f)
+                    "battle_rifle" -> Triple(0.76f, 0.56f, 0.14f)
+                    "lmg" -> Triple(0.82f, 0.58f, 0.19f)
+                    "shotgun" -> Triple(0.68f, 0.48f, 0.16f)
+                    "launcher" -> Triple(0.62f, 0.40f, 0.25f)
+                    "carbine" -> Triple(0.58f, 0.38f, 0.13f)
+                    "smg" -> Triple(0.48f, 0.28f, 0.13f)
+                    "pistol" -> Triple(0.32f, 0.16f, 0.09f)
+                    else -> Triple(0.68f, 0.46f, 0.13f)
                 }
                 val recoilKick = rig.recoil * 0.12f
                 val shoulderX = sx + rightX * 0.20f + dirX * (0.36f - recoilKick)
@@ -1726,6 +1782,10 @@ private class ArenaVulkanController(
                 }
                 setUnlitSolidTint(e.matInstance, gr, gg, gb, 0.98f)
                 setTransform(eng, e.entity, px, py, pz, 0.28f, 0.34f, 0.28f, 0f)
+            } else if (p.kind == "rocket") {
+                val ang = atan2(p.vy.toDouble(), p.vx.toDouble()).toFloat()
+                setUnlitSolidTint(e.matInstance, 1.0f, 0.58f, 0.12f, 0.99f)
+                setTransformFull(eng, e.entity, px, py, pz, 0.16f, 1.15f, 0.16f, -ang, 0f, (PI * 0.5).toFloat())
             } else {
                 val ang = atan2(p.vy.toDouble(), p.vx.toDouble()).toFloat()
                 if (p.ricocheted) setUnlitSolidTint(e.matInstance, 1.0f, 0.92f, 0.30f, 0.98f)
@@ -1880,33 +1940,73 @@ private class ArenaVulkanController(
             setTransform(eng, e.entity, fx, 0.09f + (i % 6) * 0.008f, fz3, rad, 0.08f, rad, 0f)
         }
 
-        // Explosion / flash / breach spheres + fiery dynamic point lights
+        // Multi-layered explosion fireballs, plasma cores, shockwave rings + dynamic point lights
         for (i in 0 until MAX_EXPLOSIONS) {
             val pulse = pulses[i]
             val e = explosionPool[i]
             if (!pulse.active) {
                 hide(eng, e.entity)
-                continue
-            }
-            pulse.life += dt
-            if (pulse.life >= pulse.maxLife) {
-                pulse.active = false
-                hide(eng, e.entity)
-                continue
-            }
-            val t = pulse.life / pulse.maxLife
-            val scale = pulse.radius * (0.35f + t * 1.18f)
-            val alpha = (1f - t) * (1f - t) * 0.90f
-            val px = (pulse.x - mapW * 0.5f) * WORLD_SCALE
-            val pz = (pulse.y - mapH * 0.5f) * WORLD_SCALE
-            setUnlitSolidTint(e.matInstance, pulse.r, pulse.g, pulse.b, alpha)
-            setTransform(eng, e.entity, px, pulse.z, pz, scale, scale, scale, 0f)
+            } else {
+                pulse.life += dt
+                if (pulse.life >= pulse.maxLife) {
+                    pulse.active = false
+                    hide(eng, e.entity)
+                } else {
+                    val t = pulse.life / pulse.maxLife
+                    val scale = pulse.radius * (0.35f + t * 1.28f)
+                    val alpha = (1f - t) * (1f - t) * 0.92f
+                    val px = (pulse.x - mapW * 0.5f) * WORLD_SCALE
+                    val pz = (pulse.y - mapH * 0.5f) * WORLD_SCALE
+                    setUnlitSolidTint(e.matInstance, pulse.r, pulse.g, pulse.b, alpha)
+                    setTransform(eng, e.entity, px, pulse.z, pz, scale, scale, scale, 0f)
 
-            if (lightIdx < maxLights) {
-                val li = lm.getInstance(dynamicLightEntities[lightIdx++])
-                lm.setPosition(li, px, pulse.z + 1.0f, pz)
-                lm.setColor(li, pulse.r, pulse.g, pulse.b)
-                lm.setIntensity(li, (1f - t) * 190_000f)
+                    if (lightIdx < maxLights) {
+                        val li = lm.getInstance(dynamicLightEntities[lightIdx++])
+                        lm.setPosition(li, px, pulse.z + 1.2f, pz)
+                        lm.setColor(li, pulse.r, pulse.g, pulse.b)
+                        lm.setIntensity(li, (1f - t) * 260_000f)
+                    }
+                }
+            }
+
+            val sw = shockwaves[i]
+            val swEnt = shockwavePool[i]
+            if (!sw.active) {
+                hide(eng, swEnt.entity)
+            } else {
+                sw.life += dt
+                if (sw.life >= sw.maxLife) {
+                    sw.active = false
+                    hide(eng, swEnt.entity)
+                } else {
+                    val t = sw.life / sw.maxLife
+                    val rad = sw.radius * (0.28f + t * 1.45f)
+                    val alpha = (1f - t) * 0.85f
+                    val sx3 = (sw.x - mapW * 0.5f) * WORLD_SCALE
+                    val sz3 = (sw.y - mapH * 0.5f) * WORLD_SCALE
+                    setUnlitSolidTint(swEnt.matInstance, sw.r, sw.g, sw.b, alpha)
+                    setTransform(eng, swEnt.entity, sx3, sw.z + (i % 5) * 0.008f, sz3, rad, 1f, rad, 0f)
+                }
+            }
+
+            val fc = fireCores[i]
+            val fcEnt = fireballCorePool[i]
+            if (!fc.active) {
+                hide(eng, fcEnt.entity)
+            } else {
+                fc.life += dt
+                if (fc.life >= fc.maxLife) {
+                    fc.active = false
+                    hide(eng, fcEnt.entity)
+                } else {
+                    val t = fc.life / fc.maxLife
+                    val scale = fc.radius * (0.45f + t * 1.1f)
+                    val alpha = (1f - t) * 0.98f
+                    val fx3 = (fc.x - mapW * 0.5f) * WORLD_SCALE
+                    val fz3 = (fc.y - mapH * 0.5f) * WORLD_SCALE
+                    setUnlitSolidTint(fcEnt.matInstance, fc.r, fc.g, fc.b, alpha)
+                    setTransform(eng, fcEnt.entity, fx3, fc.z, fz3, scale, scale, scale, 0f)
+                }
             }
         }
 
@@ -1997,6 +2097,22 @@ private class ArenaVulkanController(
 
     private fun spawnPulse(x: Float, y: Float, z: Float, radius: Float, maxLife: Float, r: Float, g: Float, b: Float) {
         val slot = pulses.firstOrNull { !it.active } ?: pulses[0]
+        slot.active = true
+        slot.x = x; slot.y = y; slot.z = z
+        slot.radius = radius; slot.life = 0f; slot.maxLife = maxLife
+        slot.r = r; slot.g = g; slot.b = b
+    }
+
+    private fun spawnShockwave(x: Float, y: Float, z: Float, radius: Float, maxLife: Float, r: Float, g: Float, b: Float) {
+        val slot = shockwaves.firstOrNull { !it.active } ?: shockwaves[0]
+        slot.active = true
+        slot.x = x; slot.y = y; slot.z = z
+        slot.radius = radius; slot.life = 0f; slot.maxLife = maxLife
+        slot.r = r; slot.g = g; slot.b = b
+    }
+
+    private fun spawnFireCore(x: Float, y: Float, z: Float, radius: Float, maxLife: Float, r: Float, g: Float, b: Float) {
+        val slot = fireCores.firstOrNull { !it.active } ?: fireCores[0]
         slot.active = true
         slot.x = x; slot.y = y; slot.z = z
         slot.radius = radius; slot.life = 0f; slot.maxLife = maxLife
@@ -2375,6 +2491,8 @@ private class ArenaVulkanController(
             smokePool.clear()
             clearEntityList(eng, sc, projectilePool)
             clearEntityList(eng, sc, explosionPool)
+            clearEntityList(eng, sc, shockwavePool)
+            clearEntityList(eng, sc, fireballCorePool)
             clearEntityList(eng, sc, airstrikePool)
             clearEntityList(eng, sc, fireZonePool)
             clearEntityList(eng, sc, zonePool)
