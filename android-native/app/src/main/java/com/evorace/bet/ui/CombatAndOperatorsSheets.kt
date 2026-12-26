@@ -52,6 +52,8 @@ import com.evorace.bet.data.CombatLogItem
 import com.evorace.bet.data.SoldierSnap
 import com.evorace.bet.data.SquadMeta
 import com.evorace.bet.data.roleLabelEs
+import com.evorace.bet.data.weaponLabelEs
+import com.evorace.bet.data.weaponShortClassEs
 import java.util.Locale
 
 @OptIn(ExperimentalMaterial3Api::class)
