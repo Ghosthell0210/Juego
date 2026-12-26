@@ -3189,7 +3189,7 @@ export class ArenaPhysicsEngine {
             vy: Math.sin(shotAng) * wSpec.bulletSpeed * speedJitter,
             vz: isLauncher ? 26 : 0,
             damage: shotDmg,
-            distLeft: isLauncher ? Math.min(effectiveRange, fireTargetDist + 28) : effectiveRange,
+            distLeft: isLauncher ? Math.min(effectiveRange, Math.max(24, fireTargetDist - 16)) : effectiveRange,
             fuse: 0,
           });
         }
