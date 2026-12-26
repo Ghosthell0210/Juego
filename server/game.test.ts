@@ -238,7 +238,7 @@ test('ArenaPhysicsEngine handles magazine reload, EMP stun interruption, jump va
   enemy.y = 850;
   shooter.hp = shooter.maxHp;
   shooter.stunTimer = 0;
-  shooter.fireCd = 2.5;
+  shooter.fireCd = 4.0;
   shooter.ammo = 2;
   assert.equal(engine.startReload(shooter), true);
   for (let t = 0; t < 210; t++) {
