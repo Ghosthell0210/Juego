@@ -267,16 +267,8 @@ private class ArenaVulkanController(
 
     private var meshes: ArenaMeshes3D? = null
     private var textures: ArenaPbrTextures? = null
-    private val repeatSampler = TextureSampler(
-        TextureSampler.MinFilter.LINEAR_MIPMAP_LINEAR,
-        TextureSampler.MagFilter.LINEAR,
-        TextureSampler.WrapMode.REPEAT
-    ).apply { anisotropy = 8f }
-    private val clampSampler = TextureSampler(
-        TextureSampler.MinFilter.LINEAR_MIPMAP_LINEAR,
-        TextureSampler.MagFilter.LINEAR,
-        TextureSampler.WrapMode.CLAMP_TO_EDGE
-    )
+    private lateinit var repeatSampler: TextureSampler
+    private lateinit var clampSampler: TextureSampler
 
     private var litPbrMat: Material? = null
     private var litTransMat: Material? = null
@@ -513,6 +505,20 @@ private class ArenaVulkanController(
         val glBlocked = store?.is3dBackendBlocked("gl") == true
         try {
             Filament.init()
+            if (!::repeatSampler.isInitialized) {
+                repeatSampler = TextureSampler(
+                    TextureSampler.MinFilter.LINEAR_MIPMAP_LINEAR,
+                    TextureSampler.MagFilter.LINEAR,
+                    TextureSampler.WrapMode.REPEAT
+                ).apply { anisotropy = 8f }
+            }
+            if (!::clampSampler.isInitialized) {
+                clampSampler = TextureSampler(
+                    TextureSampler.MinFilter.LINEAR_MIPMAP_LINEAR,
+                    TextureSampler.MagFilter.LINEAR,
+                    TextureSampler.WrapMode.CLAMP_TO_EDGE
+                )
+            }
             var eng: Engine? = null
             if (!vulkanBlocked) {
                 store?.setPending3dInit("vulkan")
