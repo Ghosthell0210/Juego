@@ -2267,6 +2267,9 @@ export interface DeployableRig3D {
   muzzleFlash: THREE.Mesh;
   supplyGroup: THREE.Group;
   jammerGroup: THREE.Group;
+  trophyGroup: THREE.Group;
+  claymoreGroup: THREE.Group;
+  medicGroup: THREE.Group;
   pulseRing: THREE.Mesh;
   teamMat: THREE.MeshStandardMaterial;
   coreMat: THREE.MeshStandardMaterial;
@@ -2346,6 +2349,41 @@ export function createDeployable3D(): DeployableRig3D {
   jamCollar.position.y = 0.96;
   jammerGroup.add(jamBase, jamMast, jamOrb, jamCollar);
 
+  // 4. Trophy APS Anti-Grenade System
+  const trophyGroup = new THREE.Group();
+  const trBase = new THREE.Mesh(new THREE.CylinderGeometry(0.32, 0.38, 0.24, 8), frameMat);
+  trBase.position.y = 0.12;
+  const trDome = new THREE.Mesh(new THREE.SphereGeometry(0.24, 12, 8), teamMat);
+  trDome.position.y = 0.38;
+  const trCap = new THREE.Mesh(new THREE.CylinderGeometry(0.09, 0.12, 0.14, 8), coreMat);
+  trCap.position.y = 0.56;
+  trophyGroup.add(trBase, trDome, trCap);
+
+  // 5. Claymore Laser Trip Mine
+  const claymoreGroup = new THREE.Group();
+  const cmBody = new THREE.Mesh(new THREE.BoxGeometry(0.14, 0.34, 0.58), oliveCrateMat);
+  cmBody.position.set(0, 0.22, 0);
+  const cmLaserMat = new THREE.MeshBasicMaterial({
+    color: 0xef4444,
+    transparent: true,
+    opacity: 0.45,
+    side: THREE.DoubleSide,
+    depthWrite: false,
+  });
+  const cmLaser = new THREE.Mesh(new THREE.PlaneGeometry(2.6, 1.8).rotateX(-Math.PI / 2), cmLaserMat);
+  cmLaser.position.set(1.35, 0.1, 0);
+  claymoreGroup.add(cmBody, cmLaser);
+
+  // 6. Field Medic Station
+  const medicGroup = new THREE.Group();
+  const mdCrate = new THREE.Mesh(new THREE.BoxGeometry(0.76, 0.36, 0.62), frameMat);
+  mdCrate.position.y = 0.18;
+  const mdCrossA = new THREE.Mesh(new THREE.BoxGeometry(0.42, 0.08, 0.12), coreMat);
+  mdCrossA.position.y = 0.4;
+  const mdCrossB = new THREE.Mesh(new THREE.BoxGeometry(0.12, 0.08, 0.42), coreMat);
+  mdCrossB.position.y = 0.4;
+  medicGroup.add(mdCrate, mdCrossA, mdCrossB);
+
   const pulseRing = new THREE.Mesh(
     new THREE.RingGeometry(0.88, 1.0, 28).rotateX(-Math.PI / 2),
     new THREE.MeshBasicMaterial({
@@ -2372,7 +2410,7 @@ export function createDeployable3D(): DeployableRig3D {
   hpFill.position.z = 0.01;
   hpBarGroup.add(hpBg, hpFill);
 
-  root.add(turretGroup, supplyGroup, jammerGroup, pulseRing, hpBarGroup);
+  root.add(turretGroup, supplyGroup, jammerGroup, trophyGroup, claymoreGroup, medicGroup, pulseRing, hpBarGroup);
 
   return {
     root,
@@ -2381,6 +2419,9 @@ export function createDeployable3D(): DeployableRig3D {
     muzzleFlash,
     supplyGroup,
     jammerGroup,
+    trophyGroup,
+    claymoreGroup,
+    medicGroup,
     pulseRing,
     teamMat,
     coreMat,

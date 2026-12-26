@@ -919,8 +919,14 @@ export class SoundManager {
           this.triggerExplosion(Math.max(0.28, atten * 0.48), 460, false, pan, occluded);
         } else if (ev.kind === 'kill') {
           this.triggerKillStinger(0.35, 450);
-        } else if (ev.kind === 'streak_airstrike') {
+        } else if (
+          ev.kind === 'streak_airstrike' ||
+          ev.kind === 'streak_napalm' ||
+          ev.kind === 'streak_smoke_mortar'
+        ) {
           this.triggerAirstrikeWarning(0.4);
+        } else if (ev.kind === 'claymore_trip') {
+          this.triggerExplosion(Math.max(0.35, atten * 0.6), 420, false, pan, occluded);
         }
         continue;
       }
@@ -1010,6 +1016,36 @@ export class SoundManager {
           break;
         case 'streak_airstrike':
           this.triggerAirstrikeWarning(0.85);
+          break;
+        case 'streak_smoke_mortar':
+          this.triggerSmokeHiss(Math.max(0.55, atten), pan, occluded);
+          this.triggerAirstrikeWarning(0.45);
+          break;
+        case 'streak_napalm':
+          this.triggerAirstrikeWarning(0.95);
+          break;
+        case 'streak_trophy':
+          this.triggerReloadClick(0.75, 'cqb');
+          break;
+        case 'trophy_intercept':
+          this.triggerShieldRicochet(Math.max(0.6, atten), pan, occluded);
+          break;
+        case 'streak_kamikaze':
+        case 'streak_swarm':
+          this.triggerDroneDeploy(Math.max(0.68, atten));
+          break;
+        case 'streak_medic':
+        case 'streak_reinforce':
+          this.triggerHealChime(Math.max(0.68, atten));
+          break;
+        case 'streak_claymore':
+          this.triggerReloadClick(0.7, 'assault');
+          break;
+        case 'claymore_trip':
+          this.triggerExplosion(Math.max(0.78, atten), 120, true, pan, occluded);
+          break;
+        case 'streak_juggernaut':
+          this.triggerDoorBreach(Math.max(0.65, atten), pan, occluded);
           break;
       }
     }

@@ -269,6 +269,7 @@ private fun EvoRaceNativeScreen(
 ) {
     val serverUrl by vm.serverUrl.collectAsState()
     val connStatus by vm.connectionStatus.collectAsState()
+    val offlineMode by vm.offlineMode.collectAsState()
     val roomState by vm.roomState.collectAsState()
     val liveFrame by vm.liveFrame.collectAsState()
     val myClientId by vm.myClientId.collectAsState()
@@ -388,6 +389,17 @@ private fun EvoRaceNativeScreen(
                     }
 
                     Row(verticalAlignment = Alignment.CenterVertically) {
+                        TextButton(
+                            onClick = { if (offlineMode) vm.exitOfflineMode() else vm.enterOfflineMode() },
+                            modifier = Modifier.height(40.dp)
+                        ) {
+                            Text(
+                                text = if (offlineMode) "Online" else "Offline",
+                                color = if (offlineMode) TacticalAmber else TacticalMuted,
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 11.sp
+                            )
+                        }
                         IconButton(
                             onClick = { vm.toggleMute() },
                             modifier = Modifier.size(48.dp)
@@ -451,16 +463,29 @@ private fun EvoRaceNativeScreen(
                                 maxLines = 2
                             )
                         }
-                        TextButton(
-                            onClick = { showServerDialog = true },
-                            modifier = Modifier.height(44.dp)
-                        ) {
-                            Text(
-                                text = "Configurar",
-                                color = TacticalCyan,
-                                fontWeight = FontWeight.Bold,
-                                fontSize = 12.sp
-                            )
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            TextButton(
+                                onClick = { vm.enterOfflineMode() },
+                                modifier = Modifier.height(44.dp)
+                            ) {
+                                Text(
+                                    text = "Modo Offline",
+                                    color = TacticalAmber,
+                                    fontWeight = FontWeight.Bold,
+                                    fontSize = 12.sp
+                                )
+                            }
+                            TextButton(
+                                onClick = { showServerDialog = true },
+                                modifier = Modifier.height(44.dp)
+                            ) {
+                                Text(
+                                    text = "Configurar",
+                                    color = TacticalCyan,
+                                    fontWeight = FontWeight.Bold,
+                                    fontSize = 12.sp
+                                )
+                            }
                         }
                     }
                 }

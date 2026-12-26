@@ -12,9 +12,11 @@ import {
   Plane,
   Radio,
   ScrollText,
+  Shield,
   Skull,
   Sparkles,
   Swords,
+  Users,
   WifiOff,
   Zap,
 } from 'lucide-react';
@@ -52,6 +54,17 @@ const LOG_KINDS = new Set<ArenaEventSnapshot['kind']>([
   'streak_supply',
   'streak_jammer',
   'streak_airstrike',
+  'streak_smoke_mortar',
+  'streak_napalm',
+  'streak_trophy',
+  'streak_kamikaze',
+  'streak_swarm',
+  'streak_medic',
+  'streak_claymore',
+  'streak_juggernaut',
+  'streak_reinforce',
+  'trophy_intercept',
+  'claymore_trip',
   'door_breach',
 ]);
 
@@ -75,6 +88,8 @@ const WEAPON_NAMES: Record<ArenaWeaponKind, string> = {
   barrel: 'Barril explosivo',
   bleed: 'Hemorragia',
   shield: 'Escudo balístico',
+  claymore: 'Mina Claymore',
+  napalm: 'Napalm',
 };
 
 function describeSoldier(id: number, squadsMeta: SquadMeta[]) {
@@ -318,6 +333,121 @@ export const CombatLog: React.FC<CombatLogProps> = React.memo(({
                     {actor ? `${actor.code} (${actor.roleShort})` : 'Escuadrón'}
                   </strong>{' '}
                   solicitó <strong className="text-rose-300">Ataque Aéreo Táctico</strong>
+                </span>
+              );
+            } else if (ev.kind === 'streak_smoke_mortar') {
+              icon = <CloudFog className="w-3.5 h-3.5 text-slate-300 shrink-0" aria-hidden="true" />;
+              accentColor = actor ? actor.color : '#CBD5E1';
+              summary = (
+                <span>
+                  <strong style={{ color: actor?.color ?? '#CBD5E1' }}>
+                    {actor ? `${actor.code} (${actor.roleShort})` : 'Escuadrón'}
+                  </strong>{' '}
+                  solicitó <strong className="text-slate-200">Mortero de Humo</strong>
+                </span>
+              );
+            } else if (ev.kind === 'streak_napalm') {
+              icon = <Flame className="w-3.5 h-3.5 text-orange-400 shrink-0" aria-hidden="true" />;
+              accentColor = actor ? actor.color : '#FB923C';
+              summary = (
+                <span>
+                  <strong style={{ color: actor?.color ?? '#FB923C' }}>
+                    {actor ? `${actor.code} (${actor.roleShort})` : 'Escuadrón'}
+                  </strong>{' '}
+                  desató <strong className="text-orange-300">Mortero de Napalm</strong>
+                </span>
+              );
+            } else if (ev.kind === 'streak_trophy') {
+              icon = <Shield className="w-3.5 h-3.5 text-cyan-300 shrink-0" aria-hidden="true" />;
+              accentColor = actor ? actor.color : '#22D3EE';
+              summary = (
+                <span>
+                  <strong style={{ color: actor?.color ?? '#22D3EE' }}>
+                    {actor ? `${actor.code} (${actor.roleShort})` : 'Escuadrón'}
+                  </strong>{' '}
+                  desplegó <strong className="text-cyan-300">Sistema Trophy anti-granadas</strong>
+                </span>
+              );
+            } else if (ev.kind === 'streak_kamikaze') {
+              icon = <Radio className="w-3.5 h-3.5 text-rose-400 shrink-0" aria-hidden="true" />;
+              accentColor = actor ? actor.color : '#FB7185';
+              summary = (
+                <span>
+                  <strong style={{ color: actor?.color ?? '#FB7185' }}>
+                    {actor ? `${actor.code} (${actor.roleShort})` : 'Escuadrón'}
+                  </strong>{' '}
+                  lanzó <strong className="text-rose-300">Dron Kamikaze</strong>
+                </span>
+              );
+            } else if (ev.kind === 'streak_swarm') {
+              icon = <Radio className="w-3.5 h-3.5 text-sky-300 shrink-0" aria-hidden="true" />;
+              accentColor = actor ? actor.color : '#38BDF8';
+              summary = (
+                <span>
+                  <strong style={{ color: actor?.color ?? '#38BDF8' }}>
+                    {actor ? `${actor.code} (${actor.roleShort})` : 'Escuadrón'}
+                  </strong>{' '}
+                  desplegó <strong className="text-sky-300">Enjambre de Drones</strong>
+                </span>
+              );
+            } else if (ev.kind === 'streak_medic') {
+              icon = <HeartPulse className="w-3.5 h-3.5 text-emerald-300 shrink-0" aria-hidden="true" />;
+              accentColor = actor ? actor.color : '#34D399';
+              summary = (
+                <span>
+                  <strong style={{ color: actor?.color ?? '#34D399' }}>
+                    {actor ? `${actor.code} (${actor.roleShort})` : 'Escuadrón'}
+                  </strong>{' '}
+                  colocó <strong className="text-emerald-300">Estación de Médico de Campo</strong>
+                </span>
+              );
+            } else if (ev.kind === 'streak_claymore') {
+              icon = <Bomb className="w-3.5 h-3.5 text-red-400 shrink-0" aria-hidden="true" />;
+              accentColor = actor ? actor.color : '#F87171';
+              summary = (
+                <span>
+                  <strong style={{ color: actor?.color ?? '#F87171' }}>
+                    {actor ? `${actor.code} (${actor.roleShort})` : 'Escuadrón'}
+                  </strong>{' '}
+                  armó <strong className="text-red-300">Mina Claymore Láser</strong>
+                </span>
+              );
+            } else if (ev.kind === 'streak_juggernaut') {
+              icon = <Shield className="w-3.5 h-3.5 text-amber-300 shrink-0" aria-hidden="true" />;
+              accentColor = actor ? actor.color : '#FBBF24';
+              summary = (
+                <span>
+                  <strong style={{ color: actor?.color ?? '#FBBF24' }}>
+                    {actor ? `${actor.code} (${actor.roleShort})` : 'Escuadrón'}
+                  </strong>{' '}
+                  equipó <strong className="text-amber-300">Blindaje Juggernaut</strong>
+                </span>
+              );
+            } else if (ev.kind === 'streak_reinforce') {
+              icon = <Users className="w-3.5 h-3.5 text-emerald-300 shrink-0" aria-hidden="true" />;
+              accentColor = actor ? actor.color : '#34D399';
+              summary = (
+                <span>
+                  <strong style={{ color: actor?.color ?? '#34D399' }}>
+                    {actor ? `${actor.code} (${actor.roleShort})` : 'Escuadrón'}
+                  </strong>{' '}
+                  llamó <strong className="text-emerald-300">Escuadrón de Refuerzo</strong>
+                </span>
+              );
+            } else if (ev.kind === 'trophy_intercept') {
+              icon = <Shield className="w-3.5 h-3.5 text-cyan-300 shrink-0" aria-hidden="true" />;
+              accentColor = '#22D3EE';
+              summary = (
+                <span>
+                  <strong className="text-cyan-300">Sistema Trophy</strong> interceptó un proyectil hostil
+                </span>
+              );
+            } else if (ev.kind === 'claymore_trip') {
+              icon = <Flame className="w-3.5 h-3.5 text-red-400 shrink-0" aria-hidden="true" />;
+              accentColor = actor ? actor.color : '#F87171';
+              summary = (
+                <span>
+                  <strong className="text-red-300">Mina Claymore</strong> detonó por sensor láser
                 </span>
               );
             } else if (ev.kind === 'emp') {

@@ -1,6 +1,7 @@
 import {
   AMMO_CATALOG,
   AmmoType,
+  AirstrikeKind,
   AirstrikeSnapshot,
   ArenaDoor,
   ArenaEventKind,
@@ -14,6 +15,7 @@ import {
   DoorSnapshot,
   DroneKind,
   DroneSnapshot,
+  FireZoneSnapshot,
   GrenadeKind,
   OpticKind,
   ProjectileSnapshot,
@@ -95,13 +97,28 @@ const ROLE_CONFIG: Record<SoldierRole, RoleStats> = {
   },
 };
 
-const STREAK_SEQUENCE: StreakKind[] = [
+const STREAK_TIER_1: StreakKind[] = [
   'recon_drone',
-  'hunter_drone',
-  'airstrike',
-  'sentry_turret',
+  'claymore_mine',
+  'smoke_mortar',
   'supply_drop',
+];
+
+const STREAK_TIER_2: StreakKind[] = [
+  'hunter_drone',
+  'trophy_system',
+  'kamikaze_drone',
+  'field_medic',
+  'sentry_turret',
   'emp_jammer',
+];
+
+const STREAK_TIER_3: StreakKind[] = [
+  'airstrike',
+  'napalm_mortar',
+  'drone_swarm',
+  'juggernaut',
+  'reinforcement',
 ];
 
 export interface PhysicsSoldier {
@@ -181,6 +198,8 @@ export interface PhysicsSoldier {
   tacticalAction: TacticalActionKind;
   opticKind: OpticKind;
   kickTimer: number;
+  juggernautTimer: number;
+  lastStreakKind?: StreakKind;
   pendingGrenade?: {
     targetX: number;
     targetY: number;
@@ -262,6 +281,7 @@ interface ActiveAirstrike {
   id: number;
   ownerId: number;
   team: number;
+  kind: AirstrikeKind;
   startX: number;
   startY: number;
   endX: number;
@@ -271,6 +291,17 @@ interface ActiveAirstrike {
   timer: number;
   duration: number;
   bombsDropped: number;
+}
+
+interface ActiveFireZone {
+  id: number;
+  ownerId: number;
+  team: number;
+  x: number;
+  y: number;
+  radius: number;
+  ttl: number;
+  tickCd: number;
 }
 
 export interface ArenaTickResult {
@@ -560,6 +591,7 @@ export class ArenaPhysicsEngine {
   public drones: ActiveDrone[] = [];
   public deployables: ActiveDeployable[] = [];
   public airstrikes: ActiveAirstrike[] = [];
+  public fireZones: ActiveFireZone[] = [];
   public doors: ArenaDoor[] = [];
   public pendingEvents: ArenaEventSnapshot[] = [];
   public map: ArenaMapData;
@@ -574,7 +606,9 @@ export class ArenaPhysicsEngine {
   private nextDroneId = 1;
   private nextDeployableId = 1;
   private nextAirstrikeId = 1;
+  private nextFireZoneId = 1;
   private nextEventSeq = 1;
+  private reinforcedTeams = new Set<number>();
 
   constructor(
     map: ArenaMapData,
@@ -838,16 +872,80 @@ export class ArenaPhysicsEngine {
 
   public maybeTriggerKillstreak(s: PhysicsSoldier): StreakKind | null {
     if (s.streak < 2) return null;
-    const idx = (s.streak - 2) % STREAK_SEQUENCE.length;
-    const kind = STREAK_SEQUENCE[idx];
+    const kind = this.pickKillstreakForSoldier(s);
+    s.lastStreakKind = kind;
     this.triggerKillstreak(s, kind);
     return kind;
   }
 
+  public pickKillstreakForSoldier(s: PhysicsSoldier): StreakKind {
+    const basePool =
+      s.streak <= 3 ? STREAK_TIER_1 : s.streak <= 5 ? STREAK_TIER_2 : STREAK_TIER_3;
+
+    // Context metrics for light tactical weighting
+    let woundedAllies = 0;
+    let deadAllies = 0;
+    let enemyCount = 0;
+    let closeEnemies = 0;
+    for (let i = 0; i < this.soldiers.length; i++) {
+      const o = this.soldiers[i];
+      if (o.team === s.team) {
+        if (!o.alive) deadAllies++;
+        else if (o.downed || o.hp < o.maxHp * 0.65 || o.bleedRate > 0) woundedAllies++;
+      } else if (o.alive) {
+        enemyCount++;
+        if (Math.hypot(o.x - s.x, o.y - s.y) < 340) closeEnemies++;
+      }
+    }
+
+    const activeTrophies = this.deployables.filter(
+      (d) => d.team === s.team && d.kind === 'trophy_system'
+    ).length;
+    const activeClaymores = this.deployables.filter(
+      (d) => d.team === s.team && d.kind === 'claymore_mine'
+    ).length;
+
+    const candidates: Array<{ kind: StreakKind; weight: number }> = [];
+    for (const kind of basePool) {
+      if (basePool.length > 1 && kind === s.lastStreakKind) continue;
+      if (kind === 'trophy_system' && activeTrophies >= 1) continue;
+      if (kind === 'claymore_mine' && activeClaymores >= 2) continue;
+      if (kind === 'reinforcement' && (this.reinforcedTeams.has(s.team) || deadAllies === 0)) continue;
+
+      let w = 1.0;
+      if (kind === 'field_medic' || kind === 'supply_drop') {
+        w += woundedAllies * 0.35;
+      } else if (kind === 'reinforcement') {
+        w += deadAllies * 0.45;
+      } else if (kind === 'napalm_mortar' || kind === 'airstrike' || kind === 'drone_swarm') {
+        w += enemyCount >= 3 ? 0.4 : 0;
+      } else if (kind === 'kamikaze_drone' || kind === 'claymore_mine') {
+        w += closeEnemies >= 1 ? 0.35 : 0;
+      } else if (kind === 'juggernaut' && s.hp < s.maxHp * 0.7) {
+        w += 0.45;
+      }
+      candidates.push({ kind, weight: w });
+    }
+
+    if (candidates.length === 0) {
+      return basePool.find((k) => k !== s.lastStreakKind) ?? basePool[0];
+    }
+
+    let totalWeight = 0;
+    for (const c of candidates) totalWeight += c.weight;
+    let roll = Math.random() * totalWeight;
+    for (const c of candidates) {
+      roll -= c.weight;
+      if (roll <= 0) return c.kind;
+    }
+    return candidates[candidates.length - 1].kind;
+  }
+
   public triggerKillstreak(s: PhysicsSoldier, kind: StreakKind): void {
-    if (kind === 'recon_drone' || kind === 'hunter_drone') {
-      const dKind: DroneKind = kind === 'recon_drone' ? 'recon' : 'hunter';
-      const maxHp = dKind === 'recon' ? 70 : 55;
+    if (kind === 'recon_drone' || kind === 'hunter_drone' || kind === 'kamikaze_drone') {
+      const dKind: DroneKind =
+        kind === 'recon_drone' ? 'recon' : kind === 'hunter_drone' ? 'hunter' : 'kamikaze';
+      const maxHp = dKind === 'recon' ? 70 : dKind === 'hunter' ? 55 : 40;
       const offsetAng = Math.random() * Math.PI * 2;
       const dx = Math.max(40, Math.min(this.map.width - 40, s.x + Math.cos(offsetAng) * 28));
       const dy = Math.max(40, Math.min(this.map.height - 40, s.y + Math.sin(offsetAng) * 28));
@@ -859,38 +957,157 @@ export class ArenaPhysicsEngine {
         kind: dKind,
         x: dx,
         y: dy,
-        z: 38,
+        z: dKind === 'kamikaze' ? 30 : 38,
         angle: s.angle,
         hp: maxHp,
         maxHp,
-        ttl: dKind === 'recon' ? 13.0 : 10.0,
+        ttl: dKind === 'recon' ? 13.0 : dKind === 'hunter' ? 10.0 : 8.5,
         fireCd: 0.35,
         firingTimer: 0,
         stunTimer: 0,
         orbitPhase: Math.random() * Math.PI * 2,
       });
 
-      this.pushEvent(
-        'streak_drone',
-        dx,
-        dy,
-        s.team,
-        dKind === 'hunter' ? 2 : 1,
-        s.id,
-        -1,
-        'drone'
-      );
+      if (dKind === 'kamikaze') {
+        this.pushEvent('streak_kamikaze', dx, dy, s.team, 98, s.id, -1, 'drone');
+      } else {
+        this.pushEvent(
+          'streak_drone',
+          dx,
+          dy,
+          s.team,
+          dKind === 'hunter' ? 2 : 1,
+          s.id,
+          -1,
+          'drone'
+        );
+      }
       return;
     }
 
-    if (kind === 'sentry_turret' || kind === 'supply_drop' || kind === 'emp_jammer') {
-      const offsetDist = kind === 'sentry_turret' ? 26 : 22;
-      const offsetAng = kind === 'sentry_turret' ? s.angle : s.angle + Math.PI * 0.5;
+    if (kind === 'drone_swarm') {
+      for (let k = 0; k < 3; k++) {
+        const ang = s.angle + (k - 1) * 1.15;
+        const dx = Math.max(40, Math.min(this.map.width - 40, s.x + Math.cos(ang) * 34));
+        const dy = Math.max(40, Math.min(this.map.height - 40, s.y + Math.sin(ang) * 34));
+        this.drones.push({
+          id: this.nextDroneId++,
+          ownerId: s.id,
+          team: s.team,
+          kind: 'swarm',
+          x: dx,
+          y: dy,
+          z: 36 + k * 4,
+          angle: s.angle,
+          hp: 34,
+          maxHp: 34,
+          ttl: 11.0,
+          fireCd: 0.25 + k * 0.1,
+          firingTimer: 0,
+          stunTimer: 0,
+          orbitPhase: (k * Math.PI * 2) / 3,
+        });
+      }
+      this.pushEvent('streak_swarm', s.x, s.y, s.team, 3, s.id, -1, 'drone');
+      return;
+    }
+
+    if (kind === 'juggernaut') {
+      s.juggernautTimer = 16.0;
+      s.hp = Math.min(s.maxHp, s.hp + 45);
+      s.armor = s.maxArmor;
+      s.helmet = s.maxHelmet;
+      s.bleedRate = 0;
+      s.wounds.head = false;
+      s.wounds.torso = false;
+      s.wounds.arms = false;
+      s.wounds.legs = false;
+      s.ammo = s.maxAmmo;
+      s.suppression = 0;
+      this.pushEvent('streak_juggernaut', s.x, s.y, s.team, 64, s.id, s.id);
+      return;
+    }
+
+    if (kind === 'reinforcement') {
+      const deadAlly = this.soldiers.find((o) => o.team === s.team && !o.alive);
+      if (deadAlly) {
+        this.reinforcedTeams.add(s.team);
+        const rx = Math.max(44, Math.min(this.map.width - 44, s.x - Math.cos(s.angle) * 34));
+        const ry = Math.max(44, Math.min(this.map.height - 44, s.y - Math.sin(s.angle) * 34));
+        deadAlly.alive = true;
+        deadAlly.downed = false;
+        deadAlly.downedTimer = 0;
+        deadAlly.reviveProgress = 0;
+        deadAlly.x = rx;
+        deadAlly.y = ry;
+        deadAlly.z = getMapElevationAt(this.map, rx, ry);
+        deadAlly.groundZ = deadAlly.z;
+        deadAlly.vx = 0;
+        deadAlly.vy = 0;
+        deadAlly.hp = Math.round(deadAlly.maxHp * 0.85);
+        deadAlly.armor = deadAlly.maxArmor;
+        deadAlly.helmet = deadAlly.maxHelmet;
+        deadAlly.bleedRate = 0;
+        deadAlly.stunTimer = 0;
+        deadAlly.flashedTimer = 0;
+        deadAlly.suppression = 0;
+        deadAlly.wounds = { head: false, torso: false, arms: false, legs: false };
+        deadAlly.ammo = deadAlly.maxAmmo;
+        deadAlly.streak = 0;
+        deadAlly.aiPath = [];
+        deadAlly.aiState = 'advance';
+        this.pushEvent('streak_reinforce', rx, ry, s.team, 56, s.id, deadAlly.id);
+        return;
+      }
+      // Fallback if everyone in squad is alive: grant tactical supply drop
+      this.triggerKillstreak(s, 'supply_drop');
+      return;
+    }
+
+    if (
+      kind === 'sentry_turret' ||
+      kind === 'supply_drop' ||
+      kind === 'emp_jammer' ||
+      kind === 'trophy_system' ||
+      kind === 'claymore_mine' ||
+      kind === 'field_medic'
+    ) {
+      const offsetDist = kind === 'sentry_turret' || kind === 'claymore_mine' ? 26 : 22;
+      const offsetAng =
+        kind === 'sentry_turret' || kind === 'claymore_mine' ? s.angle : s.angle + Math.PI * 0.5;
       const tx = Math.max(36, Math.min(this.map.width - 36, s.x + Math.cos(offsetAng) * offsetDist));
       const ty = Math.max(36, Math.min(this.map.height - 36, s.y + Math.sin(offsetAng) * offsetDist));
       const tz = getMapElevationAt(this.map, tx, ty);
-      const maxHp = kind === 'supply_drop' ? 130 : kind === 'sentry_turret' ? 110 : 90;
-      const ttl = kind === 'supply_drop' ? 22 : kind === 'sentry_turret' ? 18 : 14;
+      const maxHp =
+        kind === 'supply_drop'
+          ? 130
+          : kind === 'sentry_turret'
+            ? 110
+            : kind === 'claymore_mine'
+              ? 45
+              : kind === 'trophy_system'
+                ? 85
+                : kind === 'field_medic'
+                  ? 95
+                  : 90;
+      const ttl =
+        kind === 'supply_drop'
+          ? 22
+          : kind === 'claymore_mine'
+            ? 45
+            : kind === 'sentry_turret' || kind === 'trophy_system' || kind === 'field_medic'
+              ? 18
+              : 14;
+      const usesLeft =
+        kind === 'supply_drop'
+          ? 4
+          : kind === 'trophy_system'
+            ? 4
+            : kind === 'field_medic'
+              ? 6
+              : kind === 'claymore_mine'
+                ? 1
+                : 0;
       this.deployables.push({
         id: this.nextDeployableId++,
         ownerId: s.id,
@@ -903,22 +1120,30 @@ export class ArenaPhysicsEngine {
         hp: maxHp,
         maxHp,
         ttl,
-        fireCd: 0.35,
-        activeTimer: kind === 'emp_jammer' ? 14 : 0,
+        fireCd: kind === 'claymore_mine' ? 0.6 : 0.35,
+        activeTimer: kind === 'emp_jammer' ? 14 : kind === 'trophy_system' ? 18 : 0,
         stunTimer: 0,
-        usesLeft: kind === 'supply_drop' ? 4 : 0,
+        usesLeft,
       });
       if (kind === 'sentry_turret') {
         this.pushEvent('streak_sentry', tx, ty, s.team, 360, s.id, -1, 'sentry');
       } else if (kind === 'supply_drop') {
         this.pushEvent('streak_supply', tx, ty, s.team, 48, s.id, -1);
-      } else {
+      } else if (kind === 'emp_jammer') {
         this.pushEvent('streak_jammer', tx, ty, s.team, 220, s.id, -1, 'jammer');
+      } else if (kind === 'trophy_system') {
+        this.pushEvent('streak_trophy', tx, ty, s.team, 165, s.id, -1);
+      } else if (kind === 'claymore_mine') {
+        this.pushEvent('streak_claymore', tx, ty, s.team, 95, s.id, -1, 'claymore');
+      } else if (kind === 'field_medic') {
+        this.pushEvent('streak_medic', tx, ty, s.team, 105, s.id, -1);
       }
       return;
     }
 
-    // Ataque aéreo táctico: calcular centroide del mejor clúster enemigo y alinear corredor de bombardeo
+    // Bombardeo / Mortero táctico (HE clásico, humo o napalm)
+    const strikeKind: AirstrikeKind =
+      kind === 'smoke_mortar' ? 'smoke' : kind === 'napalm_mortar' ? 'napalm' : 'he';
     let targetX = this.map.width * 0.5;
     let targetY = this.map.height * 0.5;
     let sweepAngle = Math.atan2(targetY - s.y, targetX - s.x);
@@ -935,7 +1160,7 @@ export class ArenaPhysicsEngine {
         const d = Math.hypot(other.x - cand.x, other.y - cand.y);
         if (other.team !== s.team) {
           if (d < 240) score += 1.0 - d / 260;
-        } else if (d < 160) {
+        } else if (d < 160 && strikeKind === 'he') {
           score -= 1.2 * (1 - d / 170);
         }
       }
@@ -987,30 +1212,38 @@ export class ArenaPhysicsEngine {
       }
     }
 
-    const halfLen = 155;
+    const halfLen = strikeKind === 'smoke' ? 125 : 155;
     const clampX = (x: number) => Math.max(48, Math.min(this.map.width - 48, x));
     const clampY = (y: number) => Math.max(48, Math.min(this.map.height - 48, y));
     const startX = clampX(targetX - Math.cos(sweepAngle) * halfLen);
     const startY = clampY(targetY - Math.sin(sweepAngle) * halfLen);
     const endX = clampX(targetX + Math.cos(sweepAngle) * halfLen);
     const endY = clampY(targetY + Math.sin(sweepAngle) * halfLen);
+    const radius = strikeKind === 'smoke' ? 115 : strikeKind === 'napalm' ? 92 : 108;
 
     this.airstrikes.push({
       id: this.nextAirstrikeId++,
       ownerId: s.id,
       team: s.team,
+      kind: strikeKind,
       startX,
       startY,
       endX,
       endY,
-      radius: 108,
+      radius,
       phase: 'warning',
-      timer: 1.35,
-      duration: 1.35,
+      timer: strikeKind === 'smoke' ? 1.0 : 1.35,
+      duration: strikeKind === 'smoke' ? 1.0 : 1.35,
       bombsDropped: 0,
     });
 
-    this.pushEvent('streak_airstrike', targetX, targetY, s.team, 108, s.id, -1, 'airstrike');
+    if (strikeKind === 'smoke') {
+      this.pushEvent('streak_smoke_mortar', targetX, targetY, s.team, radius, s.id, -1, 'smoke');
+    } else if (strikeKind === 'napalm') {
+      this.pushEvent('streak_napalm', targetX, targetY, s.team, radius, s.id, -1, 'napalm');
+    } else {
+      this.pushEvent('streak_airstrike', targetX, targetY, s.team, radius, s.id, -1, 'airstrike');
+    }
   }
 
   private detonateGrenade(p: ActiveProjectile): void {
@@ -1148,7 +1381,8 @@ export class ArenaPhysicsEngine {
           target.armor > 0 ? Math.min(target.armor * 0.4, Math.round(dmg * armorAbsorbFactor)) : 0;
         target.armor = Math.max(0, target.armor - armorAbsorb);
         const armorReductionMult = isFrag ? 0.4 : 0.6;
-        const netDmg = Math.max(4, dmg - Math.round(armorAbsorb * armorReductionMult));
+        const juggMult = target.juggernautTimer > 0 ? 0.6 : 1.0;
+        const netDmg = Math.max(3, Math.round((dmg - Math.round(armorAbsorb * armorReductionMult)) * juggMult));
         target.hp -= netDmg;
         target.suppression = Math.min(100, target.suppression + (isFrag ? 75 : 55) * falloff);
         target.flinchTimer = Math.max(target.flinchTimer, isFrag ? 0.35 : 0.25);
@@ -1271,12 +1505,15 @@ export class ArenaPhysicsEngine {
     this.drones = [];
     this.deployables = [];
     this.airstrikes = [];
+    this.fireZones = [];
     this.pendingEvents = [];
+    this.reinforcedTeams.clear();
     this.nextProjId = 1;
     this.nextSmokeId = 1;
     this.nextDroneId = 1;
     this.nextDeployableId = 1;
     this.nextAirstrikeId = 1;
+    this.nextFireZoneId = 1;
     this.nextEventSeq = 1;
 
     for (const ob of map.obstacles) {
@@ -1385,6 +1622,8 @@ export class ArenaPhysicsEngine {
           tacticalAction: role === 'cqb' ? 'shield_advance' : 'none',
           opticKind: getOpticKindForWeapon(weaponId),
           kickTimer: 0,
+          juggernautTimer: 0,
+          lastStreakKind: undefined,
           pendingGrenade: undefined,
         });
         idCounter++;
@@ -1417,10 +1656,11 @@ export class ArenaPhysicsEngine {
       }
     }
 
-    // Actualizar drones, desplegables (torreta/caja/jammer) y ataques aéreos tácticos
+    // Actualizar drones, desplegables, ataques aéreos/morteros y parches de napalm
     this.stepDrones();
     this.stepDeployables();
     this.stepAirstrikes();
+    this.stepFireZones();
 
     // Reconstruir malla A* si se destruyó algún muro/cobertura o cambió una puerta
     if (this.navDirty) {
@@ -1565,6 +1805,7 @@ export class ArenaPhysicsEngine {
       s.stunTimer = Math.max(0, s.stunTimer - DT);
       s.flinchTimer = Math.max(0, s.flinchTimer - DT);
       s.flashedTimer = Math.max(0, s.flashedTimer - DT);
+      s.juggernautTimer = Math.max(0, s.juggernautTimer - DT);
       s.suppression = Math.max(0, s.suppression - (s.inCover ? 24 : 16) * DT);
 
       const bloomDecay =
@@ -3090,7 +3331,8 @@ export class ArenaPhysicsEngine {
           }
         }
 
-        hitSoldier.hp -= hpDmg;
+        const finalHpDmg = hitSoldier.juggernautTimer > 0 ? Math.max(2, Math.round(hpDmg * 0.6)) : hpDmg;
+        hitSoldier.hp -= finalHpDmg;
         hitSoldier.flinchTimer = Math.max(hitSoldier.flinchTimer, 0.22);
         hitSoldier.suppression = Math.min(100, hitSoldier.suppression + 26);
         if (owner && owner.team !== hitSoldier.team) {
@@ -3249,6 +3491,8 @@ export class ArenaPhysicsEngine {
       if (dr.ttl <= 0 || dr.hp <= 0) {
         if (dr.kind === 'hunter') {
           this.triggerExplosion(dr.x, dr.y, dr.team, 78, 42, dr.ownerId, 'drone');
+        } else if (dr.kind === 'kamikaze') {
+          this.triggerExplosion(dr.x, dr.y, dr.team, 98, 64, dr.ownerId, 'drone');
         }
         this.drones.splice(i, 1);
         continue;
@@ -3256,7 +3500,7 @@ export class ArenaPhysicsEngine {
 
       if (dr.stunTimer > 0) continue;
 
-      dr.orbitPhase += DT * (dr.kind === 'recon' ? 2.4 : 3.2);
+      dr.orbitPhase += DT * (dr.kind === 'recon' ? 2.4 : dr.kind === 'swarm' ? 4.4 : 3.2);
       const owner = this.soldiers[dr.ownerId];
 
       // Buscar enemigo en pie más cercano (el dron escanea incluso sobre cobertura baja o humo)
@@ -3274,11 +3518,15 @@ export class ArenaPhysicsEngine {
 
       let goalX = dr.x;
       let goalY = dr.y;
-      const moveSpeed = dr.kind === 'hunter' ? 278 : 205;
+      const moveSpeed =
+        dr.kind === 'kamikaze' ? 380 : dr.kind === 'hunter' ? 278 : dr.kind === 'swarm' ? 310 : 205;
 
-      if (dr.kind === 'hunter' && target) {
+      if ((dr.kind === 'hunter' || dr.kind === 'kamikaze') && target) {
         goalX = target.x;
         goalY = target.y;
+      } else if (dr.kind === 'swarm' && target) {
+        goalX = target.x + Math.cos(dr.orbitPhase) * 95;
+        goalY = target.y + Math.sin(dr.orbitPhase) * 95;
       } else if (owner && owner.alive && !owner.downed) {
         goalX = owner.x + Math.cos(dr.orbitPhase) * 62;
         goalY = owner.y + Math.sin(dr.orbitPhase) * 62;
@@ -3303,15 +3551,21 @@ export class ArenaPhysicsEngine {
         dr.angle = Math.atan2(target.y - dr.y, target.x - dr.x);
         const curDist = Math.hypot(target.x - dr.x, target.y - dr.y);
 
-        // Dron cazador detona carga explosiva al alcanzar al enemigo
+        // Dron cazador o kamikaze detona carga explosiva al alcanzar al enemigo
         if (dr.kind === 'hunter' && curDist <= 34) {
           this.triggerExplosion(dr.x, dr.y, dr.team, 82, 46, dr.ownerId, 'drone');
           this.drones.splice(i, 1);
           continue;
         }
+        if (dr.kind === 'kamikaze' && curDist <= 32) {
+          this.triggerExplosion(dr.x, dr.y, dr.team, 98, 64, dr.ownerId, 'drone');
+          this.drones.splice(i, 1);
+          continue;
+        }
 
-        // Disparo aéreo desde el dron (el dron sobrevuela cobertura baja; muros/pilares bloquean)
-        const range = dr.kind === 'recon' ? 370 : 300;
+        // Disparo aéreo (kamikaze solo embiste)
+        if (dr.kind === 'kamikaze') continue;
+        const range = dr.kind === 'recon' ? 370 : dr.kind === 'swarm' ? 280 : 300;
         if (curDist <= range && dr.fireCd <= 0) {
           let blocked = false;
           for (let o = 0; o < this.map.obstacles.length; o++) {
@@ -3323,7 +3577,7 @@ export class ArenaPhysicsEngine {
             }
           }
           if (!blocked) {
-            dr.fireCd = dr.kind === 'recon' ? 0.44 : 0.34;
+            dr.fireCd = dr.kind === 'recon' ? 0.44 : dr.kind === 'swarm' ? 0.48 : 0.34;
             dr.firingTimer = 0.14;
             const shotAng = dr.angle + (Math.random() - 0.5) * 0.06;
             const spd = 820;
@@ -3344,7 +3598,7 @@ export class ArenaPhysicsEngine {
               vx: Math.cos(shotAng) * spd,
               vy: Math.sin(shotAng) * spd,
               vz: 0,
-              damage: dr.kind === 'recon' ? 9 : 11,
+              damage: dr.kind === 'recon' ? 9 : dr.kind === 'swarm' ? 8 : 11,
               distLeft: range,
               fuse: 0,
             });
@@ -3409,7 +3663,7 @@ export class ArenaPhysicsEngine {
         continue;
       }
 
-      // Torreta Autónoma (sentry_turret)
+      // Desactivar dispositivos electrónicos afectados por un PEM enemigo
       if (dp.stunTimer > 0) continue;
       for (let otherIdx = 0; otherIdx < this.deployables.length; otherIdx++) {
         const jam = this.deployables[otherIdx];
@@ -3422,6 +3676,96 @@ export class ArenaPhysicsEngine {
       }
       if (dp.stunTimer > 0) continue;
 
+      if (dp.kind === 'trophy_system') {
+        dp.angle += DT * 3.4;
+        dp.activeTimer = 0.25;
+        for (let pIdx = this.projectiles.length - 1; pIdx >= 0; pIdx--) {
+          const pr = this.projectiles[pIdx];
+          if (pr.kind !== 'grenade' || pr.team === dp.team) continue;
+          if (Math.hypot(pr.x - dp.x, pr.y - dp.y) <= 165) {
+            this.pushEvent('trophy_intercept', pr.x, pr.y, dp.team, 36, dp.ownerId, -1);
+            this.projectiles.splice(pIdx, 1);
+            dp.usesLeft -= 1;
+            dp.activeTimer = 0.6;
+            if (dp.usesLeft <= 0) {
+              this.deployables.splice(i, 1);
+              break;
+            }
+          }
+        }
+        continue;
+      }
+
+      if (dp.kind === 'claymore_mine') {
+        dp.activeTimer = dp.fireCd <= 0 ? 0.25 : 0;
+        if (dp.fireCd > 0) continue;
+        const dirX = Math.cos(dp.angle);
+        const dirY = Math.sin(dp.angle);
+        let triggered = false;
+        for (let sIdx = 0; sIdx < this.soldiers.length; sIdx++) {
+          const cand = this.soldiers[sIdx];
+          if (!cand.alive || cand.team === dp.team) continue;
+          const dx = cand.x - dp.x;
+          const dy = cand.y - dp.y;
+          const dist = Math.hypot(dx, dy);
+          if (dist <= 95 && dist > 0.1) {
+            const dot = (dx * dirX + dy * dirY) / dist;
+            if (dot >= 0.70) {
+              triggered = true;
+              break;
+            }
+          }
+        }
+        if (triggered) {
+          this.pushEvent('claymore_trip', dp.x, dp.y, dp.team, 98, dp.ownerId, -1, 'claymore');
+          const blastX = dp.x + dirX * 36;
+          const blastY = dp.y + dirY * 36;
+          this.triggerExplosion(blastX, blastY, dp.team, 98, 86, dp.ownerId, 'claymore');
+          this.deployables.splice(i, 1);
+        }
+        continue;
+      }
+
+      if (dp.kind === 'field_medic') {
+        dp.angle += DT * 1.4;
+        if (dp.fireCd > 0) continue;
+        let helped = false;
+        for (let sIdx = 0; sIdx < this.soldiers.length; sIdx++) {
+          const ally = this.soldiers[sIdx];
+          if (!ally.alive || ally.team !== dp.team) continue;
+          if (Math.hypot(ally.x - dp.x, ally.y - dp.y) > 105) continue;
+          if (ally.downed) {
+            ally.downed = false;
+            ally.downedTimer = 0;
+            ally.reviveProgress = 0;
+            ally.hp = Math.round(ally.maxHp * 0.55);
+            ally.bleedRate = 0;
+            ally.healTimer = 0.45;
+            this.pushEvent('revive', ally.x, ally.y, dp.team, 48, dp.ownerId, ally.id);
+            helped = true;
+          } else if (ally.hp < ally.maxHp * 0.9 || ally.bleedRate > 0) {
+            ally.hp = Math.min(ally.maxHp, ally.hp + 28);
+            ally.bleedRate = 0;
+            ally.wounds.arms = false;
+            ally.wounds.legs = false;
+            ally.healTimer = 0.4;
+            this.pushEvent('heal', ally.x, ally.y, dp.team, 48, dp.ownerId, ally.id);
+            helped = true;
+          }
+          if (helped) {
+            dp.fireCd = 1.1;
+            dp.activeTimer = 0.45;
+            dp.usesLeft -= 1;
+            if (dp.usesLeft <= 0) {
+              this.deployables.splice(i, 1);
+            }
+            break;
+          }
+        }
+        continue;
+      }
+
+      // Torreta Autónoma (sentry_turret)
       let target: PhysicsSoldier | null = null;
       let bestDist = 360;
       for (let sIdx = 0; sIdx < this.soldiers.length; sIdx++) {
@@ -3468,7 +3812,8 @@ export class ArenaPhysicsEngine {
   }
 
   private stepAirstrikes(): void {
-    const bombFractions = [0.14, 0.38, 0.62, 0.86];
+    const heFractions = [0.14, 0.38, 0.62, 0.86];
+    const smokeFractions = [0.2, 0.5, 0.8];
     for (let i = this.airstrikes.length - 1; i >= 0; i--) {
       const as = this.airstrikes[i];
       as.timer -= DT;
@@ -3476,23 +3821,77 @@ export class ArenaPhysicsEngine {
       if (as.phase === 'warning') {
         if (as.timer <= 0) {
           as.phase = 'striking';
-          as.duration = 0.9;
-          as.timer = 0.9;
+          as.duration = as.kind === 'smoke' ? 0.75 : 0.9;
+          as.timer = as.duration;
         }
         continue;
       }
 
+      const fractions = as.kind === 'smoke' ? smokeFractions : heFractions;
       const progress = Math.max(0, Math.min(1, 1 - as.timer / Math.max(0.01, as.duration)));
-      while (as.bombsDropped < bombFractions.length && progress >= bombFractions[as.bombsDropped]) {
-        const f = bombFractions[as.bombsDropped];
+      while (as.bombsDropped < fractions.length && progress >= fractions[as.bombsDropped]) {
+        const f = fractions[as.bombsDropped];
         const bx = as.startX + (as.endX - as.startX) * f;
         const by = as.startY + (as.endY - as.startY) * f;
-        this.triggerExplosion(bx, by, as.team, as.radius, 54, as.ownerId, 'airstrike');
+        if (as.kind === 'smoke') {
+          this.smokeClouds.push({
+            id: this.nextSmokeId++,
+            x: bx,
+            y: by,
+            radius: as.radius,
+            ttl: 7.5,
+            team: as.team,
+          });
+          this.pushEvent('smoke', bx, by, as.team, as.radius, as.ownerId, -1, 'smoke');
+        } else if (as.kind === 'napalm') {
+          this.fireZones.push({
+            id: this.nextFireZoneId++,
+            ownerId: as.ownerId,
+            team: as.team,
+            x: bx,
+            y: by,
+            radius: as.radius,
+            ttl: 6.5,
+            tickCd: 0.15,
+          });
+          this.triggerExplosion(bx, by, as.team, as.radius * 0.78, 28, as.ownerId, 'napalm');
+        } else {
+          this.triggerExplosion(bx, by, as.team, as.radius, 54, as.ownerId, 'airstrike');
+        }
         as.bombsDropped += 1;
       }
 
       if (as.timer <= 0) {
         this.airstrikes.splice(i, 1);
+      }
+    }
+  }
+
+  private stepFireZones(): void {
+    for (let i = this.fireZones.length - 1; i >= 0; i--) {
+      const fz = this.fireZones[i];
+      fz.ttl -= DT;
+      fz.tickCd -= DT;
+      if (fz.ttl <= 0) {
+        this.fireZones.splice(i, 1);
+        continue;
+      }
+      if (fz.tickCd <= 0) {
+        fz.tickCd = 0.45;
+        const owner = fz.ownerId >= 0 ? this.soldiers[fz.ownerId] : null;
+        for (let sIdx = 0; sIdx < this.soldiers.length; sIdx++) {
+          const target = this.soldiers[sIdx];
+          if (!target.alive || target.team === fz.team) continue;
+          if (Math.hypot(target.x - fz.x, target.y - fz.y) <= fz.radius) {
+            const raw = target.juggernautTimer > 0 ? 5 : 9;
+            target.hp -= raw;
+            target.suppression = Math.min(100, target.suppression + 14);
+            if (owner) owner.damageDealt += raw;
+            if (target.hp <= 0) {
+              this.handleDefeatOrDowned(owner, target, 'napalm', fz.team, false);
+            }
+          }
+        }
       }
     }
   }
@@ -3559,6 +3958,7 @@ export class ArenaPhysicsEngine {
       lightOn: s.lightOn,
       tacticalAction: s.tacticalAction,
       opticKind: s.opticKind,
+      juggernaut: s.juggernautTimer > 0,
     }));
   }
 
@@ -3704,6 +4104,18 @@ export class ArenaPhysicsEngine {
       radius: Math.round(as.radius),
       phase: as.phase,
       progress: Math.round(Math.max(0, Math.min(1, 1 - as.timer / Math.max(0.01, as.duration))) * 100) / 100,
+      kind: as.kind,
+    }));
+  }
+
+  public getFireZoneSnapshots(): FireZoneSnapshot[] {
+    return this.fireZones.map((fz) => ({
+      id: fz.id,
+      x: Math.round(fz.x),
+      y: Math.round(fz.y),
+      radius: Math.round(fz.radius),
+      ttl: Math.round(fz.ttl * 10) / 10,
+      team: fz.team,
     }));
   }
 

@@ -6,7 +6,7 @@ plugins {
 val rawServerUrl = (
     project.findProperty("serverUrl") as String?
         ?: System.getenv("SERVER_URL")
-        ?: "https://ais-pre-tr5igytpn6fedlizrqkjhg-919118380785.us-east1.run.app"
+        ?: "https://evorace-bet.ai.studio"
 ).trim().trimEnd('/')
 
 val escapedServerUrl = rawServerUrl

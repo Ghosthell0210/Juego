@@ -70,6 +70,7 @@ private const val MAX_EXPLOSIONS = 12
 private const val MAX_ZONE_SEGMENTS = 24
 private const val MAX_DYNAMIC_LIGHTS = 12
 private const val MAX_AIRSTRIKES = 6
+private const val MAX_FIRE_ZONES = 12
 private const val MAX_PARTICLES = 96
 private const val MAX_RAIN = 96
 private const val MAX_DECALS = 56
@@ -152,19 +153,25 @@ private class SoldierRig(
     val hpBg: PooledMeshEntity,
     val hpFill: PooledMeshEntity,
     var stridePhase: Float = 0f,
-    var recoil: Float = 0f
+    var recoil: Float = 0f,
+    var lastTeam: Int = -1,
+    var lastHpBucket: Int = -1,
+    var lastFocusMode: Int = -1,
+    var lastFlashWet: Int = -1
 )
 
 private class DroneRig(
     val chassis: PooledMeshEntity,
     val led: PooledMeshEntity,
-    val rotors: List<PooledMeshEntity>
+    val rotors: List<PooledMeshEntity>,
+    var lastTeam: Int = -1
 )
 
 private class DeployableRig(
     val base: PooledMeshEntity,
     val head: PooledMeshEntity,
-    val barrel: PooledMeshEntity
+    val barrel: PooledMeshEntity,
+    var lastTeam: Int = -1
 )
 
 private class SmokeBillow(
@@ -173,7 +180,8 @@ private class SmokeBillow(
 
 private class ObstacleEntry(
     val id: Int,
-    val parts: List<PartPlacement>
+    val parts: List<PartPlacement>,
+    var visible: Boolean = true
 )
 
 private class PartPlacement(
@@ -288,6 +296,7 @@ private class ArenaVulkanController(
     private val deployablePool = mutableListOf<DeployableRig>()
     private val explosionPool = mutableListOf<PooledMeshEntity>()
     private val airstrikePool = mutableListOf<PooledMeshEntity>()
+    private val fireZonePool = mutableListOf<PooledMeshEntity>()
     private val zonePool = mutableListOf<PooledMeshEntity>()
     private val particlePool = mutableListOf<PooledMeshEntity>()
     private val rainPool = mutableListOf<PooledMeshEntity>()
@@ -322,9 +331,19 @@ private class ArenaVulkanController(
     private var lastQualityApplied: GraphicsQuality? = null
     private var lastEventSeq = -1
     private var lastGeneration = -1
+    private var lastRoofAlpha = -1f
     private var viewWidth = 1
     private var viewHeight = 1
     private var camShake = 0f
+    private val hiddenEntities = HashSet<Int>(512)
+    private val doorSnapMap = HashMap<Int, com.evorace.bet.data.DoorSnap>(32)
+    private val teamColorMap = HashMap<Int, androidx.compose.ui.graphics.Color>(8)
+    private val rotorOffsets = arrayOf(
+        -0.36f to -0.32f,
+        0.36f to -0.32f,
+        -0.36f to 0.32f,
+        0.36f to 0.32f
+    )
 
     // Volatile snapshot state pushed from Compose
     @Volatile private var arenaMap: ArenaMapInfo? = null
@@ -510,7 +529,7 @@ private class ArenaVulkanController(
                     TextureSampler.MinFilter.LINEAR_MIPMAP_LINEAR,
                     TextureSampler.MagFilter.LINEAR,
                     TextureSampler.WrapMode.REPEAT
-                ).apply { anisotropy = 8f }
+                ).apply { anisotropy = 4f }
             }
             if (!::clampSampler.isInitialized) {
                 clampSampler = TextureSampler(
@@ -533,11 +552,11 @@ private class ArenaVulkanController(
                 }
             }
             if (eng == null && !glBlocked) {
+                activeBackendTag = "gl"
                 store?.setPending3dInit("gl")
                 eng = Engine.Builder()
                     .backend(Engine.Backend.OPENGL)
                     .build()
-                activeBackendTag = "gl"
             }
             if (eng == null) {
                 store?.setPending3dInit(null)
@@ -621,14 +640,14 @@ private class ArenaVulkanController(
                 GraphicsQuality.HIGH -> 2048
                 GraphicsQuality.ULTRA -> 4096
             }
-            val initialCascades = if (quality == GraphicsQuality.MEDIUM) 2 else 3
+            val initialCascades = if (quality == GraphicsQuality.ULTRA) 3 else 2
             val sunShadow = LightManager.ShadowOptions().apply {
                 mapSize = initialMapSize
                 shadowCascades = initialCascades
-                screenSpaceContactShadows = (quality != GraphicsQuality.MEDIUM)
-                constantBias = 0.0012f
-                normalBias = 0.9f
-                shadowFar = 95f
+                screenSpaceContactShadows = (quality == GraphicsQuality.ULTRA)
+                constantBias = 0.0025f
+                normalBias = 1.4f
+                shadowFar = 78f
             }
             LightManager.Builder(LightManager.Type.DIRECTIONAL)
                 .color(0.96f, 0.95f, 0.92f)
@@ -838,14 +857,14 @@ private class ArenaVulkanController(
                     GraphicsQuality.HIGH -> 2048
                     GraphicsQuality.ULTRA -> 4096
                 }
-                val cascades = if (q == GraphicsQuality.MEDIUM) 2 else 3
+                val cascades = if (q == GraphicsQuality.ULTRA) 3 else 2
                 val so = LightManager.ShadowOptions().apply {
                     mapSize = mapSz
                     shadowCascades = cascades
-                    screenSpaceContactShadows = (q != GraphicsQuality.MEDIUM)
-                    constantBias = 0.0012f
-                    normalBias = 0.9f
-                    shadowFar = 95f
+                    screenSpaceContactShadows = (q == GraphicsQuality.ULTRA)
+                    constantBias = 0.0025f
+                    normalBias = 1.4f
+                    shadowFar = 78f
                 }
                 // Recreate sun light with updated shadow profile cleanly
                 scene?.remove(sunEntity)
@@ -874,12 +893,12 @@ private class ArenaVulkanController(
                 enabled = (q != GraphicsQuality.MEDIUM)
                 quality = when (q) {
                     GraphicsQuality.ULTRA -> View.QualityLevel.HIGH
-                    GraphicsQuality.HIGH -> View.QualityLevel.MEDIUM
+                    GraphicsQuality.HIGH -> View.QualityLevel.LOW
                     GraphicsQuality.MEDIUM -> View.QualityLevel.LOW
                 }
-                resolution = if (q == GraphicsQuality.ULTRA) 0.75f else 0.5f
+                resolution = 0.5f
                 radius = 0.45f
-                intensity = if (q == GraphicsQuality.ULTRA) 1.35f else 1.1f
+                intensity = if (q == GraphicsQuality.ULTRA) 1.25f else 0.95f
             }
         }
 
@@ -896,14 +915,14 @@ private class ArenaVulkanController(
             v.bloomOptions = v.bloomOptions.apply {
                 enabled = true
                 strength = when (q) {
-                    GraphicsQuality.MEDIUM -> 0.16f
-                    GraphicsQuality.HIGH -> 0.24f
-                    GraphicsQuality.ULTRA -> 0.28f
+                    GraphicsQuality.MEDIUM -> 0.14f
+                    GraphicsQuality.HIGH -> 0.20f
+                    GraphicsQuality.ULTRA -> 0.26f
                 }
                 resolution = when (q) {
                     GraphicsQuality.MEDIUM -> 256
-                    GraphicsQuality.HIGH -> 360
-                    GraphicsQuality.ULTRA -> 512
+                    GraphicsQuality.HIGH -> 320
+                    GraphicsQuality.ULTRA -> 448
                 }
             }
         }
@@ -913,9 +932,9 @@ private class ArenaVulkanController(
             v.dynamicResolutionOptions = v.dynamicResolutionOptions.apply {
                 enabled = true
                 minScale = when (q) {
-                    GraphicsQuality.MEDIUM -> 0.65f
-                    GraphicsQuality.HIGH -> 0.78f
-                    GraphicsQuality.ULTRA -> 0.88f
+                    GraphicsQuality.MEDIUM -> 0.60f
+                    GraphicsQuality.HIGH -> 0.72f
+                    GraphicsQuality.ULTRA -> 0.85f
                 }
                 maxScale = 1.0f
                 quality = when (q) {
@@ -1025,6 +1044,11 @@ private class ArenaVulkanController(
             hide(eng, e.entity)
             airstrikePool.add(e)
         }
+        repeat(MAX_FIRE_ZONES) {
+            val e = createUnlitSolidEntity(eng, sc, m.cylinder)
+            hide(eng, e.entity)
+            fireZonePool.add(e)
+        }
         repeat(MAX_ZONE_SEGMENTS) {
             val e = createUnlitSolidEntity(eng, sc, m.cube)
             setUnlitSolidTint(e.matInstance, 0.96f, 0.24f, 0.34f, 0.34f)
@@ -1044,6 +1068,7 @@ private class ArenaVulkanController(
         }
         repeat(MAX_DECALS) {
             val e = createUnlitTexEntity(eng, sc, m.quadXZ, tx.scorchDecal)
+            setUnlitTexTint(e.matInstance, 1f, 1f, 1f, 0.76f)
             hide(eng, e.entity)
             decalPool.add(e)
         }
@@ -1115,7 +1140,7 @@ private class ArenaVulkanController(
             staticEntities.add(cap)
         }
 
-        // Raised concrete elevation pads
+        // Raised concrete elevation pads (lifted slightly to prevent floor Z-fighting)
         map.elevationZones.forEach { ez ->
             val elevH = max(0.32f, ez.elevation * WORLD_SCALE * 0.95f)
             val cx = (ez.x + ez.w * 0.5f - mapW * 0.5f) * WORLD_SCALE
@@ -1124,11 +1149,11 @@ private class ArenaVulkanController(
             val sd = ez.h * WORLD_SCALE
             val e = createPbrEntity(eng, sc, m.bevelBox, tx.concrete, castShadow = true)
             setPbrParams(e.matInstance, 0.66f, 0.68f, 0.71f, max(1f, sw * 0.22f), max(1f, sd * 0.22f), 1.0f, 0.0f, 0.0f, 0f)
-            setTransform(eng, e.entity, cx, elevH * 0.5f, cz, sw, elevH, sd, 0f)
+            setTransform(eng, e.entity, cx, elevH * 0.5f + 0.01f, cz, sw, elevH, sd, 0f)
             staticEntities.add(e)
         }
 
-        // Architectural multi-part obstacles (concrete walls w/ plinth+cap, riveted pillars, slatted wood crates, Jersey barriers, framed glass)
+        // Architectural multi-part obstacles with non-coplanar offsets to eliminate close-up Z-fighting
         map.obstacles.forEach { ob ->
             val cx = (ob.x + ob.w * 0.5f - mapW * 0.5f) * WORLD_SCALE
             val cz = (ob.y + ob.h * 0.5f - mapH * 0.5f) * WORLD_SCALE
@@ -1141,12 +1166,11 @@ private class ArenaVulkanController(
                     val h = 3.25f
                     val body = createPbrEntity(eng, sc, m.bevelBox, tx.concrete, castShadow = true)
                     setPbrParams(body.matInstance, 0.88f, 0.89f, 0.90f, max(1f, max(sx, sz) * 0.28f), 1.2f, 1.25f, 0.02f, 0f, 0f)
-                    setTransform(eng, body.entity, cx, h * 0.5f, cz, sx, h, sz, 0f)
                     parts.add(PartPlacement(body, cx, h * 0.5f, cz, sx, h, sz))
 
                     val plinth = createPbrEntity(eng, sc, m.bevelBox, tx.steel, castShadow = false)
                     setPbrParams(plinth.matInstance, 0.44f, 0.46f, 0.49f, max(1f, max(sx, sz) * 0.35f), 0.35f, 0.8f, 0.05f, 0.05f, 0f)
-                    parts.add(PartPlacement(plinth, cx, 0.14f, cz, sx + 0.09f, 0.28f, sz + 0.09f))
+                    parts.add(PartPlacement(plinth, cx, 0.15f, cz, sx + 0.09f, 0.28f, sz + 0.09f))
 
                     val coping = createPbrEntity(eng, sc, m.bevelBox, tx.concrete, castShadow = true)
                     setPbrParams(coping.matInstance, 0.58f, 0.60f, 0.63f, max(1f, max(sx, sz) * 0.28f), 0.4f, 1.0f, 0.05f, 0f, 0f)
@@ -1160,50 +1184,52 @@ private class ArenaVulkanController(
 
                     val collar = createPbrEntity(eng, sc, m.bevelBox, tx.steel, castShadow = true)
                     setPbrParams(collar.matInstance, 0.68f, 0.72f, 0.77f, 1.0f, 0.6f, 1.1f, -0.06f, 0.15f, 0f)
-                    parts.add(PartPlacement(collar, cx, 0.22f, cz, sx + 0.18f, 0.44f, sz + 0.18f))
+                    parts.add(PartPlacement(collar, cx, 0.23f, cz, sx + 0.18f, 0.44f, sz + 0.18f))
 
                     val cap = createPbrEntity(eng, sc, m.bevelBox, tx.steel, castShadow = true)
                     setPbrParams(cap.matInstance, 0.68f, 0.72f, 0.77f, 1.0f, 0.5f, 1.1f, -0.06f, 0.15f, 0f)
-                    parts.add(PartPlacement(cap, cx, h - 0.16f, cz, sx + 0.16f, 0.32f, sz + 0.16f))
+                    parts.add(PartPlacement(cap, cx, h + 0.04f, cz, sx + 0.16f, 0.28f, sz + 0.16f))
                 }
                 "crate" -> {
                     val h = 1.20f
                     val box = createPbrEntity(eng, sc, m.bevelBox, tx.woodCrate, castShadow = true)
                     setPbrParams(box.matInstance, 0.96f, 0.92f, 0.86f, 1.0f, 1.0f, 1.2f, 0.04f, 0f, 0f)
-                    parts.add(PartPlacement(box, cx, h * 0.5f, cz, sx, h, sz))
+                    parts.add(PartPlacement(box, cx, h * 0.5f + 0.01f, cz, sx, h, sz))
                 }
                 "barrier" -> {
                     val base = createPbrEntity(eng, sc, m.bevelBox, tx.concrete, castShadow = true)
                     setPbrParams(base.matInstance, 0.78f, 0.79f, 0.80f, max(1f, max(sx, sz) * 0.4f), 0.7f, 1.2f, 0.04f, 0f, 0f)
-                    parts.add(PartPlacement(base, cx, 0.32f, cz, sx, 0.64f, sz))
+                    parts.add(PartPlacement(base, cx, 0.33f, cz, sx, 0.64f, sz))
 
                     val top = createPbrEntity(eng, sc, m.bevelBox, tx.concrete, castShadow = true)
                     setPbrParams(top.matInstance, 0.84f, 0.76f, 0.56f, max(1f, max(sx, sz) * 0.4f), 0.5f, 1.0f, 0.06f, 0f, 0f)
-                    parts.add(PartPlacement(top, cx, 0.86f, cz, sx * 0.68f, 0.48f, sz * 0.68f))
+                    parts.add(PartPlacement(top, cx, 0.87f, cz, sx * 0.68f, 0.48f, sz * 0.68f))
                 }
                 "glass" -> {
                     val h = 2.15f
                     val pane = createTransEntity(eng, sc, m.cube, castShadow = false)
                     setTransParams(pane.matInstance, 0.36f, 0.68f, 0.86f, 0.30f, 0.08f, 0.14f)
-                    parts.add(PartPlacement(pane, cx, h * 0.5f, cz, sx, h, sz))
+                    parts.add(PartPlacement(pane, cx, h * 0.5f + 0.01f, cz, sx, h, sz))
 
                     val botRail = createPbrEntity(eng, sc, m.bevelBox, tx.steel, castShadow = true)
                     setPbrParams(botRail.matInstance, 0.52f, 0.56f, 0.62f, 1f, 0.5f, 0.9f, -0.05f, 0.15f, 0f)
-                    parts.add(PartPlacement(botRail, cx, 0.12f, cz, sx + 0.06f, 0.24f, sz + 0.06f))
+                    parts.add(PartPlacement(botRail, cx, 0.13f, cz, sx + 0.06f, 0.24f, sz + 0.06f))
 
                     val topRail = createPbrEntity(eng, sc, m.bevelBox, tx.steel, castShadow = true)
                     setPbrParams(topRail.matInstance, 0.52f, 0.56f, 0.62f, 1f, 0.5f, 0.9f, -0.05f, 0.15f, 0f)
-                    parts.add(PartPlacement(topRail, cx, h, cz, sx + 0.06f, 0.16f, sz + 0.06f))
+                    parts.add(PartPlacement(topRail, cx, h + 0.02f, cz, sx + 0.06f, 0.16f, sz + 0.06f))
                 }
                 else -> {
                     val h = 1.05f
                     val e = createPbrEntity(eng, sc, m.bevelBox, tx.concrete, castShadow = true)
                     setPbrParams(e.matInstance, 0.76f, 0.78f, 0.82f, 1.0f, 1.0f, 1.1f, 0.0f, 0f, 0f)
-                    parts.add(PartPlacement(e, cx, h * 0.5f, cz, sx, h, sz))
+                    parts.add(PartPlacement(e, cx, h * 0.5f + 0.01f, cz, sx, h, sz))
                 }
             }
-            obstacleEntries.add(ObstacleEntry(ob.id, parts))
+            parts.forEach { p -> setTransform(eng, p.mesh.entity, p.cx, p.cy, p.cz, p.sx, p.sy, p.sz, 0f) }
+            obstacleEntries.add(ObstacleEntry(ob.id, parts, visible = true))
         }
+        lastRoofAlpha = -1f
 
         // CQB interior roof overhangs
         map.roofZones.forEach { rz ->
@@ -1311,8 +1337,9 @@ private class ArenaVulkanController(
             }
             applyQualityProfile(quality)
             applyWeatherMood(weather)
-            updateSceneEntities(eng, map, frame, dt)
-            updateCamera(map, frame, dt)
+            val targetOp = frame.soldiers.find { it.id == focusedSoldierId && it.alive }
+            updateSceneEntities(eng, map, frame, targetOp, dt)
+            updateCamera(map, frame, targetOp, dt)
 
             if (r.beginFrame(sc, frameTimeNanos)) {
                 r.render(v)
@@ -1329,7 +1356,13 @@ private class ArenaVulkanController(
         }
     }
 
-    private fun updateSceneEntities(eng: Engine, map: ArenaMapInfo?, frame: ArenaLiveFrame, dt: Float) {
+    private fun updateSceneEntities(
+        eng: Engine,
+        map: ArenaMapInfo?,
+        frame: ArenaLiveFrame,
+        targetOp: com.evorace.bet.data.SoldierSnap?,
+        dt: Float
+    ) {
         val mapW = (map?.width ?: 1600f).coerceAtLeast(200f)
         val mapH = (map?.height ?: 1000f).coerceAtLeast(200f)
         val lm = eng.lightManager
@@ -1341,24 +1374,34 @@ private class ArenaVulkanController(
             clearDecals()
         }
 
-        // Toggle destroyed obstacles (multi-part)
+        // Toggle destroyed obstacles only when visibility changes (eliminates static JNI uploads/frame)
         val destroyedIds = frame.destroyedObstacleIds
         for (oe in obstacleEntries) {
-            if (oe.id in destroyedIds) {
-                oe.parts.forEach { hide(eng, it.mesh.entity) }
-            } else {
-                oe.parts.forEach { p -> setTransform(eng, p.mesh.entity, p.cx, p.cy, p.cz, p.sx, p.sy, p.sz, 0f) }
+            val shouldBeVisible = oe.id !in destroyedIds
+            if (shouldBeVisible != oe.visible) {
+                oe.visible = shouldBeVisible
+                if (shouldBeVisible) {
+                    oe.parts.forEach { p -> setTransform(eng, p.mesh.entity, p.cx, p.cy, p.cz, p.sx, p.sy, p.sz, 0f) }
+                } else {
+                    oe.parts.forEach { hide(eng, it.mesh.entity) }
+                }
             }
         }
 
-        // Roof overhang opacity higher in Helmet POV
+        // Roof overhang opacity higher in Helmet POV (upload only on mode change)
         val roofAlpha = if (viewMode == ArenaViewMode.VIEW_POV) 0.58f else 0.10f
-        for (re in roofEntities) {
-            setTransParams(re.matInstance, 0.12f, 0.16f, 0.22f, roofAlpha, 0.85f, 0.25f)
+        if (roofAlpha != lastRoofAlpha) {
+            lastRoofAlpha = roofAlpha
+            for (re in roofEntities) {
+                setTransParams(re.matInstance, 0.12f, 0.16f, 0.22f, roofAlpha, 0.85f, 0.25f)
+            }
         }
 
-        // Hinged doors
-        val doorSnapMap = frame.doors.associateBy { it.id }
+        // Hinged doors (reuse map to avoid per-frame allocations)
+        doorSnapMap.clear()
+        for (snap in frame.doors) {
+            doorSnapMap[snap.id] = snap
+        }
         for (de in doorEntries) {
             val snap = doorSnapMap[de.id]
             val openAng = snap?.openAngle ?: 0f
@@ -1368,7 +1411,7 @@ private class ArenaVulkanController(
             val cx = de.hingeX + cos(ang) * (len * 0.5f)
             val cz = de.hingeZ + sin(ang) * (len * 0.5f)
             val h = if (state == "breached") 0.85f else 2.58f
-            setTransform(eng, de.mesh.entity, cx, h * 0.5f, cz, len, h, 0.19f, -ang)
+            setTransform(eng, de.mesh.entity, cx, h * 0.5f + 0.01f, cz, len, h, 0.19f, -ang)
         }
 
         // Ingest combat events -> pulses, particles, decals & POV blast camera shake
@@ -1414,6 +1457,25 @@ private class ArenaVulkanController(
                     spawnBurst(wx, 0.85f, wz, 14, 5.8f, 0.38f, 0.36f, 0.34f, 0.22f, 0.85f, maxParticlesActive)
                     spawnDecal(wx, wz, 2.1f, maxDecalsActive)
                 }
+                "claymore_trip" -> {
+                    spawnPulse(ev.x, ev.y, 1.0f, 3.2f, 0.45f, 1.0f, 0.28f, 0.14f)
+                    spawnBurst(wx, 0.9f, wz, 14, 7.6f, 1.0f, 0.46f, 0.14f, 0.14f, 0.48f, maxParticlesActive)
+                    spawnDecal(wx, wz, 2.4f, maxDecalsActive)
+                    triggerBlastShake(wx, wz, mapW, mapH, frame, 0.44f)
+                }
+                "trophy_intercept" -> {
+                    spawnPulse(ev.x, ev.y, 1.4f, 1.8f, 0.30f, 0.18f, 0.88f, 1.0f)
+                    spawnBurst(wx, 1.4f, wz, 8, 5.2f, 0.35f, 0.92f, 1.0f, 0.08f, 0.30f, maxParticlesActive)
+                }
+                "streak_napalm" -> {
+                    spawnPulse(ev.x, ev.y, 1.1f, 3.6f, 0.55f, 0.98f, 0.52f, 0.12f)
+                }
+                "streak_juggernaut" -> {
+                    spawnPulse(ev.x, ev.y, 1.0f, 2.6f, 0.52f, 0.98f, 0.78f, 0.18f)
+                }
+                "streak_medic", "streak_reinforce" -> {
+                    spawnPulse(ev.x, ev.y, 1.0f, 2.8f, 0.48f, 0.20f, 0.88f, 0.60f)
+                }
             }
         }
         if (frame.events.isNotEmpty() && frame.events.maxOf { it.seq } < lastEventSeq) {
@@ -1428,10 +1490,12 @@ private class ArenaVulkanController(
         }
         var lightIdx = 0
 
-        // Articulated animated soldiers
-        val teamColorMap = squadsMeta.associate {
-            it.index to parseSquadColor(it.colorHex, squadColorForTeam(it.index))
+        // Articulated animated soldiers (reuse teamColorMap & upload material colors only when changed)
+        teamColorMap.clear()
+        for (meta in squadsMeta) {
+            teamColorMap[meta.index] = parseSquadColor(meta.colorHex, squadColorForTeam(meta.index))
         }
+        val wetFlag = if (weather == "wet") 1 else 0
         for (i in 0 until MAX_SOLDIERS) {
             val rig = soldierRigs[i]
             val s = frame.soldiers.getOrNull(i)
@@ -1462,14 +1526,17 @@ private class ArenaVulkanController(
             val stride = if (!downed && speedM > 0.25f) sin(rig.stridePhase) else 0f
             val bob = if (!downed && speedM > 0.25f) kotlin.math.abs(cos(rig.stridePhase)) * 0.05f else 0f
 
-            // Desaturated realistic tactical BDU uniform with squad trim on helmet/shoulders
-            setPbrParams(rig.torso.matInstance, 0.22f + tc.red * 0.34f, 0.24f + tc.green * 0.34f, 0.26f + tc.blue * 0.34f, 1.4f, 1.4f, 1.0f, 0.06f, 0f, 0f)
-            setPbrParams(rig.helmet.matInstance, 0.18f + tc.red * 0.55f, 0.20f + tc.green * 0.55f, 0.22f + tc.blue * 0.55f, 1.0f, 1.0f, 0.7f, -0.04f, 0.08f, 0f)
-            setPbrParams(
-                rig.nvgVisor.matInstance,
-                tc.red, tc.green, tc.blue, 1f, 1f, 0.4f, -0.35f, 0.35f, 0f,
-                er = tc.red * 0.55f, eg = tc.green * 0.55f, eb = tc.blue * 0.55f
-            )
+            // Desaturated realistic tactical BDU uniform (upload only when squad/team changes)
+            if (rig.lastTeam != s.team) {
+                rig.lastTeam = s.team
+                setPbrParams(rig.torso.matInstance, 0.22f + tc.red * 0.34f, 0.24f + tc.green * 0.34f, 0.26f + tc.blue * 0.34f, 1.4f, 1.4f, 1.0f, 0.06f, 0f, 0f)
+                setPbrParams(rig.helmet.matInstance, 0.18f + tc.red * 0.55f, 0.20f + tc.green * 0.55f, 0.22f + tc.blue * 0.55f, 1.0f, 1.0f, 0.7f, -0.04f, 0.08f, 0f)
+                setPbrParams(
+                    rig.nvgVisor.matInstance,
+                    tc.red, tc.green, tc.blue, 1f, 1f, 0.4f, -0.35f, 0.35f, 0f,
+                    er = tc.red * 0.55f, eg = tc.green * 0.55f, eb = tc.blue * 0.55f
+                )
+            }
 
             if (downed) {
                 // Prone fallen posture
@@ -1544,17 +1611,17 @@ private class ArenaVulkanController(
                     opticLen, 0.09f, 0.09f, yaw
                 )
 
-                // Ballistic riot shield with armored frame + translucent viewport slit
+                // Ballistic riot shield (glass clearly offset forward to prevent Z-fighting with armored frame)
                 if (s.hasShield && s.shieldHp > 0) {
                     setTransform(
                         eng, rig.shieldFrame.entity,
-                        sx + dirX * 0.62f, baseY + 0.92f * standScale, sz + dirZ * 0.62f,
-                        0.11f, 1.48f * standScale, 0.94f, yaw
+                        sx + dirX * 0.60f, baseY + 0.92f * standScale, sz + dirZ * 0.60f,
+                        0.09f, 1.48f * standScale, 0.94f, yaw
                     )
                     setTransform(
                         eng, rig.shieldGlass.entity,
-                        sx + dirX * 0.64f, baseY + 1.24f * standScale, sz + dirZ * 0.64f,
-                        0.12f, 0.30f * standScale, 0.62f, yaw
+                        sx + dirX * 0.68f, baseY + 1.24f * standScale, sz + dirZ * 0.68f,
+                        0.035f, 0.30f * standScale, 0.62f, yaw
                     )
                 } else {
                     hide(eng, rig.shieldFrame.entity)
@@ -1579,8 +1646,11 @@ private class ArenaVulkanController(
 
                 // Volumetric tactical flashlight beam cone (tip at muzzle, widening forward)
                 if (s.lightOn && viewMode != ArenaViewMode.VIEW_POV) {
-                    val beamLen = if (weather == "wet") 6.2f else 5.2f
-                    setUnlitSolidTint(rig.flashCone.matInstance, 1f, 0.94f, 0.76f, if (weather == "wet") 0.13f else 0.08f)
+                    val beamLen = if (wetFlag == 1) 6.2f else 5.2f
+                    if (rig.lastFlashWet != wetFlag) {
+                        rig.lastFlashWet = wetFlag
+                        setUnlitSolidTint(rig.flashCone.matInstance, 1f, 0.94f, 0.76f, if (wetFlag == 1) 0.13f else 0.08f)
+                    }
                     setTransformFull(
                         eng, rig.flashCone.entity,
                         shoulderX + dirX * (0.45f + beamLen * 0.5f), gunY - 0.04f, shoulderZ + dirZ * (0.45f + beamLen * 0.5f),
@@ -1591,28 +1661,46 @@ private class ArenaVulkanController(
                 }
             }
 
-            // Crisp hollow focus / healing ring
+            // Crisp hollow focus / healing ring (upload tint only on mode change)
             if (s.id == focusedSoldierId) {
-                setUnlitSolidTint(rig.focusRing.matInstance, 0.92f, 0.96f, 1.0f, 0.85f)
-                setTransform(eng, rig.focusRing.entity, sx, sy + 0.05f, sz, 1.55f, 1f, 1.55f, 0f)
+                if (rig.lastFocusMode != 1) {
+                    rig.lastFocusMode = 1
+                    setUnlitSolidTint(rig.focusRing.matInstance, 0.92f, 0.96f, 1.0f, 0.85f)
+                }
+                setTransform(eng, rig.focusRing.entity, sx, sy + 0.055f, sz, 1.55f, 1f, 1.55f, 0f)
+            } else if (s.juggernaut) {
+                if (rig.lastFocusMode != 3) {
+                    rig.lastFocusMode = 3
+                    setUnlitSolidTint(rig.focusRing.matInstance, 0.98f, 0.76f, 0.16f, 0.86f)
+                }
+                setTransform(eng, rig.focusRing.entity, sx, sy + 0.06f, sz, 1.62f, 1f, 1.62f, 0f)
             } else if (s.healing) {
-                setUnlitSolidTint(rig.focusRing.matInstance, 0.20f, 0.88f, 0.60f, 0.72f)
-                setTransform(eng, rig.focusRing.entity, sx, sy + 0.05f, sz, 1.45f, 1f, 1.45f, 0f)
+                if (rig.lastFocusMode != 2) {
+                    rig.lastFocusMode = 2
+                    setUnlitSolidTint(rig.focusRing.matInstance, 0.20f, 0.88f, 0.60f, 0.72f)
+                }
+                setTransform(eng, rig.focusRing.entity, sx, sy + 0.055f, sz, 1.45f, 1f, 1.45f, 0f)
             } else {
                 hide(eng, rig.focusRing.entity)
             }
 
-            // Overhead HP bar in 3D view
+            // Overhead HP bar in 3D view (fill offset forward toward camera to prevent Z-fighting)
             if (viewMode != ArenaViewMode.VIEW_POV) {
                 val ratio = (s.hp.toFloat() / s.maxHp.coerceAtLeast(1)).coerceIn(0.05f, 1f)
                 val barW = 1.05f
                 val barY = sy + (if (downed) 0.92f else 2.25f * standScale)
-                setTransform(eng, rig.hpBg.entity, sx, barY, sz, barW, 0.11f, 0.08f, -orbitYaw)
-                val hr = if (ratio > 0.55f) 0.22f else 0.96f
-                val hg = if (ratio > 0.55f) 0.86f else if (ratio > 0.28f) 0.62f else 0.24f
-                val hb = if (ratio > 0.55f) 0.60f else if (ratio > 0.28f) 0.08f else 0.34f
-                setUnlitSolidTint(rig.hpFill.matInstance, hr, hg, hb, 0.92f)
-                setTransform(eng, rig.hpFill.entity, sx, barY + 0.01f, sz, barW * ratio, 0.12f, 0.09f, -orbitYaw)
+                val offX = sin(orbitYaw) * 0.045f
+                val offZ = cos(orbitYaw) * 0.045f
+                setTransform(eng, rig.hpBg.entity, sx, barY, sz, barW, 0.11f, 0.05f, -orbitYaw)
+                val hpBucket = if (ratio > 0.55f) 2 else if (ratio > 0.28f) 1 else 0
+                if (rig.lastHpBucket != hpBucket) {
+                    rig.lastHpBucket = hpBucket
+                    val hr = if (hpBucket == 2) 0.22f else 0.96f
+                    val hg = if (hpBucket == 2) 0.86f else if (hpBucket == 1) 0.62f else 0.24f
+                    val hb = if (hpBucket == 2) 0.60f else if (hpBucket == 1) 0.08f else 0.34f
+                    setUnlitSolidTint(rig.hpFill.matInstance, hr, hg, hb, 0.92f)
+                }
+                setTransform(eng, rig.hpFill.entity, sx + offX, barY, sz + offZ, barW * ratio, 0.09f, 0.035f, -orbitYaw)
             } else {
                 hide(eng, rig.hpBg.entity)
                 hide(eng, rig.hpFill.entity)
@@ -1678,23 +1766,33 @@ private class ArenaVulkanController(
             val dz = (dr.y - mapH * 0.5f) * WORLD_SCALE
             val dy = 3.25f + sin(elapsedAnimSec * 4.2f + i) * 0.14f
             val yaw = -dr.angle
-            setPbrParams(
-                rig.chassis.matInstance, 0.24f, 0.27f, 0.31f, 1f, 1f, 0.9f, -0.14f, 0.15f, 0f,
-                er = tc.red * 0.18f, eg = tc.green * 0.18f, eb = tc.blue * 0.18f
-            )
-            setTransform(eng, rig.chassis.entity, dx, dy, dz, 0.58f, 0.20f, 0.42f, yaw)
-            setUnlitSolidTint(rig.led.matInstance, tc.red, tc.green, tc.blue, 0.95f)
-            setTransform(eng, rig.led.entity, dx, dy - 0.12f, dz, 0.18f, 0.12f, 0.18f, 0f)
-            val rotorOffsets = arrayOf(-0.36f to -0.32f, 0.36f to -0.32f, -0.36f to 0.32f, 0.36f to 0.32f)
+            val droneKey = dr.team * 10 + when (dr.kind) { "kamikaze" -> 2; "swarm" -> 3; "hunter" -> 1; else -> 0 }
+            if (rig.lastTeam != droneKey) {
+                rig.lastTeam = droneKey
+                val (lr, lg, lb) = when (dr.kind) {
+                    "kamikaze" -> Triple(0.96f, 0.24f, 0.24f)
+                    "swarm" -> Triple(0.24f, 0.74f, 0.98f)
+                    "hunter" -> Triple(0.96f, 0.28f, 0.44f)
+                    else -> Triple(tc.red, tc.green, tc.blue)
+                }
+                setPbrParams(
+                    rig.chassis.matInstance, 0.24f, 0.27f, 0.31f, 1f, 1f, 0.9f, -0.14f, 0.15f, 0f,
+                    er = lr * 0.24f, eg = lg * 0.24f, eb = lb * 0.24f
+                )
+                setUnlitSolidTint(rig.led.matInstance, lr, lg, lb, 0.95f)
+            }
+            val drScale = if (dr.kind == "swarm") 0.78f else 1f
+            setTransform(eng, rig.chassis.entity, dx, dy, dz, 0.58f * drScale, 0.20f * drScale, 0.42f * drScale, yaw)
+            setTransform(eng, rig.led.entity, dx, dy - 0.12f, dz, 0.18f * drScale, 0.12f, 0.18f * drScale, 0f)
             val c = cos(dr.angle); val sAng = sin(dr.angle)
             rotorOffsets.forEachIndexed { rIdx, (ox, oz) ->
-                val rx = dx + ox * c - oz * sAng
-                val rz = dz + ox * sAng + oz * c
-                setTransform(eng, rig.rotors[rIdx].entity, rx, dy + 0.12f, rz, 0.42f, 0.03f, 0.42f, elapsedAnimSec * 22f + rIdx)
+                val rx = dx + ox * drScale * c - oz * drScale * sAng
+                val rz = dz + ox * drScale * sAng + oz * drScale * c
+                setTransform(eng, rig.rotors[rIdx].entity, rx, dy + 0.12f, rz, 0.42f * drScale, 0.03f, 0.42f * drScale, elapsedAnimSec * 22f + rIdx)
             }
         }
 
-        // Deployables (tripod base + armored head + barrel)
+        // Deployables (turret, supply, jammer, trophy, claymore, field medic)
         for (i in 0 until MAX_DEPLOYABLES) {
             val rig = deployablePool[i]
             val dp = frame.deployables.getOrNull(i)
@@ -1706,15 +1804,44 @@ private class ArenaVulkanController(
             val px = (dp.x - mapW * 0.5f) * WORLD_SCALE
             val pz = (dp.y - mapH * 0.5f) * WORLD_SCALE
             val yaw = -dp.angle
-            setPbrParams(rig.head.matInstance, 0.24f + tc.red * 0.45f, 0.26f + tc.green * 0.45f, 0.28f + tc.blue * 0.45f, 1f, 1f, 0.9f, -0.1f, 0.15f, 0f)
-            setTransform(eng, rig.base.entity, px, 0.30f, pz, 0.68f, 0.60f, 0.68f, 0f)
-            setTransform(eng, rig.head.entity, px, 0.82f, pz, 0.62f, 0.44f, 0.52f, yaw)
-            val bx = px + cos(dp.angle) * 0.52f
-            val bz = pz + sin(dp.angle) * 0.52f
-            setTransformFull(eng, rig.barrel.entity, bx, 0.84f, bz, 0.09f, 0.68f, 0.09f, yaw, 0f, (PI * 0.5).toFloat())
+            val depKey = dp.team * 10 + when (dp.kind) {
+                "trophy_system" -> 3
+                "claymore_mine" -> 4
+                "field_medic" -> 5
+                "supply_drop" -> 1
+                "emp_jammer" -> 2
+                else -> 0
+            }
+            if (rig.lastTeam != depKey) {
+                rig.lastTeam = depKey
+                val (hr, hg, hb) = when (dp.kind) {
+                    "trophy_system" -> Triple(0.14f, 0.82f, 0.94f)
+                    "claymore_mine" -> Triple(0.94f, 0.24f, 0.24f)
+                    "field_medic" -> Triple(0.18f, 0.86f, 0.58f)
+                    "emp_jammer" -> Triple(0.84f, 0.46f, 0.96f)
+                    "supply_drop" -> Triple(0.28f, 0.62f, 0.28f)
+                    else -> Triple(0.24f + tc.red * 0.45f, 0.26f + tc.green * 0.45f, 0.28f + tc.blue * 0.45f)
+                }
+                setPbrParams(rig.head.matInstance, hr, hg, hb, 1f, 1f, 0.9f, -0.1f, 0.15f, 0f)
+            }
+            if (dp.kind == "claymore_mine") {
+                setTransform(eng, rig.base.entity, px, 0.18f, pz, 0.22f, 0.34f, 0.58f, yaw)
+                hide(eng, rig.head.entity)
+                hide(eng, rig.barrel.entity)
+            } else {
+                setTransform(eng, rig.base.entity, px, 0.31f, pz, 0.68f, 0.60f, 0.68f, 0f)
+                setTransform(eng, rig.head.entity, px, 0.82f, pz, 0.62f, 0.44f, 0.52f, yaw)
+                val bx = px + cos(dp.angle) * 0.52f
+                val bz = pz + sin(dp.angle) * 0.52f
+                if (dp.kind == "sentry_turret") {
+                    setTransformFull(eng, rig.barrel.entity, bx, 0.84f, bz, 0.09f, 0.68f, 0.09f, yaw, 0f, (PI * 0.5).toFloat())
+                } else {
+                    hide(eng, rig.barrel.entity)
+                }
+            }
         }
 
-        // Airstrike indicator lanes
+        // Airstrike & mortar indicator lanes (HE, smoke, napalm)
         for (i in 0 until MAX_AIRSTRIKES) {
             val e = airstrikePool[i]
             val a = frame.airstrikes.getOrNull(i)
@@ -1727,9 +1854,30 @@ private class ArenaVulkanController(
             val len = hypot((a.endX - a.startX).toDouble(), (a.endY - a.startY).toDouble()).toFloat() * WORLD_SCALE
             val ang = atan2((a.endY - a.startY).toDouble(), (a.endX - a.startX).toDouble()).toFloat()
             val pulse = 0.72f + 0.28f * sin(elapsedAnimSec * 12f)
-            if (a.phase == "strike") setUnlitSolidTint(e.matInstance, 0.98f, 0.22f, 0.22f, 0.48f * pulse)
-            else setUnlitSolidTint(e.matInstance, 0.98f, 0.62f, 0.14f, 0.24f * pulse)
-            setTransform(eng, e.entity, mx, 0.08f, mz, max(2f, len), 0.10f, max(1.2f, a.radius * 2f * WORLD_SCALE), -ang)
+            val isStriking = a.phase == "striking" || a.phase == "strike"
+            when (a.kind) {
+                "smoke" -> setUnlitSolidTint(e.matInstance, 0.82f, 0.86f, 0.92f, (if (isStriking) 0.42f else 0.22f) * pulse)
+                "napalm" -> setUnlitSolidTint(e.matInstance, 0.98f, 0.48f, 0.12f, (if (isStriking) 0.48f else 0.26f) * pulse)
+                else -> if (isStriking) setUnlitSolidTint(e.matInstance, 0.98f, 0.22f, 0.22f, 0.48f * pulse)
+                else setUnlitSolidTint(e.matInstance, 0.98f, 0.62f, 0.14f, 0.24f * pulse)
+            }
+            setTransform(eng, e.entity, mx, 0.08f + i * 0.006f, mz, max(2f, len), 0.06f, max(1.2f, a.radius * 2f * WORLD_SCALE), -ang)
+        }
+
+        // Napalm fire zones (staggered Y to avoid Z-fighting)
+        for (i in 0 until MAX_FIRE_ZONES) {
+            val e = fireZonePool[i]
+            val fz = frame.fireZones.getOrNull(i)
+            if (fz == null) {
+                hide(eng, e.entity)
+                continue
+            }
+            val fx = (fz.x - mapW * 0.5f) * WORLD_SCALE
+            val fz3 = (fz.y - mapH * 0.5f) * WORLD_SCALE
+            val flick = 0.88f + 0.12f * sin(elapsedAnimSec * 14f + fz.id)
+            val rad = max(0.8f, fz.radius * WORLD_SCALE) * flick
+            setUnlitSolidTint(e.matInstance, 0.98f, if (flick > 0.94f) 0.72f else 0.40f, 0.10f, 0.50f)
+            setTransform(eng, e.entity, fx, 0.09f + (i % 6) * 0.008f, fz3, rad, 0.08f, rad, 0f)
         }
 
         // Explosion / flash / breach spheres + fiery dynamic point lights
@@ -1797,7 +1945,7 @@ private class ArenaVulkanController(
             setTransformFull(eng, e.entity, pt.x, pt.y, pt.z, pt.size * fade, pt.size * fade, pt.size * fade, pt.spin * pt.life, pt.spin * pt.life, 0f)
         }
 
-        // Persistent scorch decals on floor
+        // Persistent scorch decals on floor (staggered Y per slot to stop overlapping blast Z-fighting)
         for (i in 0 until MAX_DECALS) {
             val dc = decals[i]
             val e = decalPool[i]
@@ -1805,8 +1953,7 @@ private class ArenaVulkanController(
                 hide(eng, e.entity)
                 continue
             }
-            setUnlitTexTint(e.matInstance, 1f, 1f, 1f, dc.alpha)
-            setTransform(eng, e.entity, dc.x, 0.025f, dc.z, dc.size, 1f, dc.size, dc.yaw)
+            setTransform(eng, e.entity, dc.x, 0.028f + (i % 24) * 0.004f, dc.z, dc.size, 1f, dc.size, dc.yaw)
         }
 
         // 3D diagonal rain streaks in wet weather
@@ -1817,7 +1964,6 @@ private class ArenaVulkanController(
                 GraphicsQuality.ULTRA -> MAX_RAIN
             }
         } else 0
-        val targetOp = frame.soldiers.find { it.id == focusedSoldierId && it.alive }
         val rcx = ((targetOp?.x ?: mapW * 0.5f) - mapW * 0.5f) * WORLD_SCALE * 0.35f
         val rcz = ((targetOp?.y ?: mapH * 0.5f) - mapH * 0.5f) * WORLD_SCALE * 0.35f
         for (i in 0 until MAX_RAIN) {
@@ -1837,14 +1983,15 @@ private class ArenaVulkanController(
             setTransformFull(eng, e.entity, rcx + d.ox, d.oy, rcz + d.oz, 0.03f, 1.4f, 0.03f, 0f, 0f, -0.14f)
         }
 
-        // Shrinking zone ring segments
+        // Shrinking zone ring segments (slight radial alternation eliminates seam Z-fighting)
         val zr = max(1.5f, frame.zoneRadius * WORLD_SCALE)
-        val segLen = (2f * PI.toFloat() * zr) / MAX_ZONE_SEGMENTS * 1.05f
+        val segLen = (2f * PI.toFloat() * zr) / MAX_ZONE_SEGMENTS
         for (i in 0 until MAX_ZONE_SEGMENTS) {
             val ang = (i.toFloat() / MAX_ZONE_SEGMENTS) * (2f * PI.toFloat())
-            val cx = cos(ang) * zr
-            val cz = sin(ang) * zr
-            setTransform(eng, zonePool[i].entity, cx, 1.9f, cz, 0.18f, 3.8f, segLen, -ang)
+            val segR = zr + (i % 2) * 0.02f
+            val cx = cos(ang) * segR
+            val cz = sin(ang) * segR
+            setTransform(eng, zonePool[i].entity, cx, 1.92f, cz, 0.16f, 3.8f, segLen, -ang)
         }
     }
 
@@ -1913,7 +2060,12 @@ private class ArenaVulkanController(
         }
     }
 
-    private fun updateCamera(map: ArenaMapInfo?, frame: ArenaLiveFrame, dt: Float) {
+    private fun updateCamera(
+        map: ArenaMapInfo?,
+        frame: ArenaLiveFrame,
+        targetOp: com.evorace.bet.data.SoldierSnap?,
+        dt: Float
+    ) {
         val cam = camera ?: return
         val mapW = (map?.width ?: 1600f).coerceAtLeast(200f)
         val mapH = (map?.height ?: 1000f).coerceAtLeast(200f)
@@ -1925,8 +2077,7 @@ private class ArenaVulkanController(
         val jy = if (camShake > 0f) (Random.nextFloat() - 0.5f) * camShake * 0.45f else 0f
 
         if (viewMode == ArenaViewMode.VIEW_POV) {
-            val op = frame.soldiers.find { it.id == focusedSoldierId && it.alive }
-                ?: frame.soldiers.firstOrNull { it.alive }
+            val op = targetOp ?: frame.soldiers.firstOrNull { it.alive }
             if (op != null) {
                 val eyeX = (op.x - mapW * 0.5f) * WORLD_SCALE + jx
                 val eyeZ = (op.y - mapH * 0.5f) * WORLD_SCALE
@@ -1942,7 +2093,6 @@ private class ArenaVulkanController(
             }
         }
 
-        val targetOp = frame.soldiers.find { it.id == focusedSoldierId && it.alive }
         val tx = ((targetOp?.x ?: mapW * 0.5f) - mapW * 0.5f) * WORLD_SCALE * 0.35f
         val tz = ((targetOp?.y ?: mapH * 0.5f) - mapH * 0.5f) * WORLD_SCALE * 0.35f
         val horiz = cos(orbitPitch) * orbitDistance
@@ -1960,7 +2110,9 @@ private class ArenaVulkanController(
         val cam = camera ?: return
         val aspect = viewWidth.toDouble() / max(1, viewHeight).toDouble()
         val fov = if (viewMode == ArenaViewMode.VIEW_POV) 74.0 else 48.0
-        cam.setProjection(fov, aspect, 0.2, 240.0, Camera.Fov.VERTICAL)
+        // Tighter near/far range significantly improves depth-buffer precision against close-up Z-fighting
+        val near = if (viewMode == ArenaViewMode.VIEW_POV) 0.25 else 0.75
+        cam.setProjection(fov, aspect, near, 160.0, Camera.Fov.VERTICAL)
     }
 
     private fun createPbrEntity(
@@ -2076,6 +2228,7 @@ private class ArenaVulkanController(
         sx: Float, sy: Float, sz: Float,
         yawRad: Float
     ) {
+        hiddenEntities.remove(entity)
         val c = cos(yawRad)
         val s = sin(yawRad)
         val m = tempMat
@@ -2094,6 +2247,7 @@ private class ArenaVulkanController(
         sx: Float, sy: Float, sz: Float,
         yawRad: Float, pitchRad: Float, rollRad: Float
     ) {
+        hiddenEntities.remove(entity)
         val cy = cos(yawRad); val syR = sin(yawRad)
         val cp = cos(pitchRad); val sp = sin(pitchRad)
         val cr = cos(rollRad); val sr = sin(rollRad)
@@ -2118,7 +2272,15 @@ private class ArenaVulkanController(
     }
 
     private fun hide(eng: Engine, entity: Int) {
-        setTransform(eng, entity, 0f, -150f, 0f, 0.001f, 0.001f, 0.001f, 0f)
+        if (!hiddenEntities.add(entity)) return
+        val m = tempMat
+        m[0] = 0.001f; m[4] = 0f;     m[8] = 0f;      m[12] = 0f
+        m[1] = 0f;     m[5] = 0.001f; m[9] = 0f;      m[13] = -150f
+        m[2] = 0f;     m[6] = 0f;     m[10] = 0.001f; m[14] = 0f
+        m[3] = 0f;     m[7] = 0f;     m[11] = 0f;     m[15] = 1f
+        val tm = eng.transformManager
+        if (!tm.hasComponent(entity)) tm.create(entity)
+        tm.setTransform(tm.getInstance(entity), m)
     }
 
     private fun hideRig(eng: Engine, rig: SoldierRig) {
@@ -2159,6 +2321,7 @@ private class ArenaVulkanController(
     }
 
     private fun destroyEntity(eng: Engine, sc: Scene, entry: PooledMeshEntity) {
+        hiddenEntities.remove(entry.entity)
         sc.remove(entry.entity)
         eng.destroyEntity(entry.entity)
         eng.destroyMaterialInstance(entry.matInstance)
@@ -2170,6 +2333,9 @@ private class ArenaVulkanController(
         destroyed = true
         running = false
         pendingSurface = null
+        hiddenEntities.clear()
+        doorSnapMap.clear()
+        teamColorMap.clear()
         mainHandler.removeCallbacksAndMessages(null)
         choreographer.removeFrameCallback(this)
         uiHelper?.detach()
@@ -2210,6 +2376,7 @@ private class ArenaVulkanController(
             clearEntityList(eng, sc, projectilePool)
             clearEntityList(eng, sc, explosionPool)
             clearEntityList(eng, sc, airstrikePool)
+            clearEntityList(eng, sc, fireZonePool)
             clearEntityList(eng, sc, zonePool)
             clearEntityList(eng, sc, particlePool)
             clearEntityList(eng, sc, rainPool)

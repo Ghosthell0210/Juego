@@ -55,7 +55,7 @@ jobs:
     permissions:
       contents: read
     env:
-      DEFAULT_SHARED_URL: "https://ais-pre-tr5igytpn6fedlizrqkjhg-919118380785.us-east1.run.app"
+      DEFAULT_SHARED_URL: "https://evorace-bet.ai.studio"
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4

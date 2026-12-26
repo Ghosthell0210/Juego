@@ -15,8 +15,11 @@ import {
   Users,
   Volume2,
   VolumeX,
+  Wifi,
+  WifiOff,
 } from 'lucide-react';
 import {
+  AirstrikeKind,
   AirstrikeSnapshot,
   AMMO_CATALOG,
   AmmoType,
@@ -31,6 +34,7 @@ import {
   DoorState,
   DroneKind,
   DroneSnapshot,
+  FireZoneSnapshot,
   FitnessHistoryPoint,
   GraphicsQualitySetting,
   GraphicsQualityTier,
@@ -54,6 +58,7 @@ import {
 } from '../shared/types.ts';
 import { Arena3DCanvas } from './components/Arena3DCanvas.tsx';
 import { ArenaCanvas } from './components/ArenaCanvas.tsx';
+import { OfflineArenaController } from './lib/offlineArena.ts';
 import { ArenaLeaderboard } from './components/ArenaLeaderboard.tsx';
 import { AuthModal } from './components/AuthModal.tsx';
 import { BettingPanel } from './components/BettingPanel.tsx';
@@ -81,8 +86,16 @@ const focusRing =
 const IDX_TO_ROLE: SoldierRole[] = ['assault', 'sniper', 'medic', 'cqb'];
 const IDX_TO_PROJ = ['bullet', 'sniper', 'grenade', 'drone'] as const;
 const IDX_TO_GRENADE: GrenadeKind[] = ['frag', 'emp', 'smoke', 'flashbang'];
-const IDX_TO_DRONE: DroneKind[] = ['recon', 'hunter'];
-const IDX_TO_DEPLOYABLE: DeployableKind[] = ['sentry_turret', 'supply_drop', 'emp_jammer'];
+const IDX_TO_DRONE: DroneKind[] = ['recon', 'hunter', 'kamikaze', 'swarm'];
+const IDX_TO_DEPLOYABLE: DeployableKind[] = [
+  'sentry_turret',
+  'supply_drop',
+  'emp_jammer',
+  'trophy_system',
+  'claymore_mine',
+  'field_medic',
+];
+const IDX_TO_AIRSTRIKE_KIND: AirstrikeKind[] = ['he', 'smoke', 'napalm'];
 const IDX_TO_AMMO: AmmoType[] = ['fmj', 'ap', 'jhp'];
 const IDX_TO_WEAPON_ID: WeaponId[] = [
   'mk18',
@@ -133,6 +146,17 @@ const IDX_TO_EV = [
   'door_open',
   'door_breach',
   'shield_block',
+  'streak_smoke_mortar',
+  'streak_napalm',
+  'streak_trophy',
+  'streak_kamikaze',
+  'streak_swarm',
+  'streak_medic',
+  'streak_claymore',
+  'streak_juggernaut',
+  'streak_reinforce',
+  'trophy_intercept',
+  'claymore_trip',
 ] as const;
 const IDX_TO_WEAPON: ArenaWeaponKind[] = [
   'rifle',
@@ -154,6 +178,8 @@ const IDX_TO_WEAPON: ArenaWeaponKind[] = [
   'jammer',
   'bleed',
   'shield',
+  'claymore',
+  'napalm',
 ];
 
 function mergeHistoryPoints(
@@ -182,6 +208,7 @@ function EvoRaceApp() {
   const doorsRef = useRef<DoorSnapshot[]>([]);
   const arenaMapRef = useRef<ArenaMapData | null>(null);
   const airstrikesRef = useRef<AirstrikeSnapshot[]>([]);
+  const fireZonesRef = useRef<FireZoneSnapshot[]>([]);
   const destroyedObstaclesRef = useRef<number[]>([]);
   const arenaEventsRef = useRef<ArenaEventSnapshot[]>([]);
   const zoneRadiusRef = useRef<number>(960);
@@ -198,6 +225,9 @@ function EvoRaceApp() {
   const weatherRef = useRef<WeatherMode>('dry');
   const simSpeedRef = useRef<SimSpeed>(1);
 
+  const offlineCtrlRef = useRef<OfflineArenaController | null>(null);
+  const offlineModeRef = useRef<boolean>(false);
+  const [offlineMode, setOfflineMode] = useState(false);
   const [wsReady, setWsReady] = useState(false);
   const [myClientId, setMyClientId] = useState<string>('');
   const [myParticipantKey, setMyParticipantKey] = useState<string | null>(null);
@@ -432,11 +462,143 @@ function EvoRaceApp() {
   }, []);
 
   const sendWs = useCallback((payload: unknown) => {
+    if (offlineModeRef.current && offlineCtrlRef.current) {
+      offlineCtrlRef.current.handleCommand(payload);
+      return;
+    }
     const ws = wsRef.current;
     if (ws && ws.readyState === WebSocket.OPEN) {
       ws.send(JSON.stringify(payload));
     }
   }, []);
+
+  const enterOfflineMode = useCallback(() => {
+    if (offlineModeRef.current) return;
+    offlineModeRef.current = true;
+    setOfflineMode(true);
+    setFinishResult(null);
+    setMyClientId('offline-local');
+    setMyParticipantKey('offline:local');
+    if (!guestNicknameRef.current && !firebaseUserRef.current) {
+      guestNicknameRef.current = 'Offline';
+      setGuestNickname('Offline');
+    }
+    const ctrl = new OfflineArenaController({
+      onRoomState: (st) => {
+        const prevPhase = roomPhaseRef.current;
+        roomPhaseRef.current = st.phase;
+        weatherRef.current = st.weather;
+        simSpeedRef.current = st.simSpeed;
+        zoneRadiusRef.current = st.zoneRadius;
+        arenaMapRef.current = st.arenaMap;
+        if (prevPhase !== 'RACING' && st.phase === 'RACING') {
+          soundManager.playRoundStart();
+        }
+        if (st.phase === 'RACING' || (st.phase === 'LOBBY' && !st.lastFinish)) {
+          setFinishResult(null);
+        }
+        genRef.current = st.arenaGeneration;
+        mutRef.current = st.arenaMutationRate;
+        zoneHudRef.current = st.zoneRadius;
+        setRoom(st);
+        setZoneRadius(st.zoneRadius);
+        setGeneration(st.arenaGeneration);
+        setMutationRate(st.arenaMutationRate);
+        setElapsedMs(st.elapsedMs);
+      },
+      onArenaInit: (frame) => {
+        soldiersRef.current = frame.soldiers;
+        projectilesRef.current = frame.projectiles;
+        smokeCloudsRef.current = frame.smokeClouds;
+        dronesRef.current = frame.drones;
+        deployablesRef.current = frame.deployables;
+        doorsRef.current = frame.doors;
+        airstrikesRef.current = frame.airstrikes;
+        fireZonesRef.current = frame.fireZones;
+        destroyedObstaclesRef.current = frame.destroyedObstacleIds;
+        arenaEventsRef.current = [];
+        soundManager.resetArenaTracking();
+        setCombatLogVersion((v) => v + 1);
+        setLeaderboardSoldiers(frame.soldiers);
+        setZoneRadius(frame.zoneRadius);
+        zoneRadiusRef.current = frame.zoneRadius;
+      },
+      onArenaFrame: (frame) => {
+        zoneRadiusRef.current = frame.zoneRadius;
+        soldiersRef.current = frame.soldiers;
+        projectilesRef.current = frame.projectiles;
+        smokeCloudsRef.current = frame.smokeClouds;
+        dronesRef.current = frame.drones;
+        deployablesRef.current = frame.deployables;
+        doorsRef.current = frame.doors;
+        airstrikesRef.current = frame.airstrikes;
+        fireZonesRef.current = frame.fireZones;
+        destroyedObstaclesRef.current = frame.destroyedObstacleIds;
+        if (frame.events.length > 0) {
+          arenaEventsRef.current.push(...frame.events);
+          if (arenaEventsRef.current.length > 80) {
+            arenaEventsRef.current.splice(0, arenaEventsRef.current.length - 80);
+          }
+          if (frame.events.some((e) => e.kind !== 'hit' && e.kind !== 'shield_block')) {
+            setCombatLogVersion((v) => v + 1);
+          }
+        }
+        soundManager.updateFromArenaSnapshots(
+          frame.soldiers,
+          frame.events,
+          focusedSoldierIdRef.current,
+          roomPhaseRef.current,
+          weatherRef.current,
+          frame.zoneRadius,
+          frame.drones,
+          simSpeedRef.current,
+          {
+            obstacles: arenaMapRef.current?.obstacles,
+            doors: arenaMapRef.current?.doors,
+            doorSnapshots: frame.doors,
+            destroyedObstacleIds: frame.destroyedObstacleIds,
+          }
+        );
+        const now = performance.now();
+        if (now - lastHudSyncRef.current >= 180) {
+          lastHudSyncRef.current = now;
+          setLeaderboardSoldiers(frame.soldiers);
+          setZoneRadius(frame.zoneRadius);
+        }
+      },
+      onCredits: (c) => setMyCredits(c),
+      onFinish: (payload) => {
+        setFinishResult(payload);
+        soundManager.playVictoryFanfare(
+          payload.settlements.some((s) => s.status === 'won')
+        );
+      },
+      onToast: showToast,
+    });
+    offlineCtrlRef.current = ctrl;
+    ctrl.startLoop();
+    setScreen('game');
+    showToast('Modo offline activo: motor local con créditos independientes.');
+  }, [showToast]);
+
+  const exitOfflineMode = useCallback(() => {
+    if (!offlineModeRef.current) return;
+    offlineCtrlRef.current?.stop();
+    offlineCtrlRef.current = null;
+    offlineModeRef.current = false;
+    setOfflineMode(false);
+    setFinishResult(null);
+    fireZonesRef.current = [];
+    setRoom(null);
+    setMyCredits(userProfile?.credits ?? 1000);
+    setMyClientId('');
+    setMyParticipantKey(null);
+    const ws = wsRef.current;
+    if (ws && ws.readyState === WebSocket.OPEN) {
+      ws.send(JSON.stringify({ type: 'room:join', roomCode: 'GLOBAL' }));
+    }
+    showToast('Volviendo al servidor online...');
+  }, [showToast, userProfile]);
 
   // Conexión WebSocket persistente con heartbeat y recuperación para Android WebView
   useEffect(() => {
@@ -487,6 +649,7 @@ function EvoRaceApp() {
 
       ws.onmessage = async (ev) => {
         lastPongAt = Date.now();
+        if (offlineModeRef.current) return;
         try {
           const msg = JSON.parse(ev.data);
           switch (msg.type) {
@@ -558,6 +721,7 @@ function EvoRaceApp() {
               deployablesRef.current = msg.deployables || [];
               doorsRef.current = msg.doors || [];
               airstrikesRef.current = msg.airstrikes || [];
+              fireZonesRef.current = msg.fireZones || [];
               destroyedObstaclesRef.current = msg.destroyedObstacleIds || [];
               arenaEventsRef.current = [];
               soundManager.resetArenaTracking();
@@ -641,6 +805,7 @@ function EvoRaceApp() {
                   throwing: Boolean(flags & 1024),
                   hasShield: Boolean(flags & 262144),
                   lightOn: Boolean(flags & 524288),
+                  juggernaut: Boolean(flags & 1048576),
                   ammo: arr[15] ?? 0,
                   maxAmmo: arr[16] ?? 20,
                   grenadesLeft: arr[17] ?? 0,
@@ -734,6 +899,16 @@ function EvoRaceApp() {
                 radius: arr[7],
                 phase: arr[8] === 0 ? 'warning' : 'striking',
                 progress: arr[9],
+                kind: typeof arr[10] === 'number' ? IDX_TO_AIRSTRIKE_KIND[arr[10]] ?? 'he' : 'he',
+              }));
+
+              const decodedFireZones: FireZoneSnapshot[] = (msg.fz || []).map((arr: number[]) => ({
+                id: arr[0],
+                x: arr[1],
+                y: arr[2],
+                radius: arr[3],
+                ttl: arr[4],
+                team: arr[5],
               }));
 
               const decodedDoors: DoorSnapshot[] = Array.isArray(msg.drs)
@@ -765,6 +940,7 @@ function EvoRaceApp() {
               deployablesRef.current = decodedDeployables;
               doorsRef.current = decodedDoors;
               airstrikesRef.current = decodedAirstrikes;
+              fireZonesRef.current = decodedFireZones;
               destroyedObstaclesRef.current = Array.isArray(msg.do) ? msg.do : [];
               if (decodedEvents.length > 0) {
                 arenaEventsRef.current.push(...decodedEvents);
@@ -976,6 +1152,7 @@ function EvoRaceApp() {
         document.removeEventListener('visibilitychange', onResume);
       }
       wsRef.current?.close();
+      offlineCtrlRef.current?.stop();
     };
   }, [showToast]);
 
@@ -1097,6 +1274,7 @@ function EvoRaceApp() {
     doorsRef.current = [];
     arenaMapRef.current = null;
     airstrikesRef.current = [];
+    fireZonesRef.current = [];
     destroyedObstaclesRef.current = [];
     arenaEventsRef.current = [];
     soundManager.resetArenaTracking();
@@ -1128,7 +1306,7 @@ function EvoRaceApp() {
       !room.isGlobal &&
       (room.hostClientId === myClientId || (firebaseUser?.uid && room.hostUid === firebaseUser.uid))
   );
-  const isHostOrGlobal = Boolean(room && (room.isGlobal || isPrivateHost));
+  const isHostOrGlobal = Boolean(offlineMode || (room && (room.isGlobal || isPrivateHost)));
 
   // Datos de telemetría para barra superior dedicada fuera del mapa
   const squadAliveCounts = [0, 1, 2].map(
@@ -1169,6 +1347,16 @@ function EvoRaceApp() {
           loading={authLoading}
           error={authError}
         />
+        {authChecked && !isAuthenticated && (
+          <button
+            type="button"
+            onClick={enterOfflineMode}
+            className={`fixed bottom-6 left-1/2 -translate-x-1/2 z-40 min-h-[40px] px-4 rounded-xl bg-[#0F1420] hover:bg-slate-800 border border-amber-400/50 text-amber-300 font-display font-bold text-xs flex items-center gap-2 shadow-lg ${focusRing}`}
+          >
+            <WifiOff className="w-4 h-4" aria-hidden="true" />
+            <span>Jugar en Modo Offline</span>
+          </button>
+        )}
         {toast && (
           <div className="fixed bottom-4 left-1/2 -translate-x-1/2 z-50 bg-[#0F1420] border border-cyan-400/60 text-white px-4 py-2.5 rounded-lg text-xs font-semibold shadow-lg">
             {toast}
@@ -1265,6 +1453,31 @@ function EvoRaceApp() {
           >
             <ArrowLeft className="w-3.5 h-3.5 text-cyan-400" aria-hidden="true" />
             <span>Menú</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              soundManager.playUiClick();
+              if (offlineMode) exitOfflineMode();
+              else enterOfflineMode();
+            }}
+            className={`min-h-[38px] px-2.5 rounded-lg border text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap ${focusRing} ${
+              offlineMode
+                ? 'bg-amber-500/20 border-amber-400/60 text-amber-200 hover:bg-amber-500/30'
+                : 'bg-[#0F1420] hover:bg-slate-800 border-[#243044] text-slate-300 hover:text-white'
+            }`}
+          >
+            {offlineMode ? (
+              <>
+                <Wifi className="w-3.5 h-3.5 text-amber-300" aria-hidden="true" />
+                <span>Volver Online</span>
+              </>
+            ) : (
+              <>
+                <WifiOff className="w-3.5 h-3.5 text-slate-400" aria-hidden="true" />
+                <span>Offline</span>
+              </>
+            )}
           </button>
 
           {room && (
@@ -1790,6 +2003,7 @@ function EvoRaceApp() {
                 deployablesRef={deployablesRef}
                 doorsRef={doorsRef}
                 airstrikesRef={airstrikesRef}
+                fireZonesRef={fireZonesRef}
                 destroyedObstaclesRef={destroyedObstaclesRef}
                 arenaEventsRef={arenaEventsRef}
                 zoneRadiusRef={zoneRadiusRef}
@@ -1813,6 +2027,7 @@ function EvoRaceApp() {
                 deployablesRef={deployablesRef}
                 doorsRef={doorsRef}
                 airstrikesRef={airstrikesRef}
+                fireZonesRef={fireZonesRef}
                 destroyedObstaclesRef={destroyedObstaclesRef}
                 arenaEventsRef={arenaEventsRef}
                 zoneRadiusRef={zoneRadiusRef}
@@ -1826,8 +2041,18 @@ function EvoRaceApp() {
               />
             )
           ) : (
-            <div className="flex-1 bg-[#0F1420] border border-[#243044] rounded-xl flex items-center justify-center text-sm text-slate-300">
-              {wsReady ? 'Cargando arena...' : 'Conectando al servidor de simulación 60 Hz...'}
+            <div className="flex-1 bg-[#0F1420] border border-[#243044] rounded-xl flex flex-col items-center justify-center gap-3 text-sm text-slate-300">
+              <span>{wsReady ? 'Cargando arena...' : 'Conectando al servidor de simulación 60 Hz...'}</span>
+              {!wsReady && !offlineMode && (
+                <button
+                  type="button"
+                  onClick={enterOfflineMode}
+                  className={`min-h-[38px] px-4 rounded-lg bg-amber-500/20 hover:bg-amber-500/30 border border-amber-400/60 text-amber-200 font-display font-bold text-xs flex items-center gap-1.5 ${focusRing}`}
+                >
+                  <WifiOff className="w-3.5 h-3.5" aria-hidden="true" />
+                  <span>Abrir Modo Offline</span>
+                </button>
+              )}
             </div>
           )}
         </section>

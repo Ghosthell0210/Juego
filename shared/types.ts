@@ -116,15 +116,31 @@ export interface SquadMeta {
 }
 
 export type GrenadeKind = 'frag' | 'emp' | 'smoke' | 'flashbang';
-export type DroneKind = 'recon' | 'hunter';
-export type DeployableKind = 'sentry_turret' | 'supply_drop' | 'emp_jammer';
+export type DroneKind = 'recon' | 'hunter' | 'kamikaze' | 'swarm';
+export type DeployableKind =
+  | 'sentry_turret'
+  | 'supply_drop'
+  | 'emp_jammer'
+  | 'trophy_system'
+  | 'claymore_mine'
+  | 'field_medic';
+export type AirstrikeKind = 'he' | 'smoke' | 'napalm';
 export type StreakKind =
   | 'recon_drone'
   | 'sentry_turret'
   | 'supply_drop'
   | 'hunter_drone'
   | 'emp_jammer'
-  | 'airstrike';
+  | 'airstrike'
+  | 'smoke_mortar'
+  | 'napalm_mortar'
+  | 'trophy_system'
+  | 'kamikaze_drone'
+  | 'drone_swarm'
+  | 'field_medic'
+  | 'claymore_mine'
+  | 'juggernaut'
+  | 'reinforcement';
 
 export type WeaponId =
   | 'mk18'
@@ -233,6 +249,16 @@ export interface AirstrikeSnapshot {
   radius: number;
   phase: 'warning' | 'striking';
   progress: number;
+  kind?: AirstrikeKind;
+}
+
+export interface FireZoneSnapshot {
+  id: number;
+  x: number;
+  y: number;
+  radius: number;
+  ttl: number;
+  team: number;
 }
 
 export type SoldierAIState =
@@ -302,6 +328,7 @@ export interface SoldierSnapshot {
   lightOn?: boolean;
   tacticalAction?: TacticalActionKind;
   opticKind?: OpticKind;
+  juggernaut?: boolean;
 }
 
 export interface ProjectileSnapshot {
@@ -341,7 +368,9 @@ export type ArenaWeaponKind =
   | 'airstrike'
   | 'barrel'
   | 'bleed'
-  | 'shield';
+  | 'shield'
+  | 'claymore'
+  | 'napalm';
 export type ArenaEventKind =
   | 'kill'
   | 'grenade'
@@ -367,7 +396,18 @@ export type ArenaEventKind =
   | 'door_peek'
   | 'door_open'
   | 'door_breach'
-  | 'shield_block';
+  | 'shield_block'
+  | 'streak_smoke_mortar'
+  | 'streak_napalm'
+  | 'streak_trophy'
+  | 'streak_kamikaze'
+  | 'streak_swarm'
+  | 'streak_medic'
+  | 'streak_claymore'
+  | 'streak_juggernaut'
+  | 'streak_reinforce'
+  | 'trophy_intercept'
+  | 'claymore_trip';
 
 export interface ArenaEventSnapshot {
   seq: number;
@@ -875,5 +915,14 @@ export const STREAK_LABELS: Record<StreakKind, string> = {
   hunter_drone: 'Dron Cazador',
   emp_jammer: 'Inhibidor PEM',
   airstrike: 'Ataque Aéreo',
+  smoke_mortar: 'Mortero de Humo',
+  napalm_mortar: 'Mortero de Napalm',
+  trophy_system: 'Sistema Trophy',
+  kamikaze_drone: 'Dron Kamikaze',
+  drone_swarm: 'Enjambre de Drones',
+  field_medic: 'Médico de Campo',
+  claymore_mine: 'Mina Claymore',
+  juggernaut: 'Blindaje Juggernaut',
+  reinforcement: 'Escuadrón de Refuerzo',
 };
 

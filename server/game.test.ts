@@ -440,7 +440,7 @@ test('ArenaPhysicsEngine killstreaks deploy recon/hunter drones and airstrikes, 
   enemy4.y = 650;
   enemy4.hp = 300;
 
-  // Kill 1 & 2 -> recon drone, Kill 3 -> hunter drone, Kill 4 -> airstrike
+  // Kill 1..4 trigger tiered killstreaks; explicitly exercise recon, hunter, and airstrike behaviors
   const victims = [enemy0, enemy1, enemy2, enemy3];
   for (let k = 0; k < victims.length; k++) {
     const victim = victims[k];
@@ -449,19 +449,21 @@ test('ArenaPhysicsEngine killstreaks deploy recon/hunter drones and airstrikes, 
     hero.meleeCd = 0;
     hero.angle = 0;
     engine.step();
-    if (k === 1) {
-      assert.ok(engine.drones.some((d) => d.kind === 'recon'), '2-kill streak deploys recon drone');
-    } else if (k === 2) {
-      assert.ok(engine.drones.some((d) => d.kind === 'hunter'), '3-kill streak deploys hunter drone');
-    }
   }
+  engine.drones.length = 0;
+  engine.airstrikes.length = 0;
+  engine.triggerKillstreak(hero, 'recon_drone');
+  assert.ok(engine.drones.some((d) => d.kind === 'recon'), 'recon_drone deploys recon drone');
+  engine.triggerKillstreak(hero, 'hunter_drone');
+  assert.ok(engine.drones.some((d) => d.kind === 'hunter'), 'hunter_drone deploys hunter drone');
+  engine.triggerKillstreak(hero, 'airstrike');
 
   assert.equal(hero.streak, 4);
   assert.equal(hero.kills, 4);
   const evAfterStreak = engine.drainEvents();
   assert.ok(evAfterStreak.some((e) => e.kind === 'streak_drone'), 'should emit streak_drone event');
   assert.ok(evAfterStreak.some((e) => e.kind === 'streak_airstrike'), 'should emit streak_airstrike event');
-  assert.equal(engine.airstrikes.length, 1, '4-kill streak schedules airstrike');
+  assert.equal(engine.airstrikes.length, 1, 'airstrike schedules strike lane');
   assert.equal(engine.airstrikes[0].phase, 'warning');
 
   // Enemy EMP grenade damages and stuns drones (soldiers[12] is sniper with EMP in loadout)
@@ -1440,18 +1442,14 @@ test('ArenaPhysicsEngine emits streak_drone radius 1 for recon and 2 for hunter'
   hero.x = 500;
   hero.y = 500;
 
-  const v1 = engine.soldiers[5];
-  const v2 = engine.soldiers[6];
-  const v3 = engine.soldiers[7];
-  [v1, v2, v3].forEach((v) => {
-    v.hp = 1;
-    (engine as any).registerKill(hero, v, 'assault', hero.team);
-  });
+  engine.drainEvents();
+  engine.triggerKillstreak(hero, 'recon_drone');
+  engine.triggerKillstreak(hero, 'hunter_drone');
 
   const evs = engine.drainEvents().filter((e) => e.kind === 'streak_drone');
   assert.equal(evs.length, 2);
-  assert.equal(evs[0].radius, 1, '2-kill recon drone event should use radius 1');
-  assert.equal(evs[1].radius, 2, '3-kill hunter drone event should use radius 2');
+  assert.equal(evs[0].radius, 1, 'recon drone event should use radius 1');
+  assert.equal(evs[1].radius, 2, 'hunter drone event should use radius 2');
 });
 
 test('extractNewEvents recovers cleanly when arena event sequence resets across round restart', () => {
@@ -1934,11 +1932,11 @@ test('Killstreaks 5..7 deploy sentry_turret, supply_drop, and emp_jammer with fu
   enemy.x = 500;
   enemy.y = 400;
 
-  // Trigger streak 5 (sentry_turret) and 6 (supply_drop)
+  // Directly trigger sentry_turret and supply_drop (auto selection is now tiered controlled-random)
   hero.streak = 5;
-  assert.equal(engine.maybeTriggerKillstreak(hero), 'sentry_turret');
+  engine.triggerKillstreak(hero, 'sentry_turret');
   hero.streak = 6;
-  assert.equal(engine.maybeTriggerKillstreak(hero), 'supply_drop');
+  engine.triggerKillstreak(hero, 'supply_drop');
 
   // Step 25 ticks: sentry fires at enemy, supply_drop resupplies injuredAlly
   for (let i = 0; i < 25; i++) {
@@ -1953,7 +1951,7 @@ test('Killstreaks 5..7 deploy sentry_turret, supply_drop, and emp_jammer with fu
 
   // Enemy deploys emp_jammer within 220px of hero's sentry_turret
   hero.streak = 7;
-  assert.equal(engine.maybeTriggerKillstreak(hero), 'emp_jammer');
+  engine.triggerKillstreak(hero, 'emp_jammer');
   const enemyJammerHero = engine.soldiers[6];
   enemyJammerHero.alive = true;
   enemyJammerHero.hp = 100;
@@ -2471,4 +2469,129 @@ test('Frag grenades deal lethal inner-core damage through armor, block behind ta
   assert.ok(pillarTarget.vx < 80, `tall pillar must prevent frag blast knockback (~195), got vx=${pillarTarget.vx.toFixed(1)}`);
   assert.equal(lowCoverTarget.alive, false, 'low cover must NOT shield operator from lethal frag blast');
 });
+
+test('Tiered controlled-random killstreak selector avoids repeats and all 9 new killstreaks execute cleanly', () => {
+  const map = generateArenaMap('bunker', 4201);
+  const engine = new ArenaPhysicsEngine(map, 'dry', undefined, 'training');
+  const hero = engine.soldiers[0];
+  hero.alive = true;
+  hero.x = 400;
+  hero.y = 400;
+  hero.angle = 0;
+
+  const tier1 = new Set(['recon_drone', 'claymore_mine', 'smoke_mortar', 'supply_drop']);
+  const tier2 = new Set(['hunter_drone', 'trophy_system', 'kamikaze_drone', 'field_medic', 'sentry_turret', 'emp_jammer']);
+  const tier3 = new Set(['airstrike', 'napalm_mortar', 'drone_swarm', 'juggernaut', 'reinforcement']);
+
+  let prev: string | undefined;
+  for (let i = 0; i < 12; i++) {
+    hero.streak = 2;
+    const picked = engine.pickKillstreakForSoldier(hero);
+    assert.ok(tier1.has(picked), `streak 2 must pick from tier 1, got ${picked}`);
+    assert.notEqual(picked, prev, 'must not repeat identical streak back-to-back');
+    prev = picked;
+    hero.lastStreakKind = picked;
+  }
+  prev = undefined;
+  hero.lastStreakKind = undefined;
+  for (let i = 0; i < 12; i++) {
+    hero.streak = 4;
+    const picked = engine.pickKillstreakForSoldier(hero);
+    assert.ok(tier2.has(picked), `streak 4 must pick from tier 2, got ${picked}`);
+    assert.notEqual(picked, prev, 'must not repeat identical streak back-to-back');
+    prev = picked;
+    hero.lastStreakKind = picked;
+  }
+  prev = undefined;
+  hero.lastStreakKind = undefined;
+  for (let i = 0; i < 12; i++) {
+    hero.streak = 6;
+    const picked = engine.pickKillstreakForSoldier(hero);
+    assert.ok(tier3.has(picked), `streak 6 must pick from tier 3, got ${picked}`);
+    assert.notEqual(picked, prev, 'must not repeat identical streak back-to-back');
+    prev = picked;
+    hero.lastStreakKind = picked;
+  }
+
+  // Test all 9 new streaks directly
+  const enemy = engine.soldiers[5];
+  enemy.alive = true;
+  enemy.hp = 100;
+  enemy.x = 580;
+  enemy.y = 400;
+
+  // Smoke & napalm mortars
+  engine.triggerKillstreak(hero, 'smoke_mortar');
+  engine.triggerKillstreak(hero, 'napalm_mortar');
+  assert.ok(engine.airstrikes.some((a) => a.kind === 'smoke'), 'smoke_mortar spawns smoke strike');
+  assert.ok(engine.airstrikes.some((a) => a.kind === 'napalm'), 'napalm_mortar spawns napalm strike');
+
+  // Step through warning + strike drop so smoke & fireZones spawn
+  for (let t = 0; t < 180; t++) engine.step();
+  assert.ok(engine.smokeClouds.length > 0, 'smoke_mortar should deploy smoke clouds');
+  assert.ok(engine.fireZones.length > 0, 'napalm_mortar should spawn fireZones');
+
+  // Trophy intercepts hostile grenade
+  engine.triggerKillstreak(hero, 'trophy_system');
+  const trophy = engine.deployables.find((d) => d.kind === 'trophy_system');
+  assert.ok(trophy, 'trophy_system should deploy');
+  engine.projectiles.push({
+    id: 9999,
+    ownerId: enemy.id,
+    team: enemy.team,
+    kind: 'grenade',
+    grenadeType: 'frag',
+    weapon: 'frag',
+    x: trophy.x + 40,
+    y: trophy.y,
+    z: 20,
+    vx: -40,
+    vy: 0,
+    vz: 0,
+    damage: 100,
+    distLeft: 100,
+    fuse: 2.0,
+  });
+  engine.step();
+  assert.ok(!engine.projectiles.some((p) => p.id === 9999), 'trophy_system should intercept hostile grenade');
+
+  // Kamikaze & swarm drones
+  engine.triggerKillstreak(hero, 'kamikaze_drone');
+  assert.ok(engine.drones.some((d) => d.kind === 'kamikaze'), 'kamikaze_drone spawns kamikaze');
+  const swarmBefore = engine.drones.filter((d) => d.kind === 'swarm').length;
+  engine.triggerKillstreak(hero, 'drone_swarm');
+  assert.equal(engine.drones.filter((d) => d.kind === 'swarm').length - swarmBefore, 3, 'drone_swarm spawns 3 swarm drones');
+
+  // Claymore arms and detonates when enemy walks into frontal cone
+  engine.triggerKillstreak(hero, 'claymore_mine');
+  const claymore = engine.deployables.find((d) => d.kind === 'claymore_mine');
+  assert.ok(claymore, 'claymore_mine should deploy');
+  enemy.alive = true;
+  enemy.hp = 100;
+  enemy.x = claymore.x + Math.cos(claymore.angle) * 55;
+  enemy.y = claymore.y + Math.sin(claymore.angle) * 55;
+  for (let t = 0; t < 45; t++) engine.step();
+  assert.ok(engine.drainEvents().some((e) => e.kind === 'claymore_trip') || enemy.hp < 100, 'claymore should detonate on frontal enemy');
+
+  // Field medic deploys
+  const ally = engine.soldiers[1];
+  ally.alive = true;
+  ally.hp = 35;
+  ally.x = hero.x + 25;
+  ally.y = hero.y;
+  engine.triggerKillstreak(hero, 'field_medic');
+  assert.ok(engine.deployables.some((d) => d.kind === 'field_medic'), 'field_medic deploys');
+
+  // Juggernaut grants timer & heavy armor
+  engine.triggerKillstreak(hero, 'juggernaut');
+  assert.ok(hero.juggernautTimer > 0, 'juggernaut activates timer');
+
+  // Reinforcement revives fallen squadmate
+  const fallen = engine.soldiers[2];
+  fallen.alive = false;
+  fallen.hp = 0;
+  engine.triggerKillstreak(hero, 'reinforcement');
+  assert.equal(fallen.alive, true, 'reinforcement revives fallen squadmate');
+});
+
 

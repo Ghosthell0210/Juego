@@ -7,8 +7,11 @@ object ArenaProtocolDecoder {
     private val IDX_TO_ROLE = arrayOf("assault", "sniper", "medic", "cqb")
     private val IDX_TO_PROJ = arrayOf("bullet", "sniper", "grenade", "drone")
     private val IDX_TO_GRENADE = arrayOf("frag", "emp", "smoke", "flashbang")
-    private val IDX_TO_DRONE = arrayOf("recon", "hunter")
-    private val IDX_TO_DEPLOYABLE = arrayOf("sentry_turret", "supply_drop", "emp_jammer")
+    private val IDX_TO_DRONE = arrayOf("recon", "hunter", "kamikaze", "swarm")
+    private val IDX_TO_DEPLOYABLE = arrayOf(
+        "sentry_turret", "supply_drop", "emp_jammer", "trophy_system", "claymore_mine", "field_medic"
+    )
+    private val IDX_TO_AIRSTRIKE_KIND = arrayOf("he", "smoke", "napalm")
     private val IDX_TO_WEAPON_ID = arrayOf(
         "mk18", "scar_h", "ak103", "m24", "mk14", "awm",
         "m870", "mpx", "p90", "mp5", "vector", "usp45"
@@ -22,7 +25,10 @@ object ArenaProtocolDecoder {
         "kill", "grenade", "explosion", "heal", "melee", "hit", "destroy", "reload",
         "emp", "smoke", "streak_drone", "streak_airstrike", "flash", "ricochet",
         "penetration", "downed", "revive", "bandage", "streak_sentry", "streak_supply",
-        "streak_jammer", "door_peek", "door_open", "door_breach", "shield_block"
+        "streak_jammer", "door_peek", "door_open", "door_breach", "shield_block",
+        "streak_smoke_mortar", "streak_napalm", "streak_trophy", "streak_kamikaze",
+        "streak_swarm", "streak_medic", "streak_claymore", "streak_juggernaut",
+        "streak_reinforce", "trophy_intercept", "claymore_trip"
     )
 
     fun decodeRoomState(obj: JSONObject): RoomUiState {
@@ -465,7 +471,8 @@ object ArenaProtocolDecoder {
                         damageDealt = a.optInt(10, 0),
                         aiState = a.optString(21, "advance"),
                         tacticalAction = IDX_TO_TACTICAL_ACTION[tActIdx],
-                        opticKind = IDX_TO_OPTIC[optIdx]
+                        opticKind = IDX_TO_OPTIC[optIdx],
+                        juggernaut = (flags and 1048576) != 0
                     )
                 )
             }
@@ -578,7 +585,27 @@ object ArenaProtocolDecoder {
                             endY = a.optDouble(6).toFloat(),
                             radius = a.optDouble(7, 50.0).toFloat(),
                             phase = if (a.optInt(8, 0) == 0) "warning" else "striking",
-                            progress = a.optDouble(9, 0.0).toFloat()
+                            progress = a.optDouble(9, 0.0).toFloat(),
+                            kind = IDX_TO_AIRSTRIKE_KIND[a.optInt(10, 0).coerceIn(0, IDX_TO_AIRSTRIKE_KIND.lastIndex)]
+                        )
+                    )
+                }
+            }
+        }
+
+        val fzArr = msg.optJSONArray("fz")
+        val fireZones = buildList {
+            if (fzArr != null) {
+                for (i in 0 until fzArr.length()) {
+                    val a = fzArr.optJSONArray(i) ?: continue
+                    add(
+                        FireZoneSnap(
+                            id = a.optInt(0),
+                            x = a.optDouble(1).toFloat(),
+                            y = a.optDouble(2).toFloat(),
+                            radius = a.optDouble(3, 52.0).toFloat(),
+                            ttl = a.optDouble(4, 3.0).toFloat(),
+                            team = a.optInt(5, 0)
                         )
                     )
                 }
@@ -641,6 +668,7 @@ object ArenaProtocolDecoder {
             drones = drones,
             deployables = deployables,
             airstrikes = airstrikes,
+            fireZones = fireZones,
             doors = doors,
             destroyedObstacleIds = destroyed,
             events = events,

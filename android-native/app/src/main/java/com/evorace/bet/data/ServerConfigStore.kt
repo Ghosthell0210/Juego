@@ -26,7 +26,7 @@ class ServerConfigStore(context: Context) {
 
     val defaultServerUrl: String
         get() = normalizeBaseUrl(BuildConfig.DEFAULT_SERVER_URL)
-            ?: "https://ais-pre-tr5igytpn6fedlizrqkjhg-919118380785.us-east1.run.app"
+            ?: "https://evorace-bet.ai.studio"
 
     fun getCustomServerUrl(): String? {
         val saved = prefs.getString(KEY_CUSTOM_SERVER_URL, null)?.trim()

@@ -252,9 +252,14 @@ fun ArenaTacticalCanvas(
                 )
             }
 
-            // Airstrike lanes
+            // Airstrike & mortar lanes (HE, Humo, Napalm)
             liveFrame.airstrikes.forEach { a ->
-                val color = if (a.phase == "strike") Color(0x99F43F5E) else Color(0x55F59E0B)
+                val isStriking = a.phase == "striking" || a.phase == "strike"
+                val color = when (a.kind) {
+                    "smoke" -> if (isStriking) Color(0x88CBD5E1) else Color(0x44CBD5E1)
+                    "napalm" -> if (isStriking) Color(0x99F97316) else Color(0x55FB923C)
+                    else -> if (isStriking) Color(0x99F43F5E) else Color(0x55F59E0B)
+                }
                 drawLine(
                     color = color,
                     start = Offset(sx(a.startX), sy(a.startY)),
@@ -264,23 +269,58 @@ fun ArenaTacticalCanvas(
                 )
             }
 
-            // Deployables (turrets, claymores, med crates)
+            // Napalm fire zones
+            liveFrame.fireZones.forEach { fz ->
+                val r = (fz.radius * scale).coerceAtLeast(6f)
+                val cx = sx(fz.x)
+                val cy = sy(fz.y)
+                drawCircle(color = Color(0x66F97316), radius = r, center = Offset(cx, cy))
+                drawCircle(color = Color(0x77FDE047), radius = r * 0.56f, center = Offset(cx, cy))
+            }
+
+            // Deployables (turrets, supply, jammer, trophy, claymore, field medic)
             liveFrame.deployables.forEach { d ->
                 val cx = sx(d.x)
                 val cy = sy(d.y)
                 val c = squadColorForTeam(d.team)
                 val r = (7f * scale).coerceIn(3.5f, 10f)
-                drawRect(
-                    color = if (d.active) c else Color(0xFF475569),
-                    topLeft = Offset(cx - r, cy - r),
-                    size = Size(r * 2f, r * 2f)
-                )
-                drawRect(
-                    color = TacticalVoid,
-                    topLeft = Offset(cx - r, cy - r),
-                    size = Size(r * 2f, r * 2f),
-                    style = Stroke(width = 1.2f)
-                )
+                when (d.kind) {
+                    "trophy_system" -> {
+                        drawCircle(color = Color(0x4422D3EE), radius = (120f * scale).coerceAtLeast(r * 2f), center = Offset(cx, cy), style = Stroke(width = 1.4f))
+                        drawCircle(color = Color(0xFF22D3EE), radius = r, center = Offset(cx, cy))
+                    }
+                    "claymore_mine" -> {
+                        val laserLen = (78f * scale).coerceAtLeast(16f)
+                        val spread = 0.42f
+                        val cone = Path().apply {
+                            moveTo(cx, cy)
+                            lineTo(cx + cos(d.angle - spread) * laserLen, cy + sin(d.angle - spread) * laserLen)
+                            lineTo(cx + cos(d.angle + spread) * laserLen, cy + sin(d.angle + spread) * laserLen)
+                            close()
+                        }
+                        drawPath(path = cone, color = Color(0x28EF4444))
+                        drawRect(color = Color(0xFFEF4444), topLeft = Offset(cx - r * 0.8f, cy - r * 0.8f), size = Size(r * 1.6f, r * 1.6f))
+                    }
+                    "field_medic" -> {
+                        drawCircle(color = Color(0x3334D399), radius = (85f * scale).coerceAtLeast(r * 2f), center = Offset(cx, cy), style = Stroke(width = 1.6f))
+                        drawCircle(color = Color(0xFF065F46), radius = r * 1.15f, center = Offset(cx, cy))
+                        drawLine(Color(0xFFA7F3D0), Offset(cx - r * 0.6f, cy), Offset(cx + r * 0.6f, cy), strokeWidth = 2.4f)
+                        drawLine(Color(0xFFA7F3D0), Offset(cx, cy - r * 0.6f), Offset(cx, cy + r * 0.6f), strokeWidth = 2.4f)
+                    }
+                    else -> {
+                        drawRect(
+                            color = if (d.active) c else Color(0xFF475569),
+                            topLeft = Offset(cx - r, cy - r),
+                            size = Size(r * 2f, r * 2f)
+                        )
+                        drawRect(
+                            color = TacticalVoid,
+                            topLeft = Offset(cx - r, cy - r),
+                            size = Size(r * 2f, r * 2f),
+                            style = Stroke(width = 1.2f)
+                        )
+                    }
+                }
             }
 
             // Flashlight cones under live operators
@@ -328,6 +368,14 @@ fun ArenaTacticalCanvas(
             liveFrame.soldiers.forEach { s ->
                 if (!s.alive) return@forEach
                 val teamColor = squadColors[s.team] ?: squadColorForTeam(s.team)
+                if (s.juggernaut) {
+                    drawCircle(
+                        color = Color(0xCCFBBF24),
+                        radius = (14f * scale).coerceIn(8f, 18f),
+                        center = Offset(sx(s.x), sy(s.y)),
+                        style = Stroke(width = 2.6f)
+                    )
+                }
                 drawSoldier(
                     s = s,
                     teamColor = teamColor,
@@ -339,16 +387,26 @@ fun ArenaTacticalCanvas(
                 )
             }
 
-            // Drones
+            // Drones (recon, hunter, kamikaze, swarm)
             liveFrame.drones.forEach { dr ->
                 val cx = sx(dr.x)
                 val cy = sy(dr.y)
-                val r = (7f * scale).coerceIn(3f, 9f)
-                val c = squadColors[dr.team] ?: squadColorForTeam(dr.team)
+                val baseR = if (dr.kind == "swarm") 5.2f else 7f
+                val r = (baseR * scale).coerceIn(2.6f, 9f)
+                val c = when (dr.kind) {
+                    "kamikaze" -> Color(0xFFEF4444)
+                    "swarm" -> Color(0xFF38BDF8)
+                    "hunter" -> Color(0xFFFB7185)
+                    else -> squadColors[dr.team] ?: squadColorForTeam(dr.team)
+                }
                 drawCircle(color = TacticalBg, radius = r, center = Offset(cx, cy))
                 drawCircle(color = c, radius = r, center = Offset(cx, cy), style = Stroke(width = 1.8f))
-                if (dr.firing) {
-                    drawCircle(color = Color(0xFFFDE047), radius = r * 0.45f, center = Offset(cx, cy))
+                if (dr.firing || dr.kind == "kamikaze") {
+                    drawCircle(
+                        color = if (dr.kind == "kamikaze") Color(0xFFEF4444) else Color(0xFFFDE047),
+                        radius = r * 0.45f,
+                        center = Offset(cx, cy)
+                    )
                 }
             }
 

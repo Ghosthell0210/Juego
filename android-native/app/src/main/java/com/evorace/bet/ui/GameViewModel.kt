@@ -13,6 +13,7 @@ import com.evorace.bet.data.EvoRaceClient
 import com.evorace.bet.data.FitnessHistoryPoint
 import com.evorace.bet.data.GraphicsQuality
 import com.evorace.bet.data.HealthCheckResult
+import com.evorace.bet.data.OfflineArenaEngine
 import com.evorace.bet.data.PublicSummaryData
 import com.evorace.bet.data.RoomUiState
 import com.evorace.bet.data.ServerConfigStore
@@ -33,6 +34,11 @@ class GameViewModel(application: Application) : AndroidViewModel(application), E
 
     private val _serverUrl = MutableStateFlow(configStore.getActiveServerUrl())
     val serverUrl: StateFlow<String> = _serverUrl.asStateFlow()
+
+    private val offlineEngine = OfflineArenaEngine(application)
+    private var offlineJob: Job? = null
+    private val _offlineMode = MutableStateFlow(false)
+    val offlineMode: StateFlow<Boolean> = _offlineMode.asStateFlow()
 
     private val _connectionStatus = MutableStateFlow<ConnectionStatus>(ConnectionStatus.Connecting)
     val connectionStatus: StateFlow<ConnectionStatus> = _connectionStatus.asStateFlow()
@@ -89,9 +95,51 @@ class GameViewModel(application: Application) : AndroidViewModel(application), E
     }
 
     fun connectNow() {
+        if (_offlineMode.value) return
         reconnectJob?.cancel()
         _connectionStatus.value = ConnectionStatus.Connecting
         client.connect(_serverUrl.value)
+    }
+
+    fun enterOfflineMode() {
+        if (_offlineMode.value) return
+        reconnectJob?.cancel()
+        client.disconnect()
+        _offlineMode.value = true
+        lastProcessedEventSeq = 0
+        _combatLog.value = emptyList()
+        _myClientId.value = "offline-local"
+        _myCredits.value = offlineEngine.getCredits()
+        _roomState.value = offlineEngine.buildRoomState()
+        _liveFrame.value = offlineEngine.buildLiveFrame()
+        _connectionStatus.value = ConnectionStatus.Connected
+        _toastMessage.value = "Modo offline activo (créditos locales independientes)"
+        offlineJob?.cancel()
+        offlineJob = viewModelScope.launch {
+            while (_offlineMode.value) {
+                delay(33L)
+                offlineEngine.step(0.033f)
+                val frame = offlineEngine.buildLiveFrame()
+                val room = offlineEngine.buildRoomState()
+                _liveFrame.value = frame
+                _roomState.value = room
+                _myCredits.value = offlineEngine.getCredits()
+                handleFrameEvents(frame)
+            }
+        }
+    }
+
+    fun exitOfflineMode() {
+        if (!_offlineMode.value) return
+        offlineJob?.cancel()
+        offlineJob = null
+        _offlineMode.value = false
+        lastProcessedEventSeq = 0
+        _combatLog.value = emptyList()
+        _myClientId.value = null
+        reconnectAttempt = 0
+        _toastMessage.value = "Volviendo al servidor online..."
+        connectNow()
     }
 
     private fun scheduleReconnect() {
@@ -152,37 +200,72 @@ class GameViewModel(application: Application) : AndroidViewModel(application), E
 
     fun sendStartRound() {
         soundEngine.playRoundStart()
+        if (_offlineMode.value) {
+            offlineEngine.startMatch()
+            _roomState.value = offlineEngine.buildRoomState()
+            return
+        }
         client.send(JSONObject().put("type", "race:start"))
     }
 
     fun sendNextRound() {
         soundEngine.playUiClick()
+        if (_offlineMode.value) {
+            offlineEngine.resetRound(keepLobby = false)
+            _roomState.value = offlineEngine.buildRoomState()
+            _liveFrame.value = offlineEngine.buildLiveFrame()
+            return
+        }
         client.send(JSONObject().put("type", "race:next_round"))
     }
 
     fun sendSetSpeed(speed: Int) {
         soundEngine.playUiClick()
+        if (_offlineMode.value) {
+            offlineEngine.setSimSpeed(speed)
+            _roomState.value = offlineEngine.buildRoomState()
+            return
+        }
         client.send(JSONObject().put("type", "race:controls").put("simSpeed", speed))
     }
 
     fun sendConfigureMap(mapKey: String) {
         soundEngine.playUiClick()
+        if (_offlineMode.value) {
+            offlineEngine.setMap(mapKey)
+            _roomState.value = offlineEngine.buildRoomState()
+            _liveFrame.value = offlineEngine.buildLiveFrame()
+            return
+        }
         client.send(JSONObject().put("type", "room:config").put("arenaMapKey", mapKey))
     }
 
     fun sendConfigureSubMode(subMode: String) {
         soundEngine.playUiClick()
+        if (_offlineMode.value) return
         client.send(JSONObject().put("type", "room:config").put("arenaSubMode", subMode))
     }
 
     fun sendToggleWeather() {
         soundEngine.playUiClick()
+        if (_offlineMode.value) {
+            offlineEngine.toggleWeather()
+            _roomState.value = offlineEngine.buildRoomState()
+            return
+        }
         val next = if (_roomState.value.weather == "dry") "wet" else "dry"
         client.send(JSONObject().put("type", "room:config").put("weather", next))
     }
 
     fun sendPlaceBet(teamIdx: Int, amount: Int) {
         soundEngine.playBetConfirm()
+        if (_offlineMode.value) {
+            val err = offlineEngine.placeBet(teamIdx, amount)
+            if (err != null) _toastMessage.value = err
+            _myCredits.value = offlineEngine.getCredits()
+            _roomState.value = offlineEngine.buildRoomState()
+            return
+        }
         client.send(
             JSONObject()
                 .put("type", "bet:place")
@@ -193,11 +276,23 @@ class GameViewModel(application: Application) : AndroidViewModel(application), E
 
     fun sendCancelBet() {
         soundEngine.playUiClick()
+        if (_offlineMode.value) {
+            offlineEngine.cancelBet()
+            _myCredits.value = offlineEngine.getCredits()
+            _roomState.value = offlineEngine.buildRoomState()
+            return
+        }
         client.send(JSONObject().put("type", "bet:cancel"))
     }
 
     fun sendClaimBonus() {
         soundEngine.playBetConfirm()
+        if (_offlineMode.value) {
+            _toastMessage.value = offlineEngine.claimBonus()
+            _myCredits.value = offlineEngine.getCredits()
+            _roomState.value = offlineEngine.buildRoomState()
+            return
+        }
         client.send(JSONObject().put("type", "user:claim_bonus"))
     }
 
@@ -352,42 +447,48 @@ class GameViewModel(application: Application) : AndroidViewModel(application), E
                 if (decoded.events.isNotEmpty() && decoded.events.maxOf { it.seq } < lastProcessedEventSeq) {
                     lastProcessedEventSeq = 0
                 }
-                val playAudio = _roomState.value.simSpeed <= 4 && _roomState.value.phase == "RACING"
-                val newLogs = mutableListOf<CombatLogItem>()
-                for (ev in decoded.events) {
-                    if (ev.seq <= lastProcessedEventSeq) continue
-                    lastProcessedEventSeq = ev.seq
-                    val logEntry = formatCombatLogEvent(ev, decoded.elapsedMs)
-                    if (logEntry != null) newLogs.add(logEntry)
-                    if (playAudio) {
-                        when (ev.kind) {
-                            "explosion", "flash" -> soundEngine.playExplosion()
-                            "door_breach" -> soundEngine.playBreach()
-                            "shield_block" -> soundEngine.playShieldPing()
-                            "grenade" -> soundEngine.playGrenadeThrow()
-                            "smoke" -> soundEngine.playSmoke()
-                            "emp" -> soundEngine.playEmp()
-                            "melee" -> soundEngine.playMelee()
-                            "streak_drone", "streak_sentry", "streak_supply", "streak_jammer" -> soundEngine.playDroneDeploy()
-                            "reload" -> soundEngine.playReload()
-                            "kill" -> soundEngine.playKill()
-                            "heal", "revive", "bandage" -> soundEngine.playHeal()
-                        }
-                    }
-                }
-                if (newLogs.isNotEmpty()) {
-                    _combatLog.value = (newLogs.reversed() + _combatLog.value).take(80)
-                }
-                if (playAudio) {
-                    val shooter = decoded.soldiers.firstOrNull { it.firing }
-                    if (shooter != null) {
-                        soundEngine.playShot(shooter.role)
-                    }
-                }
+                handleFrameEvents(decoded)
             }
             "error" -> {
                 val err = json.optString("message", "Error del servidor")
                 _toastMessage.value = err
+            }
+        }
+    }
+
+    private fun handleFrameEvents(decoded: ArenaLiveFrame) {
+        val playAudio = _roomState.value.simSpeed <= 4 && _roomState.value.phase == "RACING"
+        val newLogs = mutableListOf<CombatLogItem>()
+        for (ev in decoded.events) {
+            if (ev.seq <= lastProcessedEventSeq) continue
+            lastProcessedEventSeq = ev.seq
+            val logEntry = formatCombatLogEvent(ev, decoded.elapsedMs)
+            if (logEntry != null) newLogs.add(logEntry)
+            if (playAudio) {
+                when (ev.kind) {
+                    "explosion", "flash", "claymore_trip" -> soundEngine.playExplosion()
+                    "door_breach", "streak_juggernaut" -> soundEngine.playBreach()
+                    "shield_block", "trophy_intercept" -> soundEngine.playShieldPing()
+                    "grenade" -> soundEngine.playGrenadeThrow()
+                    "smoke", "streak_smoke_mortar" -> soundEngine.playSmoke()
+                    "emp" -> soundEngine.playEmp()
+                    "melee" -> soundEngine.playMelee()
+                    "streak_drone", "streak_sentry", "streak_supply", "streak_jammer",
+                    "streak_kamikaze", "streak_swarm", "streak_trophy", "streak_claymore" -> soundEngine.playDroneDeploy()
+                    "streak_napalm", "streak_airstrike" -> soundEngine.playExplosion()
+                    "reload" -> soundEngine.playReload()
+                    "kill" -> soundEngine.playKill()
+                    "heal", "revive", "bandage", "streak_medic", "streak_reinforce" -> soundEngine.playHeal()
+                }
+            }
+        }
+        if (newLogs.isNotEmpty()) {
+            _combatLog.value = (newLogs.reversed() + _combatLog.value).take(80)
+        }
+        if (playAudio) {
+            val shooter = decoded.soldiers.firstOrNull { it.firing }
+            if (shooter != null) {
+                soundEngine.playShot(shooter.role)
             }
         }
     }
@@ -412,6 +513,17 @@ class GameViewModel(application: Application) : AndroidViewModel(application), E
             "streak_sentry" -> "streaks" to "$teamCode desplegó torreta"
             "streak_supply" -> "streaks" to "$teamCode lanzó suministros"
             "streak_jammer" -> "streaks" to "$teamCode activó inhibidor PEM"
+            "streak_smoke_mortar" -> "streaks" to "$teamCode lanzó mortero de humo"
+            "streak_napalm" -> "streaks" to "$teamCode desató mortero de napalm"
+            "streak_trophy" -> "streaks" to "$teamCode desplegó sistema Trophy"
+            "streak_kamikaze" -> "streaks" to "$teamCode lanzó dron kamikaze"
+            "streak_swarm" -> "streaks" to "$teamCode desplegó enjambre de drones"
+            "streak_medic" -> "streaks" to "$teamCode colocó médico de campo"
+            "streak_claymore" -> "streaks" to "$teamCode armó mina Claymore láser"
+            "streak_juggernaut" -> "streaks" to "$teamCode activó blindaje Juggernaut"
+            "streak_reinforce" -> "streaks" to "$teamCode llamó refuerzos"
+            "trophy_intercept" -> "streaks" to "Sistema Trophy interceptó granada"
+            "claymore_trip" -> "kills" to "Mina Claymore detonó por láser"
             "destroy" -> "cqb" to "Estructura u objeto destruido"
             "melee" -> "kills" to "Impacto cuerpo a cuerpo"
             else -> return null
@@ -427,16 +539,19 @@ class GameViewModel(application: Application) : AndroidViewModel(application), E
     }
 
     override fun onClosed(reason: String) {
+        if (_offlineMode.value) return
         _connectionStatus.value = ConnectionStatus.Error(reason)
         scheduleReconnect()
     }
 
     override fun onFailure(error: String) {
+        if (_offlineMode.value) return
         _connectionStatus.value = ConnectionStatus.Error(error)
         scheduleReconnect()
     }
 
     override fun onCleared() {
+        offlineJob?.cancel()
         reconnectJob?.cancel()
         client.disconnect()
         soundEngine.release()

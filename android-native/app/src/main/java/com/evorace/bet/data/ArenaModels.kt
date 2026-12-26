@@ -239,7 +239,8 @@ data class SoldierSnap(
     val damageDealt: Int,
     val aiState: String,
     val tacticalAction: String,
-    val opticKind: String
+    val opticKind: String,
+    val juggernaut: Boolean = false
 )
 
 data class ProjectileSnap(
@@ -296,7 +297,17 @@ data class AirstrikeSnap(
     val endY: Float,
     val radius: Float,
     val phase: String,
-    val progress: Float
+    val progress: Float,
+    val kind: String = "he"
+)
+
+data class FireZoneSnap(
+    val id: Int,
+    val x: Float,
+    val y: Float,
+    val radius: Float,
+    val ttl: Float,
+    val team: Int
 )
 
 data class ArenaEventSnap(
@@ -317,6 +328,7 @@ data class ArenaLiveFrame(
     val drones: List<DroneSnap> = emptyList(),
     val deployables: List<DeployableSnap> = emptyList(),
     val airstrikes: List<AirstrikeSnap> = emptyList(),
+    val fireZones: List<FireZoneSnap> = emptyList(),
     val doors: List<DoorSnap> = emptyList(),
     val destroyedObstacleIds: Set<Int> = emptySet(),
     val events: List<ArenaEventSnap> = emptyList(),

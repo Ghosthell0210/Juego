@@ -118,8 +118,16 @@ interface RoomState {
 const ROLE_TO_IDX = { assault: 0, sniper: 1, medic: 2, cqb: 3 } as const;
 const PROJ_TO_IDX = { bullet: 0, sniper: 1, grenade: 2, drone: 3 } as const;
 const GRENADE_TO_IDX = { frag: 0, emp: 1, smoke: 2, flashbang: 3 } as const;
-const DRONE_TO_IDX = { recon: 0, hunter: 1 } as const;
-const DEPLOYABLE_TO_IDX = { sentry_turret: 0, supply_drop: 1, emp_jammer: 2 } as const;
+const DRONE_TO_IDX = { recon: 0, hunter: 1, kamikaze: 2, swarm: 3 } as const;
+const DEPLOYABLE_TO_IDX = {
+  sentry_turret: 0,
+  supply_drop: 1,
+  emp_jammer: 2,
+  trophy_system: 3,
+  claymore_mine: 4,
+  field_medic: 5,
+} as const;
+const AIRSTRIKE_KIND_TO_IDX = { he: 0, smoke: 1, napalm: 2 } as const;
 const AMMO_TO_IDX = { fmj: 0, ap: 1, jhp: 2 } as const;
 const WEAPON_ID_TO_IDX = {
   mk18: 0,
@@ -180,6 +188,17 @@ const EV_TO_IDX = {
   door_open: 22,
   door_breach: 23,
   shield_block: 24,
+  streak_smoke_mortar: 25,
+  streak_napalm: 26,
+  streak_trophy: 27,
+  streak_kamikaze: 28,
+  streak_swarm: 29,
+  streak_medic: 30,
+  streak_claymore: 31,
+  streak_juggernaut: 32,
+  streak_reinforce: 33,
+  trophy_intercept: 34,
+  claymore_trip: 35,
 } as const;
 const WEAPON_TO_IDX = {
   rifle: 0,
@@ -201,6 +220,8 @@ const WEAPON_TO_IDX = {
   jammer: 16,
   bleed: 17,
   shield: 18,
+  claymore: 19,
+  napalm: 20,
 } as const;
 
 const GLOBAL_ROOM_CODE = 'GLOBAL';
@@ -543,7 +564,8 @@ export class RoomManager {
                   (s.wounds.arms ? 65536 : 0) |
                   (s.wounds.legs ? 131072 : 0) |
                   (s.hasShield ? 262144 : 0) |
-                  (s.lightOn ? 524288 : 0);
+                  (s.lightOn ? 524288 : 0) |
+                  (s.juggernautTimer > 0 ? 1048576 : 0);
                 return [
                   s.id,
                   s.team,
@@ -656,6 +678,16 @@ export class RoomManager {
                 Math.round(as.radius),
                 as.phase === 'warning' ? 0 : 1,
                 Math.round(Math.max(0, Math.min(1, 1 - as.timer / Math.max(0.01, as.duration))) * 100) / 100,
+                AIRSTRIKE_KIND_TO_IDX[as.kind],
+              ]);
+
+              const compactFireZones = room.arenaEngine.fireZones.map((fz) => [
+                fz.id,
+                Math.round(fz.x),
+                Math.round(fz.y),
+                Math.round(fz.radius),
+                Math.round(fz.ttl * 10) / 10,
+                fz.team,
               ]);
 
               const destroyedObstacles = room.arenaEngine.getDestroyedObstacleIds();
@@ -692,6 +724,7 @@ export class RoomManager {
                 dr: compactDrones,
                 dp: compactDeployables,
                 as: compactAirstrikes,
+                fz: compactFireZones,
                 drs: compactDoors,
                 do: destroyedObstacles,
                 ev: drainedEvents,
@@ -1636,6 +1669,7 @@ export class RoomManager {
       deployables: room.arenaEngine.getDeployableSnapshots(),
       doors: room.arenaEngine.getDoorSnapshots(),
       airstrikes: room.arenaEngine.getAirstrikeSnapshots(),
+      fireZones: room.arenaEngine.getFireZoneSnapshots(),
       destroyedObstacleIds: room.arenaEngine.getDestroyedObstacleIds(),
       zoneRadius: Math.round(room.arenaEngine.zoneRadius),
     };
