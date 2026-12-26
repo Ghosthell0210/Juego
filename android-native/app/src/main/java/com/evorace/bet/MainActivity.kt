@@ -1,11 +1,26 @@
 package com.evorace.bet
 
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import android.graphics.Color as AndroidColor
+import android.graphics.Typeface
+import android.os.Build
 import android.os.Bundle
+import android.util.Log
+import android.view.Gravity
+import android.view.ViewGroup
+import android.widget.Button as AndroidButton
+import android.widget.LinearLayout
+import android.widget.ScrollView
+import android.widget.TextView
+import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import java.io.PrintWriter
+import java.io.StringWriter
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -106,6 +121,14 @@ import com.evorace.bet.ui.squadColorForTeam
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        installCrashRecorder(applicationContext)
+
+        val lastCrash = getCrashPrefs(this).getString(KEY_LAST_CRASH_TRACE, null)
+        if (!lastCrash.isNullOrBlank()) {
+            setContentView(buildCrashReportView(lastCrash))
+            return
+        }
+
         enableEdgeToEdge(
             statusBarStyle = SystemBarStyle.dark(AndroidColor.TRANSPARENT),
             navigationBarStyle = SystemBarStyle.dark(AndroidColor.TRANSPARENT)
@@ -113,6 +136,128 @@ class MainActivity : ComponentActivity() {
         setContent {
             EvoRaceTacticalTheme {
                 EvoRaceNativeScreen()
+            }
+        }
+    }
+
+    private fun buildCrashReportView(trace: String): LinearLayout {
+        val density = resources.displayMetrics.density
+        fun dp(value: Int): Int = (value * density).toInt()
+
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(AndroidColor.parseColor("#0B0F19"))
+            fitsSystemWindows = true
+            setPadding(dp(16), dp(20), dp(16), dp(16))
+            layoutParams = ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+        }
+
+        val title = TextView(this).apply {
+            text = "Se detectó un cierre inesperado"
+            setTextColor(AndroidColor.parseColor("#FB7185"))
+            textSize = 18f
+            setTypeface(typeface, Typeface.BOLD)
+        }
+        root.addView(title)
+
+        val subtitle = TextView(this).apply {
+            text = "Copia este diagnóstico para corregirlo o pulsa Reintentar para abrir la app en 2D."
+            setTextColor(AndroidColor.parseColor("#94A3B8"))
+            textSize = 13f
+            setPadding(0, dp(6), 0, dp(12))
+        }
+        root.addView(subtitle)
+
+        val scroll = ScrollView(this).apply {
+            setBackgroundColor(AndroidColor.parseColor("#111827"))
+            setPadding(dp(12), dp(12), dp(12), dp(12))
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                0,
+                1f
+            )
+        }
+        val traceView = TextView(this).apply {
+            text = trace
+            setTextColor(AndroidColor.parseColor("#E2E8F0"))
+            textSize = 11f
+            typeface = Typeface.MONOSPACE
+            setTextIsSelectable(true)
+        }
+        scroll.addView(traceView)
+        root.addView(scroll)
+
+        val buttons = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.END
+            setPadding(0, dp(14), 0, 0)
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+        }
+
+        val copyBtn = AndroidButton(this).apply {
+            text = "Copiar error"
+            setOnClickListener {
+                val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                cm?.setPrimaryClip(ClipData.newPlainText("evorace_crash", trace))
+                Toast.makeText(this@MainActivity, "Error copiado", Toast.LENGTH_SHORT).show()
+            }
+        }
+        val retryBtn = AndroidButton(this).apply {
+            text = "Reintentar"
+            setOnClickListener {
+                getCrashPrefs(this@MainActivity).edit().remove(KEY_LAST_CRASH_TRACE).commit()
+                recreate()
+            }
+        }
+        buttons.addView(copyBtn)
+        buttons.addView(retryBtn)
+        root.addView(buttons)
+        return root
+    }
+
+    companion object {
+        private const val CRASH_PREFS_NAME = "evorace_crash_prefs"
+        private const val KEY_LAST_CRASH_TRACE = "last_crash_trace"
+        private const val MAX_TRACE_CHARS = 12_000
+
+        @Volatile
+        private var crashHandlerInstalled = false
+
+        private fun getCrashPrefs(context: Context) =
+            context.applicationContext.getSharedPreferences(CRASH_PREFS_NAME, Context.MODE_PRIVATE)
+
+        private fun installCrashRecorder(appContext: Context) {
+            if (crashHandlerInstalled) return
+            synchronized(this) {
+                if (crashHandlerInstalled) return
+                crashHandlerInstalled = true
+                val previous = Thread.getDefaultUncaughtExceptionHandler()
+                Thread.setDefaultUncaughtExceptionHandler { thread, throwable ->
+                    try {
+                        val sw = StringWriter()
+                        PrintWriter(sw).use { throwable.printStackTrace(it) }
+                        val header = buildString {
+                            append("Android API: ").append(Build.VERSION.SDK_INT)
+                            append(" (").append(Build.VERSION.RELEASE ?: "?").append(")\n")
+                            append("Dispositivo: ").append(Build.MANUFACTURER)
+                            append(" ").append(Build.MODEL).append("\n")
+                            append("Hilo: ").append(thread.name).append("\n\n")
+                        }
+                        val full = (header + sw.toString()).take(MAX_TRACE_CHARS)
+                        getCrashPrefs(appContext).edit()
+                            .putString(KEY_LAST_CRASH_TRACE, full)
+                            .commit()
+                    } catch (recordErr: Throwable) {
+                        Log.w("EvoRaceCrash", "Failed to persist crash trace", recordErr)
+                    }
+                    previous?.uncaughtException(thread, throwable)
+                }
             }
         }
     }
@@ -148,10 +293,19 @@ private fun EvoRaceNativeScreen(
     var showStatsSheet by remember { mutableStateOf(false) }
     var showAccountDialog by remember { mutableStateOf(false) }
     var dismissedFinishTimeMs by remember { mutableStateOf<Long?>(null) }
-    var viewMode by remember { mutableStateOf(ArenaViewMode.VIEW_3D) }
+    var viewMode by remember { mutableStateOf(ArenaViewMode.VIEW_2D) }
     var graphicsBackend by remember { mutableStateOf<String?>(null) }
     var vulkanUnavailable by remember { mutableStateOf(false) }
     var renderErrorToast by remember { mutableStateOf<String?>(null) }
+
+    LaunchedEffect(Unit) {
+        val prevPending = vm.configStore.getPending3dInit()
+        if (!prevPending.isNullOrBlank()) {
+            vm.configStore.mark3dBackendBlocked(prevPending)
+            vm.configStore.setPending3dInit(null)
+            renderErrorToast = "El intento 3D anterior ($prevPending) se cerró y quedó bloqueado. Abriendo en 2D."
+        }
+    }
 
     LaunchedEffect(toastMsg) {
         val msg = toastMsg ?: return@LaunchedEffect
