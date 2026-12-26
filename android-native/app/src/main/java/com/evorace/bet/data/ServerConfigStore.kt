@@ -74,12 +74,34 @@ class ServerConfigStore(context: Context) {
         prefs.edit().putString(KEY_GRAPHICS_QUALITY, quality.id).apply()
     }
 
+    fun getPending3dInit(): String? = prefs.getString(KEY_PENDING_3D_INIT, null)
+
+    fun setPending3dInit(backend: String?) {
+        val editor = prefs.edit()
+        if (backend.isNullOrBlank()) {
+            editor.remove(KEY_PENDING_3D_INIT)
+        } else {
+            editor.putString(KEY_PENDING_3D_INIT, backend)
+        }
+        // commit() writes synchronously so the marker survives a native SIGABRT crash
+        editor.commit()
+    }
+
+    fun is3dBackendBlocked(backend: String): Boolean =
+        prefs.getBoolean(KEY_BLOCKED_3D_PREFIX + backend, false)
+
+    fun mark3dBackendBlocked(backend: String) {
+        prefs.edit().putBoolean(KEY_BLOCKED_3D_PREFIX + backend, true).commit()
+    }
+
     companion object {
         private const val PREFS_NAME = "evorace_native_prefs"
         private const val KEY_CUSTOM_SERVER_URL = "custom_server_url"
         private const val KEY_GUEST_SESSION_ID = "guest_session_id"
         private const val KEY_GUEST_NICKNAME = "guest_nickname"
         private const val KEY_GRAPHICS_QUALITY = "graphics_quality"
+        private const val KEY_PENDING_3D_INIT = "pending_3d_init"
+        private const val KEY_BLOCKED_3D_PREFIX = "blocked_3d_"
 
         /**
          * Validates strictly that the URL uses http:// or https:// with a real host

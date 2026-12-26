@@ -424,6 +424,7 @@ private fun EvoRaceNativeScreen(
                         weather = roomState.weather,
                         viewMode = viewMode,
                         quality = graphicsQuality,
+                        configStore = vm.configStore,
                         onBackendResolved = { backend -> graphicsBackend = backend },
                         onRenderError = { err ->
                             vulkanUnavailable = true
@@ -463,18 +464,19 @@ private fun EvoRaceNativeScreen(
                             )
                         }
                     }
-                    if (viewMode != ArenaViewMode.VIEW_2D && !vulkanUnavailable && graphicsBackend != null) {
+                    val backendLabel = graphicsBackend
+                    if (viewMode != ArenaViewMode.VIEW_2D && !vulkanUnavailable && backendLabel != null) {
                         Surface(
                             color = Color(0xCC0B0F19),
                             shape = RoundedCornerShape(6.dp),
                             border = BorderStroke(
                                 1.dp,
-                                if (graphicsBackend == "VULKAN") TacticalEmerald else TacticalAmber
+                                if (backendLabel == "VULKAN") TacticalEmerald else TacticalAmber
                             )
                         ) {
                             Text(
-                                text = graphicsBackend!!,
-                                color = if (graphicsBackend == "VULKAN") TacticalEmerald else TacticalAmber,
+                                text = backendLabel,
+                                color = if (backendLabel == "VULKAN") TacticalEmerald else TacticalAmber,
                                 fontSize = 10.sp,
                                 fontWeight = FontWeight.Bold,
                                 fontFamily = FontFamily.Monospace,

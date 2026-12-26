@@ -1,6 +1,9 @@
 package com.evorace.bet.ui
 
 import android.content.Context
+import android.os.Handler
+import android.os.Looper
+import android.util.Log
 import android.view.Choreographer
 import android.view.MotionEvent
 import android.view.ScaleGestureDetector
@@ -20,6 +23,7 @@ import androidx.compose.ui.viewinterop.AndroidView
 import com.evorace.bet.data.ArenaLiveFrame
 import com.evorace.bet.data.ArenaMapInfo
 import com.evorace.bet.data.GraphicsQuality
+import com.evorace.bet.data.ServerConfigStore
 import com.evorace.bet.data.SquadMeta
 import com.google.android.filament.Box as FilamentBox
 import com.google.android.filament.Camera
@@ -79,6 +83,7 @@ fun ArenaVulkan3DView(
     weather: String,
     viewMode: ArenaViewMode,
     quality: GraphicsQuality,
+    configStore: ServerConfigStore? = null,
     onBackendResolved: (String) -> Unit,
     onRenderError: (String) -> Unit,
     modifier: Modifier = Modifier
@@ -90,6 +95,7 @@ fun ArenaVulkan3DView(
     val controller = remember {
         ArenaVulkanController(
             context = context,
+            configStore = configStore,
             onBackendResolved = { latestOnBackend(it) },
             onRenderError = { latestOnError(it) }
         )
@@ -239,6 +245,7 @@ private class DecalState(
 
 private class ArenaVulkanController(
     private val context: Context,
+    private val configStore: ServerConfigStore?,
     private val onBackendResolved: (String) -> Unit,
     private val onRenderError: (String) -> Unit
 ) : Choreographer.FrameCallback {
@@ -309,8 +316,13 @@ private class ArenaVulkanController(
     private var nextDecalSlot = 0
 
     private var initialized = false
+    private var initScheduled = false
+    private var firstFrameCommitted = false
     private var destroyed = false
     private var running = false
+    private var pendingSurface: Surface? = null
+    private var activeBackendTag: String? = null
+    private val mainHandler = Handler(Looper.getMainLooper())
     private var lastFrameNs = 0L
     private var elapsedAnimSec = 0f
     private var lastBuiltMapSignature = ""
@@ -407,20 +419,26 @@ private class ArenaVulkanController(
             true
         }
 
-        ensureInitialized()
-
         uiHelper = UiHelper(UiHelper.ContextErrorPolicy.DONT_CHECK).apply {
             renderCallback = object : UiHelper.RendererCallback {
                 override fun onNativeWindowChanged(surface: Surface) {
+                    pendingSurface = surface
                     val eng = engine ?: return
-                    swapChain?.let { eng.destroySwapChain(it) }
-                    swapChain = eng.createSwapChain(surface)
+                    if (!surface.isValid) return
+                    try {
+                        swapChain?.let { eng.destroySwapChain(it) }
+                        swapChain = eng.createSwapChain(surface)
+                    } catch (err: Throwable) {
+                        Log.w("EvoRace3D", "createSwapChain failed", err)
+                        failGracefully(err.localizedMessage ?: "Error al crear superficie 3D")
+                    }
                 }
 
                 override fun onDetachedFromSurface() {
+                    pendingSurface = null
                     val eng = engine ?: return
                     swapChain?.let {
-                        eng.destroySwapChain(it)
+                        runCatching { eng.destroySwapChain(it) }
                         swapChain = null
                     }
                 }
@@ -434,21 +452,91 @@ private class ArenaVulkanController(
             }
             attachTo(sv)
         }
+        scheduleInitialization()
         return sv
     }
 
-    private fun ensureInitialized() {
+    private fun scheduleInitialization() {
+        if (initScheduled || initialized || destroyed) return
+        initScheduled = true
+
+        // Detect if a previous launch died natively (SIGABRT) while initializing 3D
+        val store = configStore
+        if (store != null) {
+            val prevPending = store.getPending3dInit()
+            if (!prevPending.isNullOrBlank()) {
+                Log.w("EvoRace3D", "Previous launch crashed during 3D init ($prevPending); blocking backend")
+                store.mark3dBackendBlocked(prevPending)
+                store.setPending3dInit(null)
+            }
+            val vulkanBlocked = store.is3dBackendBlocked("vulkan")
+            val glBlocked = store.is3dBackendBlocked("gl")
+            if (vulkanBlocked && glBlocked) {
+                failGracefully("Motor 3D inestable en este dispositivo")
+                return
+            }
+        }
+
+        // Generate procedural PBR pixel buffers off the UI thread to prevent ANR on cold start
+        val useHighRes = quality != GraphicsQuality.MEDIUM
+        val worker = Thread(
+            {
+                val rawResult = runCatching { ArenaPbrTextures.generateRawAtlas(highRes = useHighRes) }
+                mainHandler.post {
+                    if (destroyed) return@post
+                    rawResult.onSuccess { raw ->
+                        ensureInitializedWithAtlas(raw)
+                    }.onFailure { err ->
+                        Log.w("EvoRace3D", "PBR atlas generation failed", err)
+                        failGracefully(err.localizedMessage ?: "Error al generar texturas PBR")
+                    }
+                }
+            },
+            "evorace-pbr-gen"
+        )
+        worker.isDaemon = true
+        worker.start()
+    }
+
+    private fun failGracefully(message: String) {
+        if (destroyed) return
+        running = false
+        choreographer.removeFrameCallback(this)
+        configStore?.setPending3dInit(null)
+        onRenderError(message)
+    }
+
+    private fun ensureInitializedWithAtlas(rawAtlas: RawPbrAtlas) {
         if (initialized || destroyed) return
+        val store = configStore
+        val vulkanBlocked = store?.is3dBackendBlocked("vulkan") == true
+        val glBlocked = store?.is3dBackendBlocked("gl") == true
         try {
             Filament.init()
-            val eng = try {
-                Engine.Builder()
-                    .backend(Engine.Backend.VULKAN)
-                    .build()
-            } catch (_: Throwable) {
-                Engine.Builder()
+            var eng: Engine? = null
+            if (!vulkanBlocked) {
+                store?.setPending3dInit("vulkan")
+                try {
+                    eng = Engine.Builder()
+                        .backend(Engine.Backend.VULKAN)
+                        .build()
+                    activeBackendTag = "vulkan"
+                } catch (vkErr: Throwable) {
+                    Log.w("EvoRace3D", "Vulkan init failed, trying OpenGL", vkErr)
+                    store?.mark3dBackendBlocked("vulkan")
+                }
+            }
+            if (eng == null && !glBlocked) {
+                store?.setPending3dInit("gl")
+                eng = Engine.Builder()
                     .backend(Engine.Backend.OPENGL)
                     .build()
+                activeBackendTag = "gl"
+            }
+            if (eng == null) {
+                store?.setPending3dInit(null)
+                failGracefully("No se pudo iniciar Vulkan ni OpenGL")
+                return
             }
             engine = eng
             val backendLabel = when (eng.backend) {
@@ -469,6 +557,7 @@ private class ArenaVulkanController(
                 this.scene = this@ArenaVulkanController.scene
                 isShadowingEnabled = true
                 antiAliasing = View.AntiAliasing.FXAA
+                viewport = Viewport(0, 0, viewWidth, viewHeight)
                 fogOptions = fogOptions.apply {
                     enabled = true
                     distance = 36f
@@ -519,12 +608,18 @@ private class ArenaVulkanController(
                 .build(eng)
             scene?.indirectLight = indirectLight
 
-            // Primary tactical overcast directional sun with CSM shadows
+            // Primary tactical overcast directional sun with CSM shadows matching current quality
             sunEntity = EntityManager.get().create()
+            val initialMapSize = when (quality) {
+                GraphicsQuality.MEDIUM -> 1024
+                GraphicsQuality.HIGH -> 2048
+                GraphicsQuality.ULTRA -> 4096
+            }
+            val initialCascades = if (quality == GraphicsQuality.MEDIUM) 2 else 3
             val sunShadow = LightManager.ShadowOptions().apply {
-                mapSize = 2048
-                shadowCascades = 3
-                screenSpaceContactShadows = true
+                mapSize = initialMapSize
+                shadowCascades = initialCascades
+                screenSpaceContactShadows = (quality != GraphicsQuality.MEDIUM)
                 constantBias = 0.0012f
                 normalBias = 0.9f
                 shadowFar = 95f
@@ -548,15 +643,23 @@ private class ArenaVulkanController(
                 .build(eng, rimEntity)
             scene?.addEntity(rimEntity)
 
-            textures = ArenaPbrTextures.build(eng, highRes = quality != GraphicsQuality.MEDIUM)
+            textures = ArenaPbrTextures.upload(eng, rawAtlas)
             meshes = ArenaMeshes3D.build(eng)
             buildMaterials(eng)
             buildDynamicPools(eng)
-            applyQualityProfile(quality, force = true)
+            applyQualityProfile(quality, force = true, rebuildSun = false)
+
+            val surf = pendingSurface
+            if (surf != null && surf.isValid && swapChain == null) {
+                swapChain = eng.createSwapChain(surf)
+            }
 
             initialized = true
         } catch (err: Throwable) {
-            onRenderError(err.localizedMessage ?: "No se pudo iniciar Vulkan/Filament")
+            Log.w("EvoRace3D", "Filament initialization failed", err)
+            activeBackendTag?.let { store?.mark3dBackendBlocked(it) }
+            store?.setPending3dInit(null)
+            failGracefully(err.localizedMessage ?: "No se pudo iniciar Vulkan/Filament")
         }
     }
 
@@ -618,10 +721,16 @@ private class ArenaVulkanController(
                 }
             """.trimIndent()
 
+            val targetApi = if (eng.backend == Engine.Backend.VULKAN) {
+                MaterialBuilder.TargetApi.VULKAN
+            } else {
+                MaterialBuilder.TargetApi.OPENGL
+            }
+
             val pbrPkg = MaterialBuilder()
                 .name("EvoTacticalPBR")
                 .platform(MaterialBuilder.Platform.MOBILE)
-                .targetApi(MaterialBuilder.TargetApi.ALL)
+                .targetApi(targetApi)
                 .shading(MaterialBuilder.Shading.LIT)
                 .blending(MaterialBuilder.BlendingMode.OPAQUE)
                 .require(MaterialBuilder.VertexAttribute.UV0)
@@ -647,7 +756,7 @@ private class ArenaVulkanController(
             val transPkg = MaterialBuilder()
                 .name("EvoTacticalGlass")
                 .platform(MaterialBuilder.Platform.MOBILE)
-                .targetApi(MaterialBuilder.TargetApi.ALL)
+                .targetApi(targetApi)
                 .shading(MaterialBuilder.Shading.LIT)
                 .blending(MaterialBuilder.BlendingMode.TRANSPARENT)
                 .doubleSided(true)
@@ -666,7 +775,7 @@ private class ArenaVulkanController(
             val unlitTexPkg = MaterialBuilder()
                 .name("EvoUnlitTextured")
                 .platform(MaterialBuilder.Platform.MOBILE)
-                .targetApi(MaterialBuilder.TargetApi.ALL)
+                .targetApi(targetApi)
                 .shading(MaterialBuilder.Shading.UNLIT)
                 .blending(MaterialBuilder.BlendingMode.TRANSPARENT)
                 .doubleSided(true)
@@ -685,7 +794,7 @@ private class ArenaVulkanController(
             val unlitSolidPkg = MaterialBuilder()
                 .name("EvoUnlitSolid")
                 .platform(MaterialBuilder.Platform.MOBILE)
-                .targetApi(MaterialBuilder.TargetApi.ALL)
+                .targetApi(targetApi)
                 .shading(MaterialBuilder.Shading.UNLIT)
                 .blending(MaterialBuilder.BlendingMode.TRANSPARENT)
                 .doubleSided(true)
@@ -707,14 +816,14 @@ private class ArenaVulkanController(
         }
     }
 
-    private fun applyQualityProfile(q: GraphicsQuality, force: Boolean = false) {
+    private fun applyQualityProfile(q: GraphicsQuality, force: Boolean = false, rebuildSun: Boolean = true) {
         if (!force && q == lastQualityApplied) return
         lastQualityApplied = q
         val eng = engine ?: return
         val v = view ?: return
 
         // Shadow resolution & cascades
-        if (sunEntity != 0) {
+        if (rebuildSun && sunEntity != 0) {
             val lm = eng.lightManager
             val li = lm.getInstance(sunEntity)
             runCatching {
@@ -1188,19 +1297,29 @@ private class ArenaVulkanController(
         val v = view ?: return
         if (!initialized) return
 
-        val map = arenaMap
-        val frame = liveFrame
-        if (map != null) {
-            rebuildMapGeometry(map)
-        }
-        applyQualityProfile(quality)
-        applyWeatherMood(weather)
-        updateSceneEntities(eng, map, frame, dt)
-        updateCamera(map, frame, dt)
+        try {
+            val map = arenaMap
+            val frame = liveFrame
+            if (map != null) {
+                rebuildMapGeometry(map)
+            }
+            applyQualityProfile(quality)
+            applyWeatherMood(weather)
+            updateSceneEntities(eng, map, frame, dt)
+            updateCamera(map, frame, dt)
 
-        if (r.beginFrame(sc, frameTimeNanos)) {
-            r.render(v)
-            r.endFrame()
+            if (r.beginFrame(sc, frameTimeNanos)) {
+                r.render(v)
+                r.endFrame()
+                if (!firstFrameCommitted) {
+                    firstFrameCommitted = true
+                    configStore?.setPending3dInit(null)
+                }
+            }
+        } catch (err: Throwable) {
+            Log.w("EvoRace3D", "Frame render failed", err)
+            activeBackendTag?.let { configStore?.mark3dBackendBlocked(it) }
+            failGracefully(err.localizedMessage ?: "Error en renderizado 3D")
         }
     }
 
@@ -2044,9 +2163,12 @@ private class ArenaVulkanController(
         if (destroyed) return
         destroyed = true
         running = false
+        pendingSurface = null
+        mainHandler.removeCallbacksAndMessages(null)
         choreographer.removeFrameCallback(this)
         uiHelper?.detach()
         uiHelper = null
+        configStore?.setPending3dInit(null)
 
         val eng = engine ?: return
         val sc = scene

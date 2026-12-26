@@ -28,6 +28,28 @@ data class PbrTextureSet(
     val orm: Texture
 )
 
+data class RawTextureData(
+    val size: Int,
+    val rgba: ByteArray,
+    val srgb: Boolean
+)
+
+data class RawPbrTextureSet(
+    val albedo: RawTextureData,
+    val normal: RawTextureData,
+    val orm: RawTextureData
+)
+
+data class RawPbrAtlas(
+    val asphalt: RawPbrTextureSet,
+    val concrete: RawPbrTextureSet,
+    val steel: RawPbrTextureSet,
+    val woodCrate: RawPbrTextureSet,
+    val kevlar: RawPbrTextureSet,
+    val scorchDecal: RawTextureData,
+    val muzzleStar: RawTextureData
+)
+
 class ArenaPbrTextures(
     val asphalt: PbrTextureSet,
     val concrete: PbrTextureSet,
@@ -48,20 +70,39 @@ class ArenaPbrTextures(
     }
 
     companion object {
-        fun build(eng: Engine, highRes: Boolean): ArenaPbrTextures {
+        fun generateRawAtlas(highRes: Boolean): RawPbrAtlas {
             val res = if (highRes) 512 else 256
-            return ArenaPbrTextures(
-                asphalt = generateAsphalt(eng, res),
-                concrete = generateConcrete(eng, res),
-                steel = generateSteelPlate(eng, res),
-                woodCrate = generateWoodCrate(eng, res),
-                kevlar = generateKevlar(eng, if (highRes) 256 else 128),
-                scorchDecal = generateScorchDecal(eng, 256),
-                muzzleStar = generateMuzzleStar(eng, 128)
+            return RawPbrAtlas(
+                asphalt = generateAsphaltRaw(res),
+                concrete = generateConcreteRaw(res),
+                steel = generateSteelPlateRaw(res),
+                woodCrate = generateWoodCrateRaw(res),
+                kevlar = generateKevlarRaw(if (highRes) 256 else 128),
+                scorchDecal = generateScorchDecalRaw(256),
+                muzzleStar = generateMuzzleStarRaw(128)
             )
         }
 
-        private fun generateAsphalt(eng: Engine, size: Int): PbrTextureSet {
+        fun upload(eng: Engine, raw: RawPbrAtlas): ArenaPbrTextures = ArenaPbrTextures(
+            asphalt = uploadSet(eng, raw.asphalt),
+            concrete = uploadSet(eng, raw.concrete),
+            steel = uploadSet(eng, raw.steel),
+            woodCrate = uploadSet(eng, raw.woodCrate),
+            kevlar = uploadSet(eng, raw.kevlar),
+            scorchDecal = uploadTexture(eng, raw.scorchDecal.size, raw.scorchDecal.rgba, raw.scorchDecal.srgb),
+            muzzleStar = uploadTexture(eng, raw.muzzleStar.size, raw.muzzleStar.rgba, raw.muzzleStar.srgb)
+        )
+
+        private fun uploadSet(eng: Engine, set: RawPbrTextureSet): PbrTextureSet = PbrTextureSet(
+            albedo = uploadTexture(eng, set.albedo.size, set.albedo.rgba, set.albedo.srgb),
+            normal = uploadTexture(eng, set.normal.size, set.normal.rgba, set.normal.srgb),
+            orm = uploadTexture(eng, set.orm.size, set.orm.rgba, set.orm.srgb)
+        )
+
+        fun build(eng: Engine, highRes: Boolean): ArenaPbrTextures =
+            upload(eng, generateRawAtlas(highRes))
+
+        private fun generateAsphaltRaw(size: Int): RawPbrTextureSet {
             val n = size * size
             val height = FloatArray(n)
             val albedo = ByteArray(n * 4)
@@ -120,14 +161,14 @@ class ArenaPbrTextures(
                 }
             }
             val normal = heightToNormal(height, size, 3.6f)
-            return PbrTextureSet(
-                albedo = uploadTexture(eng, size, albedo, srgb = true),
-                normal = uploadTexture(eng, size, normal, srgb = false),
-                orm = uploadTexture(eng, size, orm, srgb = false)
+            return RawPbrTextureSet(
+                albedo = RawTextureData(size, albedo, srgb = true),
+                normal = RawTextureData(size, normal, srgb = false),
+                orm = RawTextureData(size, orm, srgb = false)
             )
         }
 
-        private fun generateConcrete(eng: Engine, size: Int): PbrTextureSet {
+        private fun generateConcreteRaw(size: Int): RawPbrTextureSet {
             val n = size * size
             val height = FloatArray(n)
             val albedo = ByteArray(n * 4)
@@ -190,14 +231,14 @@ class ArenaPbrTextures(
                 }
             }
             val normal = heightToNormal(height, size, 4.2f)
-            return PbrTextureSet(
-                albedo = uploadTexture(eng, size, albedo, srgb = true),
-                normal = uploadTexture(eng, size, normal, srgb = false),
-                orm = uploadTexture(eng, size, orm, srgb = false)
+            return RawPbrTextureSet(
+                albedo = RawTextureData(size, albedo, srgb = true),
+                normal = RawTextureData(size, normal, srgb = false),
+                orm = RawTextureData(size, orm, srgb = false)
             )
         }
 
-        private fun generateSteelPlate(eng: Engine, size: Int): PbrTextureSet {
+        private fun generateSteelPlateRaw(size: Int): RawPbrTextureSet {
             val n = size * size
             val height = FloatArray(n)
             val albedo = ByteArray(n * 4)
@@ -257,14 +298,14 @@ class ArenaPbrTextures(
                 }
             }
             val normal = heightToNormal(height, size, 4.5f)
-            return PbrTextureSet(
-                albedo = uploadTexture(eng, size, albedo, srgb = true),
-                normal = uploadTexture(eng, size, normal, srgb = false),
-                orm = uploadTexture(eng, size, orm, srgb = false)
+            return RawPbrTextureSet(
+                albedo = RawTextureData(size, albedo, srgb = true),
+                normal = RawTextureData(size, normal, srgb = false),
+                orm = RawTextureData(size, orm, srgb = false)
             )
         }
 
-        private fun generateWoodCrate(eng: Engine, size: Int): PbrTextureSet {
+        private fun generateWoodCrateRaw(size: Int): RawPbrTextureSet {
             val n = size * size
             val height = FloatArray(n)
             val albedo = ByteArray(n * 4)
@@ -327,14 +368,14 @@ class ArenaPbrTextures(
                 }
             }
             val normal = heightToNormal(height, size, 4.0f)
-            return PbrTextureSet(
-                albedo = uploadTexture(eng, size, albedo, srgb = true),
-                normal = uploadTexture(eng, size, normal, srgb = false),
-                orm = uploadTexture(eng, size, orm, srgb = false)
+            return RawPbrTextureSet(
+                albedo = RawTextureData(size, albedo, srgb = true),
+                normal = RawTextureData(size, normal, srgb = false),
+                orm = RawTextureData(size, orm, srgb = false)
             )
         }
 
-        private fun generateKevlar(eng: Engine, size: Int): PbrTextureSet {
+        private fun generateKevlarRaw(size: Int): RawPbrTextureSet {
             val n = size * size
             val height = FloatArray(n)
             val albedo = ByteArray(n * 4)
@@ -376,14 +417,14 @@ class ArenaPbrTextures(
                 }
             }
             val normal = heightToNormal(height, size, 3.2f)
-            return PbrTextureSet(
-                albedo = uploadTexture(eng, size, albedo, srgb = true),
-                normal = uploadTexture(eng, size, normal, srgb = false),
-                orm = uploadTexture(eng, size, orm, srgb = false)
+            return RawPbrTextureSet(
+                albedo = RawTextureData(size, albedo, srgb = true),
+                normal = RawTextureData(size, normal, srgb = false),
+                orm = RawTextureData(size, orm, srgb = false)
             )
         }
 
-        private fun generateScorchDecal(eng: Engine, size: Int): Texture {
+        private fun generateScorchDecalRaw(size: Int): RawTextureData {
             val data = ByteArray(size * size * 4)
             for (y in 0 until size) {
                 for (x in 0 until size) {
@@ -406,10 +447,10 @@ class ArenaPbrTextures(
                     data[i + 3] = toByte(alpha)
                 }
             }
-            return uploadTexture(eng, size, data, srgb = true)
+            return RawTextureData(size, data, srgb = true)
         }
 
-        private fun generateMuzzleStar(eng: Engine, size: Int): Texture {
+        private fun generateMuzzleStarRaw(size: Int): RawTextureData {
             val data = ByteArray(size * size * 4)
             for (y in 0 until size) {
                 for (x in 0 until size) {
@@ -432,7 +473,7 @@ class ArenaPbrTextures(
                     data[i + 3] = toByte(a)
                 }
             }
-            return uploadTexture(eng, size, data, srgb = true)
+            return RawTextureData(size, data, srgb = true)
         }
 
         private fun heightToNormal(height: FloatArray, size: Int, strength: Float): ByteArray {
