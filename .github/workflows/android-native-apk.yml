@@ -37,21 +37,45 @@ jobs:
             ${{ runner.os }}-bun-
 
       - name: Install dependencies
+        id: install
         run: bun install --frozen-lockfile
 
       - name: Run unit tests
+        id: tests
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
         run: npm test
 
       - name: Type-check
+        id: typecheck
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
         run: npm run lint
 
       - name: Build web & server bundle
+        id: build
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
         run: npm run build
+
+      - name: Backend verification summary
+        if: ${{ !cancelled() }}
+        env:
+          OUTCOME_INSTALL: ${{ steps.install.outcome }}
+          OUTCOME_TESTS: ${{ steps.tests.outcome }}
+          OUTCOME_TYPECHECK: ${{ steps.typecheck.outcome }}
+          OUTCOME_BUILD: ${{ steps.build.outcome }}
+        run: |
+          {
+            echo "## Backend verification"
+            echo "| Check | Result |"
+            echo "| --- | --- |"
+            echo "| Install dependencies | \`${OUTCOME_INSTALL}\` |"
+            echo "| Unit tests (\`npm test\`) | \`${OUTCOME_TESTS}\` |"
+            echo "| Type-check (\`npm run lint\`) | \`${OUTCOME_TYPECHECK}\` |"
+            echo "| Web build (\`npm run build\`) | \`${OUTCOME_BUILD}\` |"
+          } >> "$GITHUB_STEP_SUMMARY"
 
   build-native-apk:
     name: Build 100% Native Kotlin APK
     runs-on: ubuntu-latest
-    needs: verify-backend
     permissions:
       contents: read
     env:
