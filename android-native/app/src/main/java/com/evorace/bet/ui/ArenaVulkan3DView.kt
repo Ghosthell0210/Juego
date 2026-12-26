@@ -461,7 +461,7 @@ private class ArenaVulkanController(
             renderer = eng.createRenderer().apply {
                 clearOptions = Renderer.ClearOptions().apply {
                     clear = true
-                    clearColor = floatArrayOf(0.032f, 0.044f, 0.062f, 1.0f)
+                    clearColor = doubleArrayOf(0.032, 0.044, 0.062, 1.0)
                 }
             }
             scene = eng.createScene()
@@ -733,7 +733,7 @@ private class ArenaVulkanController(
                     shadowFar = 95f
                 }
                 // Recreate sun light with updated shadow profile cleanly
-                scene?.removeEntity(sunEntity)
+                scene?.remove(sunEntity)
                 eng.destroyEntity(sunEntity)
                 EntityManager.get().destroy(sunEntity)
                 sunEntity = EntityManager.get().create()
@@ -1143,7 +1143,7 @@ private class ArenaVulkanController(
         if (wet) {
             r.clearOptions = Renderer.ClearOptions().apply {
                 clear = true
-                clearColor = floatArrayOf(0.024f, 0.036f, 0.056f, 1.0f)
+                clearColor = doubleArrayOf(0.024, 0.036, 0.056, 1.0)
             }
             v.fogOptions = v.fogOptions.apply {
                 enabled = true
@@ -1155,7 +1155,7 @@ private class ArenaVulkanController(
         } else {
             r.clearOptions = Renderer.ClearOptions().apply {
                 clear = true
-                clearColor = floatArrayOf(0.036f, 0.048f, 0.068f, 1.0f)
+                clearColor = doubleArrayOf(0.036, 0.048, 0.068, 1.0)
             }
             v.fogOptions = v.fogOptions.apply {
                 enabled = true
@@ -2034,7 +2034,7 @@ private class ArenaVulkanController(
     }
 
     private fun destroyEntity(eng: Engine, sc: Scene, entry: PooledMeshEntity) {
-        sc.removeEntity(entry.entity)
+        sc.remove(entry.entity)
         eng.destroyEntity(entry.entity)
         eng.destroyMaterialInstance(entry.matInstance)
         EntityManager.get().destroy(entry.entity)
@@ -2087,19 +2087,19 @@ private class ArenaVulkanController(
             clearEntityList(eng, sc, rainPool)
             clearEntityList(eng, sc, decalPool)
             dynamicLightEntities.forEach { le ->
-                sc.removeEntity(le)
+                sc.remove(le)
                 eng.destroyEntity(le)
                 EntityManager.get().destroy(le)
             }
             dynamicLightEntities.clear()
             if (sunEntity != 0) {
-                sc.removeEntity(sunEntity)
+                sc.remove(sunEntity)
                 eng.destroyEntity(sunEntity)
                 EntityManager.get().destroy(sunEntity)
                 sunEntity = 0
             }
             if (rimEntity != 0) {
-                sc.removeEntity(rimEntity)
+                sc.remove(rimEntity)
                 eng.destroyEntity(rimEntity)
                 EntityManager.get().destroy(rimEntity)
                 rimEntity = 0
