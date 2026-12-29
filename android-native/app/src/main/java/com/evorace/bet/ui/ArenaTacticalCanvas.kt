@@ -49,6 +49,8 @@ import com.evorace.bet.data.ArenaMapInfo
 import com.evorace.bet.data.ArenaObstacle
 import com.evorace.bet.data.SoldierSnap
 import com.evorace.bet.data.SquadMeta
+import com.evorace.bet.data.AiTelemetryOverlay
+import com.evorace.bet.data.MatchObjectiveState
 import com.evorace.bet.data.roleShortEs
 import com.evorace.bet.data.weaponClassEs
 import kotlin.math.PI
@@ -94,7 +96,10 @@ fun ArenaTacticalCanvas(
     focusedSoldierId: Int,
     weather: String,
     onSelectSoldier: (Int) -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    objectives: MatchObjectiveState? = null,
+    aiOverlay: AiTelemetryOverlay? = null,
+    showAiOverlay: Boolean = false
 ) {
     var zoom by remember { mutableFloatStateOf(1f) }
     var panX by remember { mutableFloatStateOf(0f) }
@@ -299,6 +304,30 @@ fun ArenaTacticalCanvas(
                 gy += gridStep
             }
 
+            // Optional AI influence heatmap overlay (quantized 20x13)
+            if (showAiOverlay && aiOverlay != null && aiOverlay.heat.isNotEmpty() && aiOverlay.cols > 0 && aiOverlay.rows > 0) {
+                val cellW = mapW / aiOverlay.cols.toFloat()
+                val cellH = mapH / aiOverlay.rows.toFloat()
+                for (r in 0 until aiOverlay.rows) {
+                    for (c in 0 until aiOverlay.cols) {
+                        val idx = r * aiOverlay.cols + c
+                        val v = aiOverlay.heat.getOrElse(idx) { 0 }
+                        if (v < 8) continue
+                        val alpha = (v / 100f * 0.44f).coerceIn(0.05f, 0.44f)
+                        val heatColor = when {
+                            v >= 70 -> Color(0xFFF43F5E).copy(alpha = alpha)
+                            v >= 35 -> Color(0xFFF59E0B).copy(alpha = alpha)
+                            else -> Color(0xFF06B6D4).copy(alpha = alpha)
+                        }
+                        drawRect(
+                            color = heatColor,
+                            topLeft = Offset(sx(c * cellW), sy(r * cellH)),
+                            size = Size(cellW * scale, cellH * scale)
+                        )
+                    }
+                }
+            }
+
             // Elevation zones
             arenaMap?.elevationZones?.forEach { ez ->
                 val fill = when {
@@ -397,6 +426,99 @@ fun ArenaTacticalCanvas(
                     center = Offset(centerX, centerY),
                     style = Stroke(width = 2.2f, pathEffect = zoneDash)
                 )
+            }
+
+            // Domination capture zones & Demolition bomb sites/beacon
+            val objState = objectives ?: liveFrame.objectives
+            val squadColorLookup = squadsMeta.associate { it.index to parseSquadColor(it.colorHex, squadColorForTeam(it.index)) }
+            if (objState != null) {
+                objState.zones.forEach { z ->
+                    val zx = sx(z.x)
+                    val zy = sy(z.y)
+                    val zr = (z.radius * scale).coerceAtLeast(10f)
+                    val ownerColor = when {
+                        z.ownerTeam >= 0 -> squadColorLookup[z.ownerTeam] ?: squadColorForTeam(z.ownerTeam)
+                        z.capturingTeam >= 0 -> squadColorLookup[z.capturingTeam] ?: squadColorForTeam(z.capturingTeam)
+                        else -> Color(0xFF64748B)
+                    }
+                    drawCircle(color = ownerColor.copy(alpha = 0.14f), radius = zr, center = Offset(zx, zy))
+                    drawCircle(
+                        color = if (z.contested) Color(0xFFF59E0B) else ownerColor.copy(alpha = 0.75f),
+                        radius = zr,
+                        center = Offset(zx, zy),
+                        style = Stroke(
+                            width = if (z.contested) 2.6f else 1.8f,
+                            pathEffect = if (z.contested) zoneDash else null
+                        )
+                    )
+                    if (z.progress > 1f) {
+                        val sweep = (z.progress / 100f).coerceIn(0f, 1f) * 360f
+                        drawArc(
+                            color = ownerColor,
+                            startAngle = -90f,
+                            sweepAngle = sweep,
+                            useCenter = false,
+                            topLeft = Offset(zx - zr * 0.88f, zy - zr * 0.88f),
+                            size = Size(zr * 1.76f, zr * 1.76f),
+                            style = Stroke(width = 3.2f, cap = StrokeCap.Round)
+                        )
+                    }
+                    drawIntoCanvas { canvas ->
+                        labelPaint.textSize = (18f * (scale / baseScale).coerceIn(0.8f, 1.4f))
+                        canvas.nativeCanvas.drawText(z.label, zx, zy + labelPaint.textSize * 0.35f, labelPaint)
+                    }
+                }
+                objState.bomb?.let { b ->
+                    b.sites.forEach { site ->
+                        val bx = sx(site.x)
+                        val by = sy(site.y)
+                        val br = (site.radius * scale).coerceAtLeast(10f)
+                        drawCircle(color = Color(0x1EF59E0B), radius = br, center = Offset(bx, by))
+                        drawCircle(
+                            color = Color(0xAAF59E0B),
+                            radius = br,
+                            center = Offset(bx, by),
+                            style = Stroke(width = 1.8f, pathEffect = roofDash)
+                        )
+                        drawIntoCanvas { canvas ->
+                            labelPaint.textSize = (16f * (scale / baseScale).coerceIn(0.8f, 1.3f))
+                            canvas.nativeCanvas.drawText("SITE ${site.label}", bx, by + labelPaint.textSize * 0.35f, labelPaint)
+                        }
+                    }
+                    val px = sx(b.x)
+                    val py = sy(b.y)
+                    val beaconColor = when (b.phase) {
+                        "planted" -> Color(0xFFF43F5E)
+                        "defused" -> Color(0xFF10B981)
+                        else -> Color(0xFFF59E0B)
+                    }
+                    drawCircle(color = beaconColor, radius = (8f * scale).coerceIn(5f, 12f), center = Offset(px, py))
+                    if (b.phase == "planted") {
+                        val timerFrac = (b.timer / b.maxTimer.coerceAtLeast(1f)).coerceIn(0f, 1f)
+                        val rr = (22f * scale).coerceIn(14f, 34f)
+                        drawArc(
+                            color = Color(0xFFF43F5E),
+                            startAngle = -90f,
+                            sweepAngle = timerFrac * 360f,
+                            useCenter = false,
+                            topLeft = Offset(px - rr, py - rr),
+                            size = Size(rr * 2f, rr * 2f),
+                            style = Stroke(width = 3f)
+                        )
+                        if (b.defuseProgress > 0.01f) {
+                            val dr = rr + 5f
+                            drawArc(
+                                color = Color(0xFF22D3EE),
+                                startAngle = -90f,
+                                sweepAngle = b.defuseProgress.coerceIn(0f, 1f) * 360f,
+                                useCenter = false,
+                                topLeft = Offset(px - dr, py - dr),
+                                size = Size(dr * 2f, dr * 2f),
+                                style = Stroke(width = 3f)
+                            )
+                        }
+                    }
+                }
             }
 
             // Airstrike & mortar lanes (HE, Humo, Napalm)
@@ -532,6 +654,26 @@ fun ArenaTacticalCanvas(
                     scale = scale,
                     labelPaint = labelPaint
                 )
+            }
+
+            // Optional squad blackboard target vectors
+            if (showAiOverlay && aiOverlay != null) {
+                val soldierById = liveFrame.soldiers.associateBy { it.id }
+                aiOverlay.blackboards.forEach { bb ->
+                    val target = soldierById[bb.focusTargetId] ?: return@forEach
+                    if (!target.alive) return@forEach
+                    val tc = squadColors[bb.team] ?: squadColorForTeam(bb.team)
+                    val tx = sx(target.x)
+                    val ty = sy(target.y)
+                    val sup = soldierById[bb.suppressorId]
+                    if (sup != null && sup.alive) {
+                        drawLine(tc.copy(alpha = 0.55f), Offset(sx(sup.x), sy(sup.y)), Offset(tx, ty), strokeWidth = 1.6f, pathEffect = roofDash)
+                    }
+                    val flk = soldierById[bb.flankerId]
+                    if (flk != null && flk.alive) {
+                        drawLine(Color(0xFFFDE047).copy(alpha = 0.55f), Offset(sx(flk.x), sy(flk.y)), Offset(tx, ty), strokeWidth = 1.6f, pathEffect = zoneDash)
+                    }
+                }
             }
 
             // Drones (recon, hunter, kamikaze, swarm)

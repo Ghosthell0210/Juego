@@ -117,7 +117,17 @@ data class RoomUiState(
     val trainingActive: Boolean = false,
     val trainingCompletedRounds: Int = 0,
     val trainingTargetRounds: Int = 0,
-    val arenaFitnessHistory: List<FitnessHistoryPoint> = emptyList()
+    val arenaFitnessHistory: List<FitnessHistoryPoint> = emptyList(),
+    val matchMode: String = "elimination",
+    val objectives: MatchObjectiveState? = null,
+    val tournament: TournamentBracket? = null,
+    val liveOdds: LiveOddsSnapshot? = null,
+    val sideBets: List<SideBetSummary> = emptyList(),
+    val squadProfiles: List<SquadCustomProfile> = emptyList(),
+    val duelConfig: DuelConfig? = null,
+    val lastDuelResult: DuelResultPayload? = null,
+    val generationVault: List<GenerationSnapshotSummary> = emptyList(),
+    val aiOverlaySubscribers: Int = 0
 )
 
 data class FitnessHistoryPoint(
@@ -335,7 +345,8 @@ data class ArenaLiveFrame(
     val events: List<ArenaEventSnap> = emptyList(),
     val zoneRadius: Float = 960f,
     val elapsedMs: Long = 0L,
-    val generation: Int = 1
+    val generation: Int = 1,
+    val objectives: MatchObjectiveState? = null
 )
 
 sealed interface ConnectionStatus {
@@ -451,3 +462,264 @@ fun weaponLabelEs(weaponId: String): String = when (weaponId.lowercase()) {
     "m32" -> "M32 40mm"
     else -> weaponId.uppercase()
 }
+
+// ===== v2 Expansion: Game Modes, Live Odds, Side Bets, Progression, Duels, AI Overlay, Squad Profiles =====
+
+data class CaptureZoneSnapshot(
+    val id: Int,
+    val label: String,
+    val x: Float,
+    val y: Float,
+    val radius: Float,
+    val ownerTeam: Int,
+    val progress: Float,
+    val capturingTeam: Int,
+    val contested: Boolean
+)
+
+data class BombSiteDef(
+    val label: String,
+    val x: Float,
+    val y: Float,
+    val radius: Float
+)
+
+data class BombObjectiveSnapshot(
+    val phase: String,
+    val attackerTeam: Int,
+    val defenderTeam: Int,
+    val carrierId: Int,
+    val x: Float,
+    val y: Float,
+    val siteLabel: String,
+    val timer: Float,
+    val maxTimer: Float,
+    val defuseProgress: Float,
+    val sites: List<BombSiteDef>
+)
+
+data class MatchObjectiveState(
+    val mode: String,
+    val targetScore: Int,
+    val teamScores: List<Int>,
+    val zones: List<CaptureZoneSnapshot>,
+    val bomb: BombObjectiveSnapshot?,
+    val firstBloodTeam: Int,
+    val firstBloodSoldierId: Int
+)
+
+data class TournamentMatch(
+    val matchId: String,
+    val round: Int,
+    val slot: Int,
+    val teamA: Int,
+    val teamB: Int,
+    val winnerTeam: Int,
+    val status: String
+)
+
+data class TournamentBracket(
+    val active: Boolean,
+    val totalTeams: Int,
+    val currentRound: Int,
+    val activeMatchId: String?,
+    val championTeam: Int,
+    val matches: List<TournamentMatch>
+)
+
+data class SideBetSummary(
+    val betId: String,
+    val clientId: String,
+    val displayName: String,
+    val market: String,
+    val selection: String,
+    val selectionLabel: String,
+    val amount: Int,
+    val odds: Double,
+    val status: String,
+    val payout: Int
+)
+
+data class TeamLiveOdds(
+    val team: Int,
+    val probability: Double,
+    val odds: Double,
+    val trend: String
+)
+
+data class LiveOddsSnapshot(
+    val locked: Boolean,
+    val lockReason: String?,
+    val teams: List<TeamLiveOdds>,
+    val firstBloodOpen: Boolean,
+    val weaponClassOdds: Map<String, Double>,
+    val updatedAt: Long
+)
+
+data class MissionProgress(
+    val id: String,
+    val title: String,
+    val description: String,
+    val progress: Int,
+    val target: Int,
+    val rewardCredits: Int,
+    val status: String
+)
+
+data class AchievementState(
+    val id: String,
+    val title: String,
+    val description: String,
+    val progress: Int,
+    val target: Int,
+    val rewardCredits: Int,
+    val unlocked: Boolean,
+    val claimed: Boolean
+)
+
+data class ProgressionSnapshot(
+    val dayKey: String,
+    val missions: List<MissionProgress>,
+    val achievements: List<AchievementState>
+)
+
+data class GenerationSnapshotSummary(
+    val id: String,
+    val label: String,
+    val generation: Int,
+    val bestFitness: Double,
+    val avgFitness: Double,
+    val mutationRate: Double,
+    val savedAt: String,
+    val source: String
+)
+
+data class DuelConfig(
+    val active: Boolean,
+    val snapshotAId: String,
+    val snapshotALabel: String,
+    val snapshotBId: String,
+    val snapshotBLabel: String
+)
+
+data class DuelTeamStats(
+    val team: Int,
+    val label: String,
+    val kills: Int,
+    val damage: Int,
+    val survivors: Int,
+    val fitnessAvg: Double
+)
+
+data class DuelResultPayload(
+    val snapshotAId: String,
+    val snapshotALabel: String,
+    val snapshotBId: String,
+    val snapshotBLabel: String,
+    val winnerSide: String,
+    val durationMs: Long,
+    val statsA: DuelTeamStats,
+    val statsB: DuelTeamStats,
+    val finishedAt: String
+)
+
+data class AiBlackboardEntry(
+    val team: Int,
+    val focusTargetId: Int,
+    val suppressorId: Int,
+    val flankerId: Int,
+    val breacherId: Int,
+    val breachDoorId: Int,
+    val woundedAllyId: Int,
+    val downedAllyId: Int,
+    val hasRecon: Boolean,
+    val contactCount: Int
+)
+
+data class AiTelemetryOverlay(
+    val cols: Int,
+    val rows: Int,
+    val heat: List<Int>,
+    val blackboards: List<AiBlackboardEntry>,
+    val updatedAt: Long
+)
+
+data class SquadColorOption(
+    val id: String,
+    val label: String,
+    val colorHex: String,
+    val accentHex: String
+)
+
+data class SquadSlotLoadout(
+    val weaponId: String? = null,
+    val ammoType: String? = null
+)
+
+data class SquadCustomProfile(
+    val index: Int,
+    val name: String? = null,
+    val colorHex: String? = null,
+    val accentHex: String? = null,
+    val slots: List<SquadSlotLoadout> = emptyList()
+)
+
+val SQUAD_COLOR_PALETTE = listOf(
+    SquadColorOption("cyan", "Cian", "#06B6D4", "#67E8F9"),
+    SquadColorOption("amber", "Ámbar", "#F59E0B", "#FDE68A"),
+    SquadColorOption("crimson", "Carmesí", "#F43F5E", "#FDA4AF"),
+    SquadColorOption("emerald", "Esmeralda", "#10B981", "#6EE7B7"),
+    SquadColorOption("cobalt", "Cobalto", "#3B82F6", "#93C5FD"),
+    SquadColorOption("orange", "Naranja", "#FB923C", "#FDBA74"),
+    SquadColorOption("lime", "Lima", "#84CC16", "#D9F99D"),
+    SquadColorOption("gold", "Oro", "#EAB308", "#FEF08A")
+)
+
+val MATCH_MODE_OPTIONS = listOf(
+    "elimination" to "Eliminación",
+    "domination" to "Dominación",
+    "demolition" to "Demolición",
+    "tournament" to "Torneo"
+)
+
+fun matchModeLabelEs(mode: String): String = when (mode) {
+    "domination" -> "Dominación"
+    "demolition" -> "Demolición"
+    "tournament" -> "Torneo"
+    else -> "Eliminación"
+}
+
+fun matchModeShortEs(mode: String): String = when (mode) {
+    "domination" -> "DOM"
+    "demolition" -> "DEMO"
+    "tournament" -> "TORN"
+    else -> "ELIM"
+}
+
+fun weaponClassDisplayEs(cls: String): String = when (cls) {
+    "carbine" -> "Carabina"
+    "rifle" -> "Fusil"
+    "battle_rifle" -> "F. Batalla"
+    "smg" -> "Subfusil"
+    "shotgun" -> "Escopeta"
+    "dmr" -> "DMR"
+    "sniper" -> "Francotirador"
+    "lmg" -> "Ametralladora"
+    "pistol" -> "Pistola"
+    "launcher" -> "Lanzagranadas"
+    else -> cls
+}
+
+val ALL_WEAPON_IDS = listOf(
+    "mk18", "m4a1", "hk416", "g36c", "scar_h", "fal", "ak103", "famas",
+    "m249", "pkm", "mk14", "sr25", "vss", "m24", "awm", "barrett",
+    "m870", "saiga12", "aa12", "mpx", "p90", "mp5", "vector", "ump45",
+    "mp7", "usp45", "deagle", "m32"
+)
+
+val AMMO_TYPE_OPTIONS = listOf(
+    "fmj" to "FMJ",
+    "ap" to "AP",
+    "jhp" to "JHP"
+)
+

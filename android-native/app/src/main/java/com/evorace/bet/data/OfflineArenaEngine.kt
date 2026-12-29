@@ -40,6 +40,16 @@ class OfflineArenaEngine(context: Context) {
     private var betAmount: Int = 0
     private var lastFinish: RaceFinishInfo? = null
     private var reinforcedTeams = mutableSetOf<Int>()
+    private var matchMode: String = "elimination"
+    private var squadProfiles: MutableMap<Int, SquadCustomProfile> = mutableMapOf()
+    private var tournament: TournamentBracket? = null
+    private var objectives: MatchObjectiveState? = null
+    private var dominationScoreAccum: FloatArray = FloatArray(6)
+    private var firstBloodTeam: Int = -1
+    private var firstBloodSoldierId: Int = -1
+    private var prevLiveProbs: DoubleArray = DoubleArray(6) { 0.33 }
+    private var liveOddsSnapshot: LiveOddsSnapshot? = null
+    private var liveOddsTickCounter: Int = 0
 
     private val mapW = 1600f
     private val mapH = 1000f
@@ -313,6 +323,228 @@ class OfflineArenaEngine(context: Context) {
     fun toggleWeather() {
         weather = if (weather == "dry") "wet" else "dry"
         prefs.edit().putString("weather", weather).apply()
+    }
+
+    fun getMatchMode(): String = matchMode
+
+    fun setMatchMode(mode: String) {
+        val next = when (mode) {
+            "domination", "demolition", "tournament" -> mode
+            else -> "elimination"
+        }
+        if (next == matchMode) return
+        matchMode = next
+        if (next == "demolition" && teamCount != 2) {
+            teamCount = 2
+            prefs.edit().putInt("team_count", teamCount).apply()
+        }
+        tournament = if (next == "tournament") buildOfflineTournament(teamCount) else null
+        resetRound(keepLobby = phase == "LOBBY")
+    }
+
+    fun updateSquadProfile(profile: SquadCustomProfile) {
+        val safeIdx = profile.index.coerceIn(0, 5)
+        val cleanName = profile.name?.replace(Regex("[^\\w\\sáéíóúñÁÉÍÓÚÑ-]"), "")?.trim()?.take(18)
+        val pal = SQUAD_COLOR_PALETTE.find { it.colorHex.equals(profile.colorHex, ignoreCase = true) }
+        val cleanSlots = profile.slots.take(5).map { slot ->
+            SquadSlotLoadout(
+                weaponId = slot.weaponId?.takeIf { WEAPON_SPECS_OFFLINE.containsKey(it) },
+                ammoType = slot.ammoType?.takeIf { it == "fmj" || it == "ap" || it == "jhp" }
+            )
+        }
+        squadProfiles[safeIdx] = SquadCustomProfile(
+            index = safeIdx,
+            name = cleanName?.takeIf { it.isNotEmpty() },
+            colorHex = pal?.colorHex,
+            accentHex = pal?.accentHex,
+            slots = cleanSlots
+        )
+        if (phase == "LOBBY") {
+            resetRound(keepLobby = true)
+        }
+    }
+
+    fun resetSquadProfiles() {
+        squadProfiles.clear()
+        if (phase == "LOBBY") {
+            resetRound(keepLobby = true)
+        }
+    }
+
+    private fun getEffectiveSquadsMeta(): List<SquadMeta> {
+        val activeTeams = if (matchMode == "tournament" && tournament != null) 2 else teamCount
+        val base = squadsForTeamCount(activeTeams)
+        return base.map { sq ->
+            val p = squadProfiles[sq.index]
+            if (p == null) sq
+            else sq.copy(
+                name = p.name ?: sq.name,
+                colorHex = p.colorHex ?: sq.colorHex,
+                accentHex = p.accentHex ?: sq.accentHex
+            )
+        }
+    }
+
+    private fun buildOfflineTournament(teams: Int): TournamentBracket {
+        val count = clampTeamCount(teams)
+        val slots = MutableList(1) { 1 }.let {
+            var size = 2
+            while (size < count) size *= 2
+            size
+        }
+        val seedList = (0 until slots).map { if (it < count) it else -1 }
+        val matches = mutableListOf<TournamentMatch>()
+        var round = 1
+        var roundCount = slots / 2
+        for (i in 0 until roundCount) {
+            val a = seedList[i * 2]
+            val b = seedList[i * 2 + 1]
+            val isBye = a == -1 || b == -1
+            matches += TournamentMatch(
+                matchId = "r${round}_m${i + 1}",
+                round = round,
+                slot = i,
+                teamA = a,
+                teamB = b,
+                winnerTeam = if (isBye) max(a, b) else -1,
+                status = if (isBye) "bye" else "pending"
+            )
+        }
+        while (roundCount > 1) {
+            round += 1
+            roundCount /= 2
+            for (i in 0 until roundCount) {
+                matches += TournamentMatch(
+                    matchId = "r${round}_m${i + 1}",
+                    round = round,
+                    slot = i,
+                    teamA = -1,
+                    teamB = -1,
+                    winnerTeam = -1,
+                    status = "pending"
+                )
+            }
+        }
+        val bracket = TournamentBracket(
+            active = true,
+            totalTeams = count,
+            currentRound = 1,
+            activeMatchId = null,
+            championTeam = -1,
+            matches = matches
+        )
+        return resolveOfflineTournamentNext(bracket)
+    }
+
+    private fun resolveOfflineTournamentNext(bracket: TournamentBracket): TournamentBracket {
+        val list = bracket.matches.toMutableList()
+        // Propagate done/bye winners forward
+        val maxRound = list.maxOfOrNull { it.round } ?: 1
+        for (r in 1 until maxRound) {
+            val rMatches = list.filter { it.round == r }.sortedBy { it.slot }
+            rMatches.forEach { m ->
+                if (m.status == "done" || m.status == "bye") {
+                    val nextSlot = m.slot / 2
+                    val nextIdx = list.indexOfFirst { it.round == r + 1 && it.slot == nextSlot }
+                    if (nextIdx >= 0) {
+                        val nextM = list[nextIdx]
+                        list[nextIdx] = if (m.slot % 2 == 0) nextM.copy(teamA = m.winnerTeam) else nextM.copy(teamB = m.winnerTeam)
+                    }
+                }
+            }
+        }
+        val nextActiveIdx = list.indexOfFirst { it.status == "pending" && it.teamA >= 0 && it.teamB >= 0 }
+        if (nextActiveIdx >= 0) {
+            val m = list[nextActiveIdx]
+            list[nextActiveIdx] = m.copy(status = "active")
+            return bracket.copy(active = true, currentRound = m.round, activeMatchId = m.matchId, matches = list)
+        }
+        val finalMatch = list.maxByOrNull { it.round }
+        val champ = finalMatch?.winnerTeam ?: -1
+        return bracket.copy(active = champ < 0, currentRound = maxRound, activeMatchId = null, championTeam = champ, matches = list)
+    }
+
+    private fun buildInitialOfflineObjectives(activeTeams: Int): MatchObjectiveState {
+        return when (matchMode) {
+            "domination" -> MatchObjectiveState(
+                mode = "domination",
+                targetScore = 100,
+                teamScores = List(activeTeams) { 0 },
+                zones = listOf(
+                    CaptureZoneSnapshot(0, "A", mapW * 0.25f, mapH * 0.50f, 76f, -1, 0f, -1, false),
+                    CaptureZoneSnapshot(1, "B", mapW * 0.50f, mapH * 0.50f, 82f, -1, 0f, -1, false),
+                    CaptureZoneSnapshot(2, "C", mapW * 0.75f, mapH * 0.50f, 76f, -1, 0f, -1, false)
+                ),
+                bomb = null,
+                firstBloodTeam = -1,
+                firstBloodSoldierId = -1
+            )
+            "demolition" -> MatchObjectiveState(
+                mode = "demolition",
+                targetScore = 1,
+                teamScores = List(activeTeams) { 0 },
+                zones = emptyList(),
+                bomb = BombObjectiveSnapshot(
+                    phase = "idle",
+                    attackerTeam = 0,
+                    defenderTeam = 1,
+                    carrierId = -1,
+                    x = mapW * 0.22f,
+                    y = mapH * 0.50f,
+                    siteLabel = "",
+                    timer = 0f,
+                    maxTimer = 18f,
+                    defuseProgress = 0f,
+                    sites = listOf(
+                        BombSiteDef("A", mapW * 0.72f, mapH * 0.28f, 62f),
+                        BombSiteDef("B", mapW * 0.72f, mapH * 0.72f, 62f)
+                    )
+                ),
+                firstBloodTeam = -1,
+                firstBloodSoldierId = -1
+            )
+            else -> MatchObjectiveState(
+                mode = matchMode,
+                targetScore = 0,
+                teamScores = List(activeTeams) { 0 },
+                zones = emptyList(),
+                bomb = null,
+                firstBloodTeam = -1,
+                firstBloodSoldierId = -1
+            )
+        }
+    }
+
+    fun getAiTelemetryOverlay(): AiTelemetryOverlay {
+        val cols = 20
+        val rows = 13
+        val heat = MutableList(cols * rows) { 0 }
+        val maxVal = influenceHeat.maxOrNull()?.coerceAtLeast(1f) ?: 1f
+        for (r in 0 until rows) {
+            for (c in 0 until cols) {
+                val srcC = ((c + 0.5f) / cols * navCols).toInt().coerceIn(0, navCols - 1)
+                val srcR = ((r + 0.5f) / rows * navRows).toInt().coerceIn(0, navRows - 1)
+                val v = (influenceHeat[srcR * navCols + srcC] / maxVal * 100f).toInt().coerceIn(0, 100)
+                heat[r * cols + c] = v
+            }
+        }
+        val activeTeams = if (matchMode == "tournament") 2 else teamCount
+        val bbs = (0 until activeTeams).map { t ->
+            val bb = squadBlackboards[t]
+            AiBlackboardEntry(
+                team = t,
+                focusTargetId = bb.focusTarget?.id ?: -1,
+                suppressorId = bb.suppressorId,
+                flankerId = bb.flankerId,
+                breacherId = bb.breacherId,
+                breachDoorId = bb.breachDoorId,
+                woundedAllyId = bb.woundedAlly?.id ?: -1,
+                downedAllyId = -1,
+                hasRecon = drones.any { it.team == t && it.kind == "recon" },
+                contactCount = bb.contacts.size
+            )
+        }
+        return AiTelemetryOverlay(cols, rows, heat, bbs, System.currentTimeMillis())
     }
 
     fun placeBet(teamIdx: Int, amount: Int): String? {
@@ -612,20 +844,39 @@ class OfflineArenaEngine(context: Context) {
         influenceHeat.fill(0f)
         events.clear()
         reinforcedTeams.clear()
+        dominationScoreAccum.fill(0f)
+        firstBloodTeam = -1
+        firstBloodSoldierId = -1
         elapsedSec = 0f
         zoneRadius = 960f
         lastFinish = null
+        liveOddsTickCounter = 0
+        if (matchMode == "tournament" && (tournament == null || tournament?.championTeam ?: -1 >= 0)) {
+            tournament = buildOfflineTournament(teamCount)
+        }
+        val activeTeams = when {
+            matchMode == "demolition" -> 2
+            matchMode == "tournament" -> 2
+            else -> teamCount
+        }
+        objectives = buildInitialOfflineObjectives(activeTeams)
         phase = if (keepLobby) "LOBBY" else "RACING"
 
-        val teamSpawns = buildBalancedSpawns(teamCount)
-        for (team in 0 until teamCount) {
+        val teamSpawns = buildBalancedSpawns(activeTeams)
+        for (team in 0 until activeTeams) {
             val slotPositions = teamSpawns[team]
+            val profile = squadProfiles[team]
             for (slot in 0 until 5) {
                 val id = team * 5 + slot
                 val (sx, sy) = slotPositions[slot]
                 val role = ROLE_PATTERN[slot]
                 val pool = ROLE_WEAPONS_OFFLINE[role] ?: listOf("m4a1")
-                val chosenWeaponId = pool[rng.nextInt(pool.size)]
+                val overrideWeapon = profile?.slots?.getOrNull(slot)?.weaponId
+                val chosenWeaponId = if (overrideWeapon != null && WEAPON_SPECS_OFFLINE.containsKey(overrideWeapon)) {
+                    overrideWeapon
+                } else {
+                    pool[rng.nextInt(pool.size)]
+                }
                 val spec = WEAPON_SPECS_OFFLINE[chosenWeaponId] ?: WEAPON_SPECS_OFFLINE["m4a1"]!!
                 val optic = when (spec.wClass) {
                     "sniper", "dmr" -> "scope"
@@ -676,7 +927,12 @@ class OfflineArenaEngine(context: Context) {
         for (fz in fireZones) {
             stampInfluence(fz.x, fz.y, fz.radius + 18f, 0.32f * dt * 10f)
         }
-        if (elapsedSec > 18f) {
+        val ringDelay = when (matchMode) {
+            "domination" -> 95f
+            "demolition" -> 75f
+            else -> 18f
+        }
+        if (elapsedSec > ringDelay) {
             zoneRadius = max(130f, zoneRadius - dt * 11f)
         }
 
@@ -981,6 +1237,34 @@ class OfflineArenaEngine(context: Context) {
             if (dCenter > zoneRadius - 75f) {
                 goalX = mapW * 0.5f
                 goalY = mapH * 0.5f
+            } else {
+                // Objective-aware steering for domination & demolition
+                val obj = objectives
+                if (obj != null && matchMode == "domination" && !needsCover && !wantsHealAlly && !bestVisible) {
+                    val targetZone = obj.zones.filter { it.ownerTeam != s.team }.minByOrNull { hypot(it.x - s.x, it.y - s.y) }
+                    if (targetZone != null) {
+                        goalX = targetZone.x
+                        goalY = targetZone.y
+                        s.aiState = "advance"
+                    }
+                } else if (obj?.bomb != null && matchMode == "demolition" && !needsCover && !wantsHealAlly) {
+                    val b = obj.bomb
+                    if (s.team == b.attackerTeam) {
+                        if (b.phase == "idle" && !bestVisible) {
+                            goalX = b.x
+                            goalY = b.y
+                        } else if (b.phase == "carried" && b.carrierId == s.id) {
+                            val site = b.sites.minByOrNull { hypot(it.x - s.x, it.y - s.y) }
+                            if (site != null) {
+                                goalX = site.x
+                                goalY = site.y
+                            }
+                        }
+                    } else if (b.phase == "planted") {
+                        goalX = b.x
+                        goalY = b.y
+                    }
+                }
             }
 
             s.tacticalAction = when {
@@ -1073,12 +1357,175 @@ class OfflineArenaEngine(context: Context) {
         smokes.forEach { it.ttl -= dt }
         smokes.removeAll { it.ttl <= 0f }
 
+        val objWinner = stepObjectivesOffline(dt)
+        if (objWinner != null) {
+            finishRound(objWinner)
+            return
+        }
+
+        liveOddsTickCounter += 1
+        if (liveOddsTickCounter >= 12) {
+            liveOddsTickCounter = 0
+            updateOfflineLiveOdds()
+        }
+
         // Check winner
         val aliveTeams = soldiers.filter { it.alive }.map { it.team }.distinct()
+        val bombPlanted = objectives?.bomb?.phase == "planted"
         if (aliveTeams.size <= 1) {
             val winnerTeam = aliveTeams.firstOrNull() ?: 0
-            finishRound(winnerTeam)
+            if (matchMode == "demolition" && bombPlanted && winnerTeam == objectives?.bomb?.defenderTeam) {
+                // Defenders must defuse the planted bomb first
+            } else if (matchMode == "demolition" && bombPlanted && winnerTeam == objectives?.bomb?.attackerTeam) {
+                finishRound(winnerTeam)
+            } else if (!bombPlanted) {
+                finishRound(winnerTeam)
+            }
         }
+    }
+
+    private fun stepObjectivesOffline(dt: Float): Int? {
+        val obj = objectives ?: return null
+        if (matchMode == "domination") {
+            val scores = obj.teamScores.toMutableList()
+            val updatedZones = obj.zones.map { z ->
+                val counts = mutableMapOf<Int, Int>()
+                soldiers.forEach { s ->
+                    if (s.alive && hypot(s.x - z.x, s.y - z.y) <= z.radius) {
+                        counts[s.team] = (counts[s.team] ?: 0) + 1
+                    }
+                }
+                val activeTeamsInZone = counts.keys.toList()
+                val contested = activeTeamsInZone.size >= 2
+                var owner = z.ownerTeam
+                var prog = z.progress
+                var capturing = -1
+                if (!contested && activeTeamsInZone.size == 1) {
+                    val t = activeTeamsInZone.first()
+                    capturing = t
+                    val rate = 22f + min(2, (counts[t] ?: 1) - 1) * 10f
+                    if (owner == t) {
+                        prog = min(100f, prog + rate * dt)
+                    } else if (owner != -1) {
+                        prog = max(0f, prog - rate * dt)
+                        if (prog <= 0f) owner = -1
+                    } else {
+                        prog = min(100f, prog + rate * dt)
+                        if (prog >= 100f) owner = t
+                    }
+                }
+                if (owner in scores.indices) {
+                    dominationScoreAccum[owner] += 1.6f * dt
+                    while (dominationScoreAccum[owner] >= 1f) {
+                        dominationScoreAccum[owner] -= 1f
+                        scores[owner] += 1
+                    }
+                }
+                z.copy(ownerTeam = owner, progress = prog, capturingTeam = capturing, contested = contested)
+            }
+            objectives = obj.copy(
+                teamScores = scores,
+                zones = updatedZones,
+                firstBloodTeam = firstBloodTeam,
+                firstBloodSoldierId = firstBloodSoldierId
+            )
+            val winTeam = scores.indexOfFirst { it >= obj.targetScore }
+            if (winTeam >= 0) return winTeam
+            return null
+        }
+        if (matchMode == "demolition" && obj.bomb != null) {
+            var b = obj.bomb
+            when (b.phase) {
+                "idle" -> {
+                    val picker = soldiers.firstOrNull {
+                        it.alive && it.team == b.attackerTeam && hypot(it.x - b.x, it.y - b.y) <= 44f
+                    }
+                    if (picker != null) {
+                        b = b.copy(phase = "carried", carrierId = picker.id, x = picker.x, y = picker.y)
+                    }
+                }
+                "carried" -> {
+                    val carrier = soldiers.find { it.id == b.carrierId && it.alive }
+                    if (carrier == null) {
+                        b = b.copy(phase = "idle", carrierId = -1)
+                    } else {
+                        b = b.copy(x = carrier.x, y = carrier.y)
+                        val site = b.sites.firstOrNull { hypot(carrier.x - it.x, carrier.y - it.y) <= it.radius }
+                        if (site != null) {
+                            b = b.copy(
+                                phase = "planted",
+                                carrierId = -1,
+                                x = site.x,
+                                y = site.y,
+                                siteLabel = site.label,
+                                timer = b.maxTimer,
+                                defuseProgress = 0f
+                            )
+                        }
+                    }
+                }
+                "planted" -> {
+                    val nextTimer = max(0f, b.timer - dt)
+                    val defusing = soldiers.any {
+                        it.alive && it.team == b.defenderTeam && hypot(it.x - b.x, it.y - b.y) <= 46f
+                    }
+                    val nextDefuse = if (defusing) min(1f, b.defuseProgress + dt / 3.2f) else max(0f, b.defuseProgress - dt * 0.35f)
+                    if (nextDefuse >= 1f) {
+                        b = b.copy(phase = "defused", timer = nextTimer, defuseProgress = 1f)
+                        objectives = obj.copy(bomb = b, firstBloodTeam = firstBloodTeam, firstBloodSoldierId = firstBloodSoldierId)
+                        return b.defenderTeam
+                    }
+                    if (nextTimer <= 0f) {
+                        b = b.copy(phase = "detonated", timer = 0f, defuseProgress = nextDefuse)
+                        explodeAt(-1, b.attackerTeam, b.x, b.y, 160f, 120)
+                        objectives = obj.copy(bomb = b, firstBloodTeam = firstBloodTeam, firstBloodSoldierId = firstBloodSoldierId)
+                        return b.attackerTeam
+                    }
+                    b = b.copy(timer = nextTimer, defuseProgress = nextDefuse)
+                }
+            }
+            objectives = obj.copy(bomb = b, firstBloodTeam = firstBloodTeam, firstBloodSoldierId = firstBloodSoldierId)
+        } else {
+            objectives = obj.copy(firstBloodTeam = firstBloodTeam, firstBloodSoldierId = firstBloodSoldierId)
+        }
+        return null
+    }
+
+    private fun updateOfflineLiveOdds() {
+        val activeTeams = if (matchMode == "tournament" || matchMode == "demolition") 2 else teamCount
+        val weights = DoubleArray(activeTeams) { t ->
+            val teamSoldiers = soldiers.filter { it.team == t }
+            val aliveHp = teamSoldiers.filter { it.alive }.sumOf { it.hp }.toDouble()
+            val scoreBonus = (objectives?.teamScores?.getOrNull(t) ?: 0) * 1.8
+            (aliveHp * 0.8 + scoreBonus + 20.0).coerceAtLeast(1.0)
+        }
+        val total = weights.sum().coerceAtLeast(1.0)
+        val teams = (0 until activeTeams).map { t ->
+            val prob = (weights[t] / total).coerceIn(0.02, 0.98)
+            val prev = prevLiveProbs[t]
+            val trend = when {
+                prob - prev > 0.015 -> "up"
+                prev - prob > 0.015 -> "down"
+                else -> "flat"
+            }
+            prevLiveProbs[t] = prob
+            val odds = (0.94 / prob).coerceIn(1.08, 15.0)
+            TeamLiveOdds(t, prob, kotlin.math.round(odds * 100.0) / 100.0, trend)
+        }
+        val maxProb = teams.maxOfOrNull { it.probability } ?: 0.5
+        val bombSoon = objectives?.bomb?.let { it.phase == "planted" && it.timer < 5f } ?: false
+        liveOddsSnapshot = LiveOddsSnapshot(
+            locked = phase != "RACING" && phase != "LOBBY" && phase != "BETTING" || maxProb >= 0.94 || bombSoon,
+            lockReason = when {
+                bombSoon -> "Bomba crítica"
+                maxProb >= 0.94 -> "Ventaja decisiva"
+                else -> null
+            },
+            teams = teams,
+            firstBloodOpen = firstBloodTeam < 0 && phase == "RACING",
+            weaponClassOdds = mapOf("carbine" to 2.2, "rifle" to 2.8, "sniper" to 3.4, "shotgun" to 3.8, "smg" to 3.1, "lmg" to 4.2, "launcher" to 5.5),
+            updatedAt = System.currentTimeMillis()
+        )
     }
 
     private fun stepProjectiles(dt: Float) {
@@ -1143,6 +1590,10 @@ class OfflineArenaEngine(context: Context) {
             victim.alive = false
             stampInfluence(x, y, 120f, 3.2f)
             pushEvent("kill", x, y, attacker?.team ?: victim.team, 28f, attackerId, victim.id)
+            if (firstBloodTeam < 0 && attacker != null) {
+                firstBloodTeam = attacker.team
+                firstBloodSoldierId = attacker.id
+            }
             if (attacker != null && attacker.alive) {
                 attacker.kills += 1
                 attacker.streak += 1
@@ -1445,8 +1896,19 @@ class OfflineArenaEngine(context: Context) {
             betTeam = null
             betAmount = 0
         }
+        if (matchMode == "tournament" && tournament != null) {
+            val cur = tournament!!
+            val activeId = cur.activeMatchId
+            if (activeId != null) {
+                val updated = cur.matches.map { m ->
+                    if (m.matchId == activeId) m.copy(winnerTeam = winnerTeam, status = "done") else m
+                }
+                tournament = resolveOfflineTournamentNext(cur.copy(matches = updated))
+            }
+        }
         prefs.edit().putInt("credits", credits).putInt("generation", generation).apply()
-        val winnerName = SQUAD_ROSTER.getOrNull(winnerTeam)?.name ?: "Escuadrón ${winnerTeam + 1}"
+        val winnerMeta = getEffectiveSquadsMeta().getOrNull(winnerTeam)
+        val winnerName = winnerMeta?.name ?: SQUAD_ROSTER.getOrNull(winnerTeam)?.name ?: "Escuadrón ${winnerTeam + 1}"
         val mvp = soldiers.maxByOrNull { it.kills * 200 + it.damageDealt }
         lastFinish = RaceFinishInfo(
             winnerCarIndex = winnerTeam,
@@ -1459,8 +1921,9 @@ class OfflineArenaEngine(context: Context) {
     }
 
     fun buildRoomState(): RoomUiState {
-        val pools = MutableList(teamCount) { 0 }
-        betTeam?.let { if (it in 0 until teamCount) pools[it] += betAmount }
+        val activeTeams = if (matchMode == "tournament" || matchMode == "demolition") 2 else teamCount
+        val pools = MutableList(activeTeams) { 0 }
+        betTeam?.let { if (it in 0 until activeTeams) pools[it] += betAmount }
         return RoomUiState(
             roomCode = "OFFLINE",
             isGlobal = false,
@@ -1477,9 +1940,14 @@ class OfflineArenaEngine(context: Context) {
             participants = listOf(RoomParticipant("offline-local", "Offline", true, credits)),
             bets = if (betTeam != null) listOf(RoomBetSummary("offline-local", "Offline", betTeam!!, betAmount)) else emptyList(),
             carPools = pools,
-            squadsMeta = squadsForTeamCount(teamCount),
+            squadsMeta = getEffectiveSquadsMeta(),
             arenaMap = currentMap,
-            lastFinish = lastFinish
+            lastFinish = lastFinish,
+            matchMode = matchMode,
+            objectives = objectives,
+            tournament = tournament,
+            liveOdds = liveOddsSnapshot,
+            squadProfiles = squadProfiles.values.toList()
         )
     }
 
@@ -1549,7 +2017,8 @@ class OfflineArenaEngine(context: Context) {
             events = drained,
             zoneRadius = zoneRadius,
             elapsedMs = (elapsedSec * 1000L).toLong(),
-            generation = generation
+            generation = generation,
+            objectives = objectives
         )
     }
 

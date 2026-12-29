@@ -596,6 +596,16 @@ export interface RoomSnapshot {
   arenaFitnessHistory: FitnessHistoryPoint[];
   trainingBatch: TrainingBatchState;
   lastTrainingReport: TrainingReportPayload | null;
+  matchMode?: MatchMode;
+  objectives?: MatchObjectiveState;
+  tournament?: TournamentBracket | null;
+  liveOdds?: LiveOddsSnapshot;
+  sideBets?: SideBetSummary[];
+  squadProfiles?: SquadCustomProfile[];
+  duelConfig?: DuelConfig | null;
+  lastDuelResult?: DuelResultPayload | null;
+  generationVault?: GenerationSnapshotSummary[];
+  aiOverlaySubscribers?: number;
 }
 
 export interface PublicMatchSummary {
@@ -1349,4 +1359,344 @@ export const STREAK_LABELS: Record<StreakKind, string> = {
   juggernaut: 'Blindaje Juggernaut',
   reinforcement: 'Escuadrón de Refuerzo',
 };
+
+// ===== Nuevos modos de juego: Dominación, Demolición, Torneo =====
+export type MatchMode = 'elimination' | 'domination' | 'demolition' | 'tournament';
+
+export const MATCH_MODE_LABELS: Record<MatchMode, { label: string; short: string; desc: string }> = {
+  elimination: {
+    label: 'Eliminación',
+    short: 'Elim',
+    desc: 'Último escuadrón en pie con anillo de cierre progresivo.',
+  },
+  domination: {
+    label: 'Dominación',
+    short: 'Dom',
+    desc: '3 zonas de captura (A/B/C). Gana el primero en llegar a 100 pts.',
+  },
+  demolition: {
+    label: 'Demolición',
+    short: 'Demo',
+    desc: '2 escuadrones: Atacantes plantan la bomba y Defensores la desactivan.',
+  },
+  tournament: {
+    label: 'Torneo',
+    short: 'Torn',
+    desc: 'Cuadro eliminatorio automático de 2 a 6 escuadrones hasta la final.',
+  },
+};
+
+export interface CaptureZoneSnapshot {
+  id: number;
+  label: string;
+  x: number;
+  y: number;
+  radius: number;
+  ownerTeam: number; // -1 neutral
+  progress: number; // -100..100
+  capturingTeam: number; // -1 none/contested
+  contested: boolean;
+}
+
+export type BombPhase = 'idle' | 'carried' | 'planted' | 'defused' | 'detonated';
+
+export interface BombObjectiveSnapshot {
+  phase: BombPhase;
+  attackerTeam: number;
+  defenderTeam: number;
+  carrierId: number; // -1 if dropped/planted
+  x: number;
+  y: number;
+  siteLabel: string; // 'A' | 'B' | ''
+  timer: number; // seconds left to detonate or disarm
+  maxTimer: number;
+  defuseProgress: number; // 0..1
+  sites: { label: string; x: number; y: number; radius: number }[];
+}
+
+export interface MatchObjectiveState {
+  mode: MatchMode;
+  targetScore: number;
+  teamScores: number[];
+  zones: CaptureZoneSnapshot[];
+  bomb: BombObjectiveSnapshot | null;
+  firstBloodTeam: number; // -1 if none yet
+  firstBloodSoldierId: number;
+}
+
+export interface TournamentMatch {
+  matchId: string;
+  round: number; // 1 = cuartos/semis, etc.
+  slot: number;
+  teamA: number; // -1 si aún TBD
+  teamB: number; // -1 si BYE o TBD
+  winnerTeam: number; // -1 pendiente
+  status: 'pending' | 'active' | 'done' | 'bye';
+}
+
+export interface TournamentBracket {
+  active: boolean;
+  totalTeams: number;
+  currentRound: number;
+  activeMatchId: string | null;
+  championTeam: number; // -1 pendiente
+  matches: TournamentMatch[];
+}
+
+// ===== Apuestas en vivo y mercados secundarios =====
+export type BetMarketType = 'winner' | 'first_blood' | 'mvp' | 'winning_weapon_class';
+
+export interface SideBetSummary {
+  betId: string;
+  clientId: string;
+  participantKey?: string;
+  uid: string | null;
+  displayName: string;
+  isGuest: boolean;
+  market: Exclude<BetMarketType, 'winner'>;
+  selection: string; // teamIndex ('0'..'5'), soldierId ('0'..'29'), or weaponClass ('carbine', 'sniper', etc.)
+  selectionLabel: string;
+  amount: number;
+  odds: number; // locked multiplier at bet time
+  status: 'open' | 'won' | 'lost' | 'refunded';
+  payout: number;
+}
+
+export interface TeamLiveOdds {
+  team: number;
+  probability: number; // 0.02..0.98
+  odds: number; // decimal multiplier e.g. 2.15
+  trend: 'up' | 'down' | 'flat';
+}
+
+export interface LiveOddsSnapshot {
+  locked: boolean;
+  lockReason?: string;
+  teams: TeamLiveOdds[];
+  firstBloodOpen: boolean;
+  weaponClassOdds: Record<string, number>;
+  updatedAt: number;
+}
+
+// ===== Misiones diarias y logros =====
+export type MissionId =
+  | 'daily_bets_2'
+  | 'daily_win_1'
+  | 'daily_duel_1'
+  | 'daily_mode_special'
+  | 'daily_custom_squad';
+
+export type AchievementId =
+  | 'ach_first_win'
+  | 'ach_side_bet_win'
+  | 'ach_tournament_champ'
+  | 'ach_gen_duel_3'
+  | 'ach_customizer'
+  | 'ach_high_roller';
+
+export interface MissionProgress {
+  id: MissionId;
+  title: string;
+  description: string;
+  progress: number;
+  target: number;
+  rewardCredits: number;
+  status: 'active' | 'claimable' | 'claimed';
+}
+
+export interface AchievementState {
+  id: AchievementId;
+  title: string;
+  description: string;
+  progress: number;
+  target: number;
+  rewardCredits: number;
+  unlocked: boolean;
+  claimed: boolean;
+}
+
+export interface ProgressionSnapshot {
+  dayKey: string;
+  missions: MissionProgress[];
+  achievements: AchievementState[];
+}
+
+export const MISSIONS_CATALOG: ReadonlyArray<Omit<MissionProgress, 'progress' | 'status'>> = [
+  { id: 'daily_bets_2', title: 'Estratega Activo', description: 'Realiza 2 apuestas hoy (principal o secundaria).', target: 2, rewardCredits: 180 },
+  { id: 'daily_win_1', title: 'Lectura Precisa', description: 'Acierta 1 pronóstico en cualquier mercado.', target: 1, rewardCredits: 250 },
+  { id: 'daily_duel_1', title: 'Laboratorio IA', description: 'Lanza 1 duelo entre generaciones.', target: 1, rewardCredits: 220 },
+  { id: 'daily_mode_special', title: 'Operaciones Especiales', description: 'Juega 1 partida en Dominación, Demolición o Torneo.', target: 1, rewardCredits: 200 },
+  { id: 'daily_custom_squad', title: 'Arsenal Propio', description: 'Personaliza un escuadrón con nombre, color o arma.', target: 1, rewardCredits: 150 },
+];
+
+export const ACHIEVEMENTS_CATALOG: ReadonlyArray<Omit<AchievementState, 'progress' | 'unlocked' | 'claimed'>> = [
+  { id: 'ach_first_win', title: 'Primera Victoria', description: 'Gana tu primera apuesta principal.', target: 1, rewardCredits: 300 },
+  { id: 'ach_side_bet_win', title: 'Ojo Clínico', description: 'Gana una apuesta secundaria (Primera Baja, MVP o Arma).', target: 1, rewardCredits: 350 },
+  { id: 'ach_tournament_champ', title: 'Campeón de Torneo', description: 'Presencia o apuesta en la final de un Torneo.', target: 1, rewardCredits: 450 },
+  { id: 'ach_gen_duel_3', title: 'Científico Táctico', description: 'Completa 3 duelos comparativos entre generaciones.', target: 3, rewardCredits: 500 },
+  { id: 'ach_customizer', title: 'Armero Jefe', description: 'Guarda 2 configuraciones personalizadas de escuadrón.', target: 2, rewardCredits: 250 },
+  { id: 'ach_high_roller', title: 'Alto Riesgo', description: 'Realiza una apuesta de 500 pts o más.', target: 1, rewardCredits: 400 },
+];
+
+// ===== Bóveda y duelos entre generaciones =====
+export interface GenerationSnapshotSummary {
+  id: string;
+  label: string;
+  generation: number;
+  bestFitness: number;
+  avgFitness: number;
+  mutationRate: number;
+  savedAt: string;
+  source: 'rookie' | 'milestone' | 'record' | 'manual';
+}
+
+export interface DuelConfig {
+  active: boolean;
+  snapshotAId: string;
+  snapshotALabel: string;
+  snapshotBId: string;
+  snapshotBLabel: string;
+}
+
+export interface DuelTeamStats {
+  team: number;
+  label: string;
+  kills: number;
+  damage: number;
+  survivors: number;
+  fitnessAvg: number;
+}
+
+export interface DuelResultPayload {
+  snapshotAId: string;
+  snapshotALabel: string;
+  snapshotBId: string;
+  snapshotBLabel: string;
+  winnerSide: 'A' | 'B' | 'draw';
+  durationMs: number;
+  statsA: DuelTeamStats;
+  statsB: DuelTeamStats;
+  finishedAt: string;
+}
+
+// ===== Vista IA en vivo (Mapa de calor + Pizarra de escuadrón) =====
+export interface AiBlackboardEntry {
+  team: number;
+  focusTargetId: number;
+  suppressorId: number;
+  flankerId: number;
+  breacherId: number;
+  breachDoorId: number;
+  woundedAllyId: number;
+  downedAllyId: number;
+  hasRecon: boolean;
+  contactCount: number;
+}
+
+export interface AiTelemetryOverlay {
+  cols: number;
+  rows: number;
+  /** Valores cuantizados 0..100 de calor de influencia (longitud = cols * rows). */
+  heat: number[];
+  blackboards: AiBlackboardEntry[];
+  updatedAt: number;
+}
+
+// ===== Personalización de escuadrones (colores, nombres, loadouts) =====
+export interface SquadColorOption {
+  id: string;
+  label: string;
+  color: string;
+  accent: string;
+}
+
+export const SQUAD_COLOR_PALETTE: SquadColorOption[] = [
+  { id: 'cyan', label: 'Cian', color: '#06B6D4', accent: '#67E8F9' },
+  { id: 'amber', label: 'Ámbar', color: '#F59E0B', accent: '#FDE68A' },
+  { id: 'crimson', label: 'Carmesí', color: '#F43F5E', accent: '#FDA4AF' },
+  { id: 'emerald', label: 'Esmeralda', color: '#10B981', accent: '#6EE7B7' },
+  { id: 'cobalt', label: 'Cobalto', color: '#3B82F6', accent: '#93C5FD' },
+  { id: 'orange', label: 'Naranja', color: '#FB923C', accent: '#FDBA74' },
+  { id: 'lime', label: 'Lima', color: '#84CC16', accent: '#D9F99D' },
+  { id: 'gold', label: 'Oro', color: '#EAB308', accent: '#FEF08A' },
+];
+
+export interface SquadSlotLoadout {
+  weaponId?: WeaponId;
+  ammoType?: AmmoType;
+}
+
+export interface SquadCustomProfile {
+  index: number;
+  name?: string;
+  color?: string;
+  accent?: string;
+  slots?: SquadSlotLoadout[]; // length up to 5
+}
+
+export function sanitizeSquadCustomProfile(
+  raw: Partial<SquadCustomProfile>,
+  index: number
+): SquadCustomProfile {
+  const safeIndex = Math.max(0, Math.min(MAX_TEAM_COUNT - 1, Math.floor(index)));
+  const cleanName =
+    typeof raw.name === 'string'
+      ? raw.name.replace(/[^\w\sáéíóúñÁÉÍÓÚÑ-]/g, '').trim().slice(0, 18)
+      : undefined;
+  const paletteMatch = SQUAD_COLOR_PALETTE.find((c) => c.color.toLowerCase() === String(raw.color || '').toLowerCase());
+  const slots: SquadSlotLoadout[] = [];
+  if (Array.isArray(raw.slots)) {
+    for (let i = 0; i < Math.min(5, raw.slots.length); i++) {
+      const slot = raw.slots[i];
+      if (!slot || typeof slot !== 'object') {
+        slots.push({});
+        continue;
+      }
+      const wId = typeof slot.weaponId === 'string' && Object.prototype.hasOwnProperty.call(WEAPON_CATALOG, slot.weaponId)
+        ? (slot.weaponId as WeaponId)
+        : undefined;
+      const ammo = slot.ammoType === 'fmj' || slot.ammoType === 'ap' || slot.ammoType === 'jhp'
+        ? slot.ammoType
+        : undefined;
+      slots.push({ weaponId: wId, ammoType: ammo });
+    }
+  }
+  return {
+    index: safeIndex,
+    ...(cleanName ? { name: cleanName } : {}),
+    ...(paletteMatch ? { color: paletteMatch.color, accent: paletteMatch.accent } : {}),
+    ...(slots.length > 0 ? { slots } : {}),
+  };
+}
+
+export function applySquadProfiles(
+  baseSquads: SquadMeta[],
+  profiles?: SquadCustomProfile[]
+): SquadMeta[] {
+  if (!profiles || profiles.length === 0) return baseSquads;
+  return baseSquads.map((sq) => {
+    const p = profiles.find((pr) => pr.index === sq.index);
+    if (!p) return sq;
+    return {
+      ...sq,
+      name: p.name || sq.name,
+      color: p.color || sq.color,
+      accent: p.accent || sq.accent,
+    };
+  });
+}
+
+export const WEAPON_CLASS_SHORT_ES: Record<WeaponClass, string> = {
+  carbine: 'Carabina',
+  rifle: 'Fusil',
+  battle_rifle: 'F. Batalla',
+  smg: 'Subfusil',
+  shotgun: 'Escopeta',
+  dmr: 'DMR',
+  sniper: 'Francotirador',
+  lmg: 'Ametralladora',
+  pistol: 'Pistola',
+  launcher: 'Lanzagranadas',
+};
+
 

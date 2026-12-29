@@ -53,7 +53,9 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.evorace.bet.data.RaceFinishInfo
 import com.evorace.bet.data.RoomUiState
+import com.evorace.bet.data.MATCH_MODE_OPTIONS
 import com.evorace.bet.data.mapNameEs
+import com.evorace.bet.data.weaponClassDisplayEs
 
 private val AVAILABLE_MAPS = listOf("bunker", "ruins", "compound", "nexus", "arena_proc")
 private val BET_AMOUNTS = listOf(100, 250, 500)
@@ -72,7 +74,8 @@ fun RoomsBottomSheet(
     onSelectTeamCount: (Int) -> Unit = {},
     onStartTraining: (Int) -> Unit = {},
     onStopTraining: () -> Unit = {},
-    onResetEvolution: () -> Unit = {}
+    onResetEvolution: () -> Unit = {},
+    onSelectMatchMode: (String) -> Unit = {}
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     var roomCodeInput by remember { mutableStateOf("") }
@@ -170,6 +173,39 @@ fun RoomsBottomSheet(
                     Icon(Icons.Rounded.Add, contentDescription = null, modifier = Modifier.size(16.dp))
                     Spacer(modifier = Modifier.width(4.dp))
                     Text("Crear privada", fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                }
+            }
+
+            HorizontalDivider(color = TacticalBorder)
+
+            // Game mode selector (Eliminación / Dominación / Demolición / Torneo)
+            Text(
+                text = "Modo de partida",
+                fontSize = 13.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = TacticalMuted
+            )
+            MATCH_MODE_OPTIONS.chunked(2).forEach { pair ->
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    pair.forEach { (modeKey, modeLabel) ->
+                        val active = roomState.matchMode == modeKey
+                        OutlinedButton(
+                            onClick = { onSelectMatchMode(modeKey) },
+                            border = BorderStroke(1.dp, if (active) TacticalCyan else TacticalBorder),
+                            colors = ButtonDefaults.outlinedButtonColors(
+                                containerColor = if (active) TacticalCyan.copy(alpha = 0.16f) else TacticalBg,
+                                contentColor = if (active) TacticalCyan else TacticalText
+                            ),
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(46.dp)
+                        ) {
+                            Text(modeLabel, fontWeight = FontWeight.Bold, fontSize = 12.sp, maxLines = 1)
+                        }
+                    }
                 }
             }
 
@@ -458,7 +494,8 @@ fun BettingBottomSheet(
     onDismiss: () -> Unit,
     onPlaceBet: (Int, Int) -> Unit,
     onCancelBet: () -> Unit,
-    onClaimBonus: () -> Unit
+    onClaimBonus: () -> Unit,
+    onPlaceSideBet: (String, String, Int) -> Unit = { _, _, _ -> }
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     var selectedAmount by remember { mutableIntStateOf(100) }
@@ -523,11 +560,32 @@ fun BettingBottomSheet(
                 }
             }
 
-            // Squads
+            // Squads with live odds & trend arrows
+            roomState.liveOdds?.let { lo ->
+                if (lo.locked) {
+                    Text(
+                        text = "Cuotas en vivo bloqueadas${lo.lockReason?.let { ": $it" } ?: ""}",
+                        fontSize = 11.sp,
+                        color = TacticalRose,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                }
+            }
             roomState.squadsMeta.forEach { sq ->
                 val pool = roomState.carPools.getOrElse(sq.index) { 0 }
                 val teamColor = parseSquadColor(sq.colorHex, squadColorForTeam(sq.index))
                 val isMyPick = myBet?.carIndex == sq.index
+                val live = roomState.liveOdds?.teams?.find { it.team == sq.index }
+                val trendSymbol = when (live?.trend) {
+                    "up" -> "↑"
+                    "down" -> "↓"
+                    else -> "·"
+                }
+                val trendColor = when (live?.trend) {
+                    "up" -> TacticalEmerald
+                    "down" -> TacticalRose
+                    else -> TacticalMuted
+                }
                 Surface(
                     color = if (isMyPick) teamColor.copy(alpha = 0.14f) else TacticalBg,
                     shape = RoundedCornerShape(10.dp),
@@ -540,12 +598,26 @@ fun BettingBottomSheet(
                         modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)
                     ) {
                         Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = "${sq.code} · ${sq.name}",
-                                color = teamColor,
-                                fontWeight = FontWeight.Bold,
-                                fontSize = 13.sp
-                            )
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Text(
+                                    text = "${sq.code} · ${sq.name}",
+                                    color = teamColor,
+                                    fontWeight = FontWeight.Bold,
+                                    fontSize = 13.sp
+                                )
+                                if (live != null) {
+                                    Text(
+                                        text = "${String.format("%.2f", live.odds)}x $trendSymbol",
+                                        color = trendColor,
+                                        fontSize = 11.sp,
+                                        fontFamily = FontFamily.Monospace,
+                                        fontWeight = FontWeight.Bold
+                                    )
+                                }
+                            }
                             Text(
                                 text = "Pozo actual: $pool cr" + if (isMyPick) " · Tu apuesta: ${myBet?.amount} cr" else "",
                                 color = TacticalMuted,
@@ -601,10 +673,74 @@ fun BettingBottomSheet(
 
             if (!bettingOpen) {
                 Text(
-                    text = "Las apuestas se abren entre rondas.",
+                    text = "Las apuestas principales se abren entre rondas.",
                     fontSize = 11.sp,
                     color = TacticalAmber
                 )
+            }
+
+            // Secondary live markets (First Blood & Winning Weapon Class)
+            val fbOpen = roomState.liveOdds?.firstBloodOpen ?: bettingOpen
+            if (fbOpen || (roomState.liveOdds?.weaponClassOdds?.isNotEmpty() == true)) {
+                HorizontalDivider(color = TacticalBorder)
+                Text(
+                    text = "Apuestas secundarias ($selectedAmount cr)",
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = TacticalCyan
+                )
+                if (fbOpen) {
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        roomState.squadsMeta.take(3).forEach { sq ->
+                            val c = parseSquadColor(sq.colorHex, squadColorForTeam(sq.index))
+                            OutlinedButton(
+                                onClick = {
+                                    onPlaceSideBet("first_blood", sq.index.toString(), selectedAmount)
+                                    onDismiss()
+                                },
+                                enabled = myCredits >= selectedAmount,
+                                border = BorderStroke(1.dp, c.copy(alpha = 0.65f)),
+                                contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 4.dp),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .height(42.dp)
+                            ) {
+                                Text("1ª ${sq.code}", fontSize = 11.sp, color = c, fontWeight = FontWeight.Bold)
+                            }
+                        }
+                    }
+                }
+                val wcEntries = roomState.liveOdds?.weaponClassOdds?.entries?.take(4).orEmpty()
+                if (wcEntries.isNotEmpty() && bettingOpen) {
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        wcEntries.forEach { (cls, odd) ->
+                            OutlinedButton(
+                                onClick = {
+                                    onPlaceSideBet("winning_weapon_class", cls, selectedAmount)
+                                    onDismiss()
+                                },
+                                enabled = myCredits >= selectedAmount,
+                                border = BorderStroke(1.dp, TacticalBorder),
+                                contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 4.dp),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .height(42.dp)
+                            ) {
+                                Text(
+                                    text = "${weaponClassDisplayEs(cls).take(5)} ${String.format("%.1f", odd)}x",
+                                    fontSize = 10.sp,
+                                    maxLines = 1
+                                )
+                            }
+                        }
+                    }
+                }
             }
         }
     }

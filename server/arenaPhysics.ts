@@ -3,6 +3,8 @@ import {
   AmmoType,
   AirstrikeKind,
   AirstrikeSnapshot,
+  AiBlackboardEntry,
+  AiTelemetryOverlay,
   ArenaDoor,
   ArenaEventKind,
   ArenaEventSnapshot,
@@ -19,6 +21,8 @@ import {
   DroneSnapshot,
   FireZoneSnapshot,
   GrenadeKind,
+  MatchMode,
+  MatchObjectiveState,
   OpticKind,
   ProjectileSnapshot,
   ROLE_WEAPONS,
@@ -29,6 +33,7 @@ import {
   SoldierWounds,
   SQUAD_ROLE_PATTERN,
   SQUAD_ROSTER,
+  SquadCustomProfile,
   StreakKind,
   TacticalActionKind,
   Vec2,
@@ -40,6 +45,12 @@ import {
 import { ARENA_NN_INPUTS, ArenaBrain } from './arenaNeural.ts';
 import { ArenaNavGrid } from './arenaNav.ts';
 import { getMapElevationAt } from './arenaMaps.ts';
+import {
+  BOMB_DEFUSE_SECONDS,
+  BOMB_FUSE_SECONDS,
+  createInitialObjectives,
+  DOMINATION_TARGET_SCORE,
+} from './matchObjectives.ts';
 
 /**
  * EvoArena — Motor Táctico Headless (60 Hz) estilo Ready or Not
@@ -652,6 +663,10 @@ export class ArenaPhysicsEngine {
   private nextFireZoneId = 1;
   private nextEventSeq = 1;
   private reinforcedTeams = new Set<number>();
+  public matchMode: MatchMode = 'elimination';
+  public objectives: MatchObjectiveState | null = null;
+  public squadProfiles: SquadCustomProfile[] = [];
+  private dominationScoreAccum: number[] = [];
 
   constructor(
     map: ArenaMapData,
@@ -907,6 +922,10 @@ export class ArenaPhysicsEngine {
     if (validKill && killer) {
       killer.kills += 1;
       killer.streak += 1;
+      if (this.objectives && this.objectives.firstBloodTeam < 0) {
+        this.objectives.firstBloodTeam = killer.team;
+        this.objectives.firstBloodSoldierId = killer.id;
+      }
     }
     this.pushEvent('kill', victim.x, victim.y, eventTeam, 24, actorId, victim.id, weapon);
     if (validKill && killer) {
@@ -1590,6 +1609,8 @@ export class ArenaPhysicsEngine {
     this.navGrid.updateDoors(this.doors);
     this.navDirty = false;
     this.doorNavDirty = false;
+    this.objectives = createInitialObjectives(this.matchMode, map, this.teamCount, this.navGrid);
+    this.dominationScoreAccum = new Array(this.teamCount).fill(0);
 
     const cx = map.width * 0.5;
     const cy = map.height * 0.5;
@@ -1597,10 +1618,17 @@ export class ArenaPhysicsEngine {
     let idCounter = 0;
     for (let team = 0; team < this.teamCount; team++) {
       const spawns = map.teamSpawns[team] ?? map.teamSpawns[0];
+      const profile = this.squadProfiles.find((p) => p.index === team);
       for (let slot = 0; slot < 5; slot++) {
         const role = SQUAD_ROLE_PATTERN[slot];
         const cfg = ROLE_CONFIG[role];
-        const { weaponId, ammoType } = this.selectWeaponAndAmmo(role, team, slot, map.seed);
+        const selected = this.selectWeaponAndAmmo(role, team, slot, map.seed);
+        const slotOverride = profile?.slots?.[slot];
+        const weaponId =
+          slotOverride?.weaponId && Object.prototype.hasOwnProperty.call(WEAPON_CATALOG, slotOverride.weaponId)
+            ? slotOverride.weaponId
+            : selected.weaponId;
+        const ammoType = slotOverride?.ammoType ?? selected.ammoType;
         const wSpec = WEAPON_CATALOG[weaponId];
         const pos = spawns[slot];
         const lookCenter = Math.atan2(cy - pos.y, cx - pos.x);
@@ -1718,9 +1746,10 @@ export class ArenaPhysicsEngine {
       this.navGrid.stampInfluence(fz.x, fz.y, fz.radius + 18, 0.32 * DT * 10);
     }
 
-    // Anillo de cierre en muerte súbita después de 32s
-    if (this.elapsedTime > RING_START_SEC) {
-      this.zoneRadius = Math.max(RING_MIN_RADIUS, 960 - (this.elapsedTime - RING_START_SEC) * 30);
+    // Anillo de cierre en muerte súbita después de 32s (se extiende en Dominación/Demolición)
+    const ringDelay = this.matchMode === 'domination' ? 95 : this.matchMode === 'demolition' ? 75 : RING_START_SEC;
+    if (this.elapsedTime > ringDelay) {
+      this.zoneRadius = Math.max(RING_MIN_RADIUS, 960 - (this.elapsedTime - ringDelay) * 30);
     }
 
     // Actualizar nubes de humo activas
@@ -2653,6 +2682,58 @@ export class ArenaPhysicsEngine {
 
       if (nextState !== 'bandage') {
         s.bandageTimer = Math.max(0, s.bandageTimer - DT * 0.5);
+      }
+
+      // Guía táctica hacia objetivos en modos Dominación y Demolición
+      if (
+        this.objectives &&
+        nextState !== 'evade_hazard' &&
+        nextState !== 'revive_ally' &&
+        nextState !== 'bandage' &&
+        nextState !== 'reload_cover' &&
+        !bestEnemyVisible
+      ) {
+        if (this.matchMode === 'domination' && this.objectives.zones.length > 0 && (nextState === 'advance' || nextState === 'flank' || nextState === 'hold_angle')) {
+          const priorityZones = this.objectives.zones.filter((z) => z.ownerTeam !== s.team || z.contested);
+          const pool = priorityZones.length > 0 ? priorityZones : this.objectives.zones;
+          let targetZone = pool[0];
+          let bestDist = Infinity;
+          for (const z of pool) {
+            const d = Math.hypot(z.x - s.x, z.y - s.y) + (z.id === slot % pool.length ? -120 : 0);
+            if (d < bestDist) {
+              bestDist = d;
+              targetZone = z;
+            }
+          }
+          nextState = 'advance';
+          goalX = targetZone.x;
+          goalY = targetZone.y;
+        } else if (this.matchMode === 'demolition' && this.objectives.bomb && (nextState === 'advance' || nextState === 'flank' || nextState === 'hold_angle')) {
+          const bomb = this.objectives.bomb;
+          if (bomb.phase === 'idle' && s.team === bomb.attackerTeam) {
+            nextState = 'advance';
+            goalX = bomb.x;
+            goalY = bomb.y;
+          } else if (bomb.phase === 'carried') {
+            if (s.team === bomb.attackerTeam) {
+              const targetSite = bomb.sites[(s.team + 0) % bomb.sites.length];
+              if (s.id === bomb.carrierId || slot % 2 === 0) {
+                nextState = 'advance';
+                goalX = targetSite.x;
+                goalY = targetSite.y;
+              }
+            } else {
+              const guardSite = bomb.sites[slot % bomb.sites.length];
+              nextState = 'advance';
+              goalX = guardSite.x;
+              goalY = guardSite.y;
+            }
+          } else if (bomb.phase === 'planted') {
+            nextState = 'advance';
+            goalX = bomb.x;
+            goalY = bomb.y;
+          }
+        }
       }
 
       // Desbloqueo anti-atasco: forzar replanificación si lleva varios ticks trabado
@@ -3911,18 +3992,28 @@ export class ArenaPhysicsEngine {
       }
     }
 
+    const objectiveWinner = this.stepObjectives();
+
     const aliveTeamsList: number[] = [];
     for (let t = 0; t < this.teamCount; t++) {
       if (teamStanding[t] > 0) aliveTeamsList.push(t);
     }
 
-    let winnerTeam: number | null = null;
-    if (aliveTeamsList.length === 1) {
-      winnerTeam = aliveTeamsList[0];
-    } else if (aliveTeamsList.length === 0) {
-      winnerTeam = 0;
-      for (let t = 1; t < this.teamCount; t++) {
-        if (teamScore[t] > teamScore[winnerTeam]) winnerTeam = t;
+    let winnerTeam: number | null = objectiveWinner;
+    if (winnerTeam === null) {
+      if (this.matchMode === 'demolition' && this.objectives?.bomb?.phase === 'planted') {
+        // Si la bomba ya está plantada y los defensores mueren, ganan atacantes.
+        // Si los atacantes mueren, la bomba sigue activa hasta desactivarse o detonar.
+        if (teamStanding[this.objectives.bomb.defenderTeam] === 0) {
+          winnerTeam = this.objectives.bomb.attackerTeam;
+        }
+      } else if (aliveTeamsList.length === 1) {
+        winnerTeam = aliveTeamsList[0];
+      } else if (aliveTeamsList.length === 0) {
+        winnerTeam = 0;
+        for (let t = 1; t < this.teamCount; t++) {
+          if (teamScore[t] > teamScore[winnerTeam]) winnerTeam = t;
+        }
       }
     }
 
@@ -3931,7 +4022,9 @@ export class ArenaPhysicsEngine {
       const mvp = [...this.soldiers].sort((a, b) => b.fitness - a.fitness)[0];
       if (mvp) {
         const sqMeta = SQUAD_ROSTER[mvp.team];
-        const teamTag = sqMeta ? sqMeta.name.replace('Escuadrón ', '') : `Eq.${mvp.team + 1}`;
+        const profile = this.squadProfiles.find((p) => p.index === mvp.team);
+        const rawName = profile?.name || sqMeta?.name || `Eq.${mvp.team + 1}`;
+        const teamTag = rawName.replace('Escuadrón ', '');
         mvpName = `${teamTag} #${(mvp.id % 5) + 1} (${mvp.kills} bajas)`;
       }
     }
@@ -4601,5 +4694,176 @@ export class ArenaPhysicsEngine {
       }
     }
     return out;
+  }
+
+  public setMatchMode(mode: MatchMode): void {
+    this.matchMode = mode;
+    this.objectives = createInitialObjectives(mode, this.map, this.teamCount, this.navGrid);
+    this.dominationScoreAccum = new Array(this.teamCount).fill(0);
+  }
+
+  public setSquadProfiles(profiles: SquadCustomProfile[]): void {
+    this.squadProfiles = profiles.map((p) => ({
+      ...p,
+      ...(p.slots ? { slots: p.slots.map((sl) => ({ ...sl })) } : {}),
+    }));
+  }
+
+  public getObjectiveSnapshot(): MatchObjectiveState | null {
+    if (!this.objectives) return null;
+    return {
+      mode: this.objectives.mode,
+      targetScore: this.objectives.targetScore,
+      teamScores: this.objectives.teamScores.map((s) => Math.floor(s)),
+      zones: this.objectives.zones.map((z) => ({ ...z, progress: Math.round(z.progress) })),
+      bomb: this.objectives.bomb
+        ? {
+            ...this.objectives.bomb,
+            timer: Math.round(this.objectives.bomb.timer * 10) / 10,
+            defuseProgress: Math.round(this.objectives.bomb.defuseProgress * 100) / 100,
+            sites: this.objectives.bomb.sites.map((st) => ({ ...st })),
+          }
+        : null,
+      firstBloodTeam: this.objectives.firstBloodTeam,
+      firstBloodSoldierId: this.objectives.firstBloodSoldierId,
+    };
+  }
+
+  public getAiTelemetryOverlay(): AiTelemetryOverlay {
+    const mapHeat = this.navGrid.getInfluenceHeatmap(20, 13);
+    const blackboards: AiBlackboardEntry[] = this.squadBlackboards.map((bb, team) => ({
+      team,
+      focusTargetId: bb.focusTarget ? bb.focusTarget.id : -1,
+      suppressorId: bb.suppressorId,
+      flankerId: bb.flankerId,
+      breacherId: bb.breacherId,
+      breachDoorId: bb.breachDoorId,
+      woundedAllyId: bb.woundedAlly ? bb.woundedAlly.id : -1,
+      downedAllyId: bb.downedAlly ? bb.downedAlly.id : -1,
+      hasRecon: bb.hasRecon,
+      contactCount: bb.contacts.size,
+    }));
+    return {
+      cols: mapHeat.cols,
+      rows: mapHeat.rows,
+      heat: mapHeat.heat,
+      blackboards,
+      updatedAt: Date.now(),
+    };
+  }
+
+  private stepObjectives(): number | null {
+    if (!this.objectives) return null;
+    if (this.matchMode === 'domination') {
+      const target = this.objectives.targetScore || DOMINATION_TARGET_SCORE;
+      for (let i = 0; i < this.objectives.zones.length; i++) {
+        const z = this.objectives.zones[i];
+        const present = new Array(this.teamCount).fill(0);
+        for (let sIdx = 0; sIdx < this.soldiers.length; sIdx++) {
+          const s = this.soldiers[sIdx];
+          if (!s.alive || s.downed || s.team < 0 || s.team >= this.teamCount) continue;
+          if (Math.hypot(s.x - z.x, s.y - z.y) <= z.radius) {
+            present[s.team] += 1;
+          }
+        }
+        const activeTeams: number[] = [];
+        for (let t = 0; t < this.teamCount; t++) {
+          if (present[t] > 0) activeTeams.push(t);
+        }
+        if (activeTeams.length > 1) {
+          z.contested = true;
+          z.capturingTeam = -1;
+        } else if (activeTeams.length === 1) {
+          const capTeam = activeTeams[0];
+          const rate = 26 + Math.min(2, present[capTeam] - 1) * 12;
+          z.contested = false;
+          z.capturingTeam = capTeam;
+          if (z.ownerTeam === capTeam) {
+            z.progress = Math.min(100, z.progress + rate * DT);
+          } else {
+            z.progress -= rate * DT;
+            if (z.progress <= 0) {
+              z.ownerTeam = capTeam;
+              z.progress = Math.min(100, Math.abs(z.progress));
+            }
+          }
+        } else {
+          z.contested = false;
+          z.capturingTeam = -1;
+        }
+
+        if (z.ownerTeam >= 0 && z.ownerTeam < this.teamCount && !z.contested) {
+          this.dominationScoreAccum[z.ownerTeam] = (this.dominationScoreAccum[z.ownerTeam] ?? 0) + 1.45 * DT;
+          if (this.dominationScoreAccum[z.ownerTeam] >= 1) {
+            const inc = Math.floor(this.dominationScoreAccum[z.ownerTeam]);
+            this.dominationScoreAccum[z.ownerTeam] -= inc;
+            this.objectives.teamScores[z.ownerTeam] = Math.min(
+              target,
+              (this.objectives.teamScores[z.ownerTeam] ?? 0) + inc
+            );
+          }
+        }
+      }
+      for (let t = 0; t < this.teamCount; t++) {
+        if ((this.objectives.teamScores[t] ?? 0) >= target) {
+          return t;
+        }
+      }
+      return null;
+    }
+
+    if (this.matchMode === 'demolition' && this.objectives.bomb) {
+      const bomb = this.objectives.bomb;
+      if (bomb.phase === 'idle') {
+        const picker = this.soldiers.find(
+          (s) => s.alive && !s.downed && s.team === bomb.attackerTeam && Math.hypot(s.x - bomb.x, s.y - bomb.y) <= 58
+        );
+        if (picker) {
+          bomb.phase = 'carried';
+          bomb.carrierId = picker.id;
+        }
+      } else if (bomb.phase === 'carried') {
+        const carrier = this.soldiers.find((s) => s.id === bomb.carrierId);
+        if (!carrier || !carrier.alive || carrier.downed) {
+          bomb.phase = 'idle';
+          bomb.carrierId = -1;
+        } else {
+          bomb.x = Math.round(carrier.x);
+          bomb.y = Math.round(carrier.y);
+          const site = bomb.sites.find((st) => Math.hypot(carrier.x - st.x, carrier.y - st.y) <= st.radius);
+          if (site) {
+            bomb.phase = 'planted';
+            bomb.carrierId = -1;
+            bomb.siteLabel = site.label;
+            bomb.x = site.x;
+            bomb.y = site.y;
+            bomb.timer = BOMB_FUSE_SECONDS;
+            bomb.maxTimer = BOMB_FUSE_SECONDS;
+            bomb.defuseProgress = 0;
+          }
+        }
+      } else if (bomb.phase === 'planted') {
+        const defuser = this.soldiers.find(
+          (s) => s.alive && !s.downed && s.team === bomb.defenderTeam && Math.hypot(s.x - bomb.x, s.y - bomb.y) <= 56
+        );
+        if (defuser) {
+          bomb.defuseProgress = Math.min(1, bomb.defuseProgress + DT / BOMB_DEFUSE_SECONDS);
+          if (bomb.defuseProgress >= 1) {
+            bomb.phase = 'defused';
+            this.objectives.teamScores[bomb.defenderTeam] = 1;
+            return bomb.defenderTeam;
+          }
+        } else {
+          bomb.defuseProgress = Math.max(0, bomb.defuseProgress - DT * 0.25);
+        }
+        bomb.timer = Math.max(0, bomb.timer - DT);
+        if (bomb.timer <= 0) {
+          bomb.phase = 'detonated';
+          this.objectives.teamScores[bomb.attackerTeam] = 1;
+          return bomb.attackerTeam;
+        }
+      }
+    }
+    return null;
   }
 }

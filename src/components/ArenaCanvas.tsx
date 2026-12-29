@@ -1,6 +1,7 @@
 import React, { useEffect, useRef } from 'react';
 import {
   AI_STATE_LABELS,
+  AiTelemetryOverlay,
   AirstrikeSnapshot,
   ArenaDoor,
   ArenaEventSnapshot,
@@ -10,6 +11,7 @@ import {
   DoorSnapshot,
   DroneSnapshot,
   FireZoneSnapshot,
+  MatchObjectiveState,
   ProjectileSnapshot,
   ROLE_LABELS,
   RoomPhase,
@@ -41,6 +43,9 @@ interface ArenaCanvasProps {
   onSelectSoldier: (id: number) => void;
   showSensors: boolean;
   showAiDebug?: boolean;
+  showAiOverlay?: boolean;
+  objectivesRef?: React.MutableRefObject<MatchObjectiveState | null>;
+  aiOverlayRef?: React.MutableRefObject<AiTelemetryOverlay | null>;
   generation: number;
   phase: RoomPhase;
 }
@@ -1430,6 +1435,9 @@ export const ArenaCanvas: React.FC<ArenaCanvasProps> = ({
   onSelectSoldier,
   showSensors,
   showAiDebug = false,
+  showAiOverlay = false,
+  objectivesRef,
+  aiOverlayRef,
   generation,
   phase,
 }) => {
@@ -2506,6 +2514,116 @@ export const ArenaCanvas: React.FC<ArenaCanvasProps> = ({
         if (!activeGrenadeIds.has(gid)) {
           grenadePrevVel.delete(gid);
         }
+      }
+
+      // Superposición de objetivos (Dominación / Demolición)
+      const obj = objectivesRef?.current;
+      if (obj) {
+        if (obj.mode === 'domination') {
+          for (const z of obj.zones) {
+            const ownerMeta = z.ownerTeam >= 0 ? squadsMeta.find((s) => s.index === z.ownerTeam) : null;
+            const zColor = z.contested ? '#F59E0B' : ownerMeta?.color ?? '#94A3B8';
+            ctx.save();
+            ctx.globalAlpha = 0.16;
+            ctx.fillStyle = zColor;
+            ctx.beginPath();
+            ctx.arc(z.x, z.y, z.radius, 0, Math.PI * 2);
+            ctx.fill();
+            ctx.globalAlpha = 0.9;
+            ctx.strokeStyle = zColor;
+            ctx.lineWidth = z.contested ? 3 : 2;
+            ctx.setLineDash(z.contested ? [8, 6] : []);
+            ctx.beginPath();
+            ctx.arc(z.x, z.y, z.radius, 0, Math.PI * 2);
+            ctx.stroke();
+            ctx.setLineDash([]);
+            if (z.progress > 0) {
+              ctx.lineWidth = 4;
+              ctx.beginPath();
+              ctx.arc(z.x, z.y, z.radius - 6, -Math.PI / 2, -Math.PI / 2 + (z.progress / 100) * Math.PI * 2);
+              ctx.stroke();
+            }
+            ctx.font = 'bold 20px "Chakra Petch", sans-serif';
+            ctx.textAlign = 'center';
+            ctx.textBaseline = 'middle';
+            ctx.fillStyle = '#FFFFFF';
+            ctx.fillText(z.contested ? `${z.label}!` : z.label, z.x, z.y);
+            ctx.restore();
+          }
+        } else if (obj.mode === 'demolition' && obj.bomb) {
+          const bomb = obj.bomb;
+          for (const site of bomb.sites) {
+            const isPlantedHere = bomb.phase === 'planted' && bomb.siteLabel === site.label;
+            ctx.save();
+            ctx.strokeStyle = isPlantedHere ? '#F43F5E' : '#F59E0B';
+            ctx.lineWidth = isPlantedHere ? 3 : 2;
+            ctx.setLineDash([7, 5]);
+            ctx.beginPath();
+            ctx.arc(site.x, site.y, site.radius, 0, Math.PI * 2);
+            ctx.stroke();
+            ctx.setLineDash([]);
+            ctx.font = 'bold 18px "Chakra Petch", sans-serif';
+            ctx.textAlign = 'center';
+            ctx.textBaseline = 'middle';
+            ctx.fillStyle = isPlantedHere ? '#FDA4AF' : '#FDE68A';
+            ctx.fillText(isPlantedHere ? `${site.label} · ${bomb.timer.toFixed(1)}s` : `Sitio ${site.label}`, site.x, site.y);
+            ctx.restore();
+          }
+          if (bomb.phase === 'idle' || bomb.phase === 'planted' || bomb.phase === 'carried') {
+            ctx.save();
+            ctx.fillStyle = bomb.phase === 'planted' ? '#F43F5E' : '#F59E0B';
+            ctx.beginPath();
+            ctx.arc(bomb.x, bomb.y, bomb.phase === 'planted' ? 11 : 8, 0, Math.PI * 2);
+            ctx.fill();
+            if (bomb.phase === 'planted' && bomb.defuseProgress > 0) {
+              ctx.strokeStyle = '#10B981';
+              ctx.lineWidth = 4;
+              ctx.beginPath();
+              ctx.arc(bomb.x, bomb.y, 18, -Math.PI / 2, -Math.PI / 2 + bomb.defuseProgress * Math.PI * 2);
+              ctx.stroke();
+            }
+            ctx.restore();
+          }
+        }
+      }
+
+      // Vista IA en vivo: mapa de calor de influencia + pizarra táctica de escuadrón
+      const aiOverlay = showAiOverlay ? aiOverlayRef?.current : null;
+      if (aiOverlay && aiOverlay.cols > 0 && aiOverlay.rows > 0) {
+        const cellW = arenaMap.width / aiOverlay.cols;
+        const cellH = arenaMap.height / aiOverlay.rows;
+        ctx.save();
+        for (let r = 0; r < aiOverlay.rows; r++) {
+          for (let c = 0; c < aiOverlay.cols; c++) {
+            const val = aiOverlay.heat[r * aiOverlay.cols + c] ?? 0;
+            if (val < 6) continue;
+            const alpha = Math.min(0.42, (val / 100) * 0.42);
+            ctx.fillStyle = val > 65 ? `rgba(244, 63, 94, ${alpha.toFixed(2)})` : val > 35 ? `rgba(245, 158, 11, ${alpha.toFixed(2)})` : `rgba(6, 182, 212, ${alpha.toFixed(2)})`;
+            ctx.fillRect(c * cellW, r * cellH, cellW, cellH);
+          }
+        }
+        const liveSols = soldiersRef.current;
+        for (const bb of aiOverlay.blackboards) {
+          const sq = squadsMeta.find((s) => s.index === bb.team);
+          const color = sq?.color ?? '#06B6D4';
+          const focusTarget = bb.focusTargetId >= 0 ? liveSols.find((s) => s.id === bb.focusTargetId && s.alive) : null;
+          if (focusTarget) {
+            ctx.strokeStyle = color;
+            ctx.lineWidth = 1.6;
+            ctx.setLineDash([4, 4]);
+            for (const roleId of [bb.suppressorId, bb.flankerId, bb.breacherId]) {
+              if (roleId < 0) continue;
+              const actor = liveSols.find((s) => s.id === roleId && s.alive);
+              if (!actor) continue;
+              ctx.beginPath();
+              ctx.moveTo(actor.x, actor.y);
+              ctx.lineTo(focusTarget.x, focusTarget.y);
+              ctx.stroke();
+            }
+            ctx.setLineDash([]);
+          }
+        }
+        ctx.restore();
       }
 
       ctx.restore();

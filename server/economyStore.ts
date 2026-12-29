@@ -1,14 +1,44 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import {
+  ACHIEVEMENTS_CATALOG,
+  AchievementId,
+  AchievementState,
   GameMode,
   MapOrTrackKey,
+  MISSIONS_CATALOG,
+  MissionId,
+  MissionProgress,
+  ProgressionSnapshot,
   PublicMatchSummary,
   PublicTrackRecordSummary,
   RaceFinishPayload,
   SQUAD_ROSTER,
   WeatherMode,
 } from '../shared/types.ts';
+
+interface StoredProgression {
+  dayKey: string;
+  missionProgress: Record<string, number>;
+  missionClaimed: Record<string, boolean>;
+  achProgress: Record<string, number>;
+  achClaimed: Record<string, boolean>;
+}
+
+export type ProgressionEventKind =
+  | 'bet_placed'
+  | 'bet_won'
+  | 'side_bet_won'
+  | 'duel_started'
+  | 'duel_completed'
+  | 'mode_special_played'
+  | 'custom_squad_saved'
+  | 'tournament_final'
+  | 'high_roller_bet';
+
+function getTodayDayKey(nowMs = Date.now()): string {
+  return new Date(nowMs).toISOString().slice(0, 10);
+}
 
 export interface ServerUserAccount {
   uid: string;
@@ -55,6 +85,7 @@ export interface PersistedEconomyState {
   matches: PublicMatchSummary[];
   bets: ServerBetRecord[];
   trackRecords: Record<string, PublicTrackRecordSummary>;
+  progression?: Record<string, StoredProgression>;
 }
 
 const STARTING_CREDITS = 1000;
@@ -80,6 +111,7 @@ export class EconomyStore {
   private matches: PublicMatchSummary[] = [];
   private bets: ServerBetRecord[] = [];
   private trackRecords = new Map<string, PublicTrackRecordSummary>();
+  private progression = new Map<string, StoredProgression>();
 
   constructor(storePath = getDefaultEconomyStorePath()) {
     this.storePath = storePath;
@@ -150,6 +182,19 @@ export class EconomyStore {
           }
         }
       }
+
+      if (parsed.progression && typeof parsed.progression === 'object') {
+        for (const [k, p] of Object.entries(parsed.progression)) {
+          if (!p || typeof p !== 'object') continue;
+          this.progression.set(k, {
+            dayKey: typeof p.dayKey === 'string' ? p.dayKey : getTodayDayKey(),
+            missionProgress: p.missionProgress && typeof p.missionProgress === 'object' ? { ...p.missionProgress } : {},
+            missionClaimed: p.missionClaimed && typeof p.missionClaimed === 'object' ? { ...p.missionClaimed } : {},
+            achProgress: p.achProgress && typeof p.achProgress === 'object' ? { ...p.achProgress } : {},
+            achClaimed: p.achClaimed && typeof p.achClaimed === 'object' ? { ...p.achClaimed } : {},
+          });
+        }
+      }
     } catch (err) {
       console.warn('Advertencia al cargar economía persistente:', err);
     }
@@ -191,6 +236,7 @@ export class EconomyStore {
         matches: this.matches.slice(0, MAX_STORED_MATCHES),
         bets: this.bets.slice(0, MAX_STORED_BETS),
         trackRecords: Object.fromEntries(this.trackRecords.entries()),
+        progression: Object.fromEntries(this.progression.entries()),
       };
       const tmpPath = `${this.storePath}.tmp`;
       fs.writeFileSync(tmpPath, JSON.stringify(state), 'utf8');
@@ -576,5 +622,154 @@ export class EconomyStore {
 
   public getUserBets(uid: string, limitCount = 25): ServerBetRecord[] {
     return this.bets.filter((b) => b.userId === uid).slice(0, limitCount);
+  }
+
+  private getProgressionKey(isGuest: boolean, accountId: string): string {
+    return `${isGuest ? 'g' : 'u'}:${accountId}`;
+  }
+
+  private ensureProgression(isGuest: boolean, accountId: string, nowMs = Date.now()): StoredProgression {
+    const key = this.getProgressionKey(isGuest, accountId);
+    const today = getTodayDayKey(nowMs);
+    let rec = this.progression.get(key);
+    if (!rec) {
+      rec = {
+        dayKey: today,
+        missionProgress: {},
+        missionClaimed: {},
+        achProgress: {},
+        achClaimed: {},
+      };
+      this.progression.set(key, rec);
+    } else if (rec.dayKey !== today) {
+      rec.dayKey = today;
+      rec.missionProgress = {};
+      rec.missionClaimed = {};
+    }
+    return rec;
+  }
+
+  private buildProgressionSnapshot(rec: StoredProgression): ProgressionSnapshot {
+    const missions: MissionProgress[] = MISSIONS_CATALOG.map((m) => {
+      const progress = Math.min(m.target, Math.max(0, Math.floor(rec.missionProgress[m.id] ?? 0)));
+      const claimed = Boolean(rec.missionClaimed[m.id]);
+      const status: MissionProgress['status'] = claimed
+        ? 'claimed'
+        : progress >= m.target
+          ? 'claimable'
+          : 'active';
+      return { ...m, progress, status };
+    });
+    const achievements: AchievementState[] = ACHIEVEMENTS_CATALOG.map((a) => {
+      const progress = Math.min(a.target, Math.max(0, Math.floor(rec.achProgress[a.id] ?? 0)));
+      const unlocked = progress >= a.target;
+      const claimed = Boolean(rec.achClaimed[a.id]);
+      return { ...a, progress, unlocked, claimed };
+    });
+    return { dayKey: rec.dayKey, missions, achievements };
+  }
+
+  public getProgression(isGuest: boolean, accountId: string, nowMs = Date.now()): ProgressionSnapshot {
+    const rec = this.ensureProgression(isGuest, accountId, nowMs);
+    return this.buildProgressionSnapshot(rec);
+  }
+
+  public recordProgressionEvent(
+    isGuest: boolean,
+    accountId: string,
+    event: ProgressionEventKind,
+    amount = 1,
+    nowMs = Date.now()
+  ): ProgressionSnapshot {
+    const rec = this.ensureProgression(isGuest, accountId, nowMs);
+    const inc = Math.max(1, Math.floor(amount));
+    const bumpMission = (id: MissionId) => {
+      rec.missionProgress[id] = (rec.missionProgress[id] ?? 0) + inc;
+    };
+    const bumpAch = (id: AchievementId) => {
+      rec.achProgress[id] = (rec.achProgress[id] ?? 0) + inc;
+    };
+    switch (event) {
+      case 'bet_placed':
+        bumpMission('daily_bets_2');
+        break;
+      case 'bet_won':
+        bumpMission('daily_win_1');
+        bumpAch('ach_first_win');
+        break;
+      case 'side_bet_won':
+        bumpMission('daily_win_1');
+        bumpAch('ach_side_bet_win');
+        break;
+      case 'duel_started':
+        bumpMission('daily_duel_1');
+        break;
+      case 'duel_completed':
+        bumpAch('ach_gen_duel_3');
+        break;
+      case 'mode_special_played':
+        bumpMission('daily_mode_special');
+        break;
+      case 'custom_squad_saved':
+        bumpMission('daily_custom_squad');
+        bumpAch('ach_customizer');
+        break;
+      case 'tournament_final':
+        bumpAch('ach_tournament_champ');
+        break;
+      case 'high_roller_bet':
+        bumpAch('ach_high_roller');
+        break;
+    }
+    this.save();
+    return this.buildProgressionSnapshot(rec);
+  }
+
+  public claimMission(
+    isGuest: boolean,
+    accountId: string,
+    missionId: MissionId,
+    nowMs = Date.now()
+  ): { ok: true; credits: number; reward: number; progression: ProgressionSnapshot } | { ok: false; error: string } {
+    const def = MISSIONS_CATALOG.find((m) => m.id === missionId);
+    if (!def) return { ok: false, error: 'Misión no encontrada.' };
+    const rec = this.ensureProgression(isGuest, accountId, nowMs);
+    if (rec.missionClaimed[missionId]) return { ok: false, error: 'Recompensa ya reclamada.' };
+    if ((rec.missionProgress[missionId] ?? 0) < def.target) {
+      return { ok: false, error: 'Misión aún incompleta.' };
+    }
+    rec.missionClaimed[missionId] = true;
+    const credits = this.adjustCredits(isGuest, accountId, def.rewardCredits, false);
+    this.save();
+    return {
+      ok: true,
+      credits,
+      reward: def.rewardCredits,
+      progression: this.buildProgressionSnapshot(rec),
+    };
+  }
+
+  public claimAchievement(
+    isGuest: boolean,
+    accountId: string,
+    achievementId: AchievementId,
+    nowMs = Date.now()
+  ): { ok: true; credits: number; reward: number; progression: ProgressionSnapshot } | { ok: false; error: string } {
+    const def = ACHIEVEMENTS_CATALOG.find((a) => a.id === achievementId);
+    if (!def) return { ok: false, error: 'Logro no encontrado.' };
+    const rec = this.ensureProgression(isGuest, accountId, nowMs);
+    if (rec.achClaimed[achievementId]) return { ok: false, error: 'Logro ya reclamado.' };
+    if ((rec.achProgress[achievementId] ?? 0) < def.target) {
+      return { ok: false, error: 'Logro aún bloqueado.' };
+    }
+    rec.achClaimed[achievementId] = true;
+    const credits = this.adjustCredits(isGuest, accountId, def.rewardCredits, false);
+    this.save();
+    return {
+      ok: true,
+      credits,
+      reward: def.rewardCredits,
+      progression: this.buildProgressionSnapshot(rec),
+    };
   }
 }

@@ -18,6 +18,8 @@ import {
   WifiOff,
 } from 'lucide-react';
 import {
+  AchievementId,
+  AiTelemetryOverlay,
   AirstrikeKind,
   AirstrikeSnapshot,
   AMMO_CATALOG,
@@ -27,6 +29,7 @@ import {
   ArenaMapKey,
   ArenaSubMode,
   ArenaWeaponKind,
+  BetMarketType,
   DEFAULT_TEAM_COUNT,
   DeployableKind,
   DeployableSnapshot,
@@ -40,7 +43,11 @@ import {
   GraphicsQualitySetting,
   GraphicsQualityTier,
   GrenadeKind,
+  MatchMode,
+  MatchObjectiveState,
+  MissionId,
   OpticKind,
+  ProgressionSnapshot,
   ProjectileSnapshot,
   RaceFinishPayload,
   ROLE_LABELS,
@@ -51,6 +58,7 @@ import {
   SoldierRole,
   SoldierSnapshot,
   SQUAD_ROSTER,
+  SquadCustomProfile,
   TacticalActionKind,
   TrainingReportPayload,
   WEAPON_CATALOG,
@@ -71,6 +79,9 @@ import { ModeSelectScreen } from './components/ModeSelectScreen.tsx';
 import { RaceResultModal } from './components/RaceResultModal.tsx';
 import { RoomsModal } from './components/RoomsModal.tsx';
 import { TrainingReportModal } from './components/TrainingReportModal.tsx';
+import { SquadCustomizerModal } from './components/SquadCustomizerModal.tsx';
+import { MissionsModal } from './components/MissionsModal.tsx';
+import { GenerationDuelModal } from './components/GenerationDuelModal.tsx';
 import { auth, googleAuthProvider } from './lib/firebase.ts';
 import {
   PersistentUserProfile,
@@ -234,6 +245,8 @@ function EvoRaceApp() {
   const destroyedObstaclesRef = useRef<number[]>([]);
   const arenaEventsRef = useRef<ArenaEventSnapshot[]>([]);
   const zoneRadiusRef = useRef<number>(960);
+  const objectivesRef = useRef<MatchObjectiveState | null>(null);
+  const aiOverlayRef = useRef<AiTelemetryOverlay | null>(null);
   const profileRef = useRef<PersistentUserProfile | null>(null);
   const firebaseUserRef = useRef<User | null>(null);
   const guestNicknameRef = useRef<string | null>(null);
@@ -286,6 +299,11 @@ function EvoRaceApp() {
 
   const [roomsOpen, setRoomsOpen] = useState(false);
   const [historyOpen, setHistoryOpen] = useState(false);
+  const [customizerOpen, setCustomizerOpen] = useState(false);
+  const [missionsOpen, setMissionsOpen] = useState(false);
+  const [duelsOpen, setDuelsOpen] = useState(false);
+  const [showAiOverlay, setShowAiOverlay] = useState(false);
+  const [progression, setProgression] = useState<ProgressionSnapshot | null>(null);
   const [finishResult, setFinishResult] = useState<RaceFinishPayload | null>(null);
   const [trainingReportModal, setTrainingReportModal] = useState<TrainingReportPayload | null>(null);
   const [combatLogVersion, setCombatLogVersion] = useState(0);
@@ -546,9 +564,15 @@ function EvoRaceApp() {
         setLeaderboardSoldiers(frame.soldiers);
         setZoneRadius(frame.zoneRadius);
         zoneRadiusRef.current = frame.zoneRadius;
+        if (frame.objectives !== undefined) {
+          objectivesRef.current = frame.objectives;
+        }
       },
       onArenaFrame: (frame) => {
         zoneRadiusRef.current = frame.zoneRadius;
+        if (frame.objectives !== undefined) {
+          objectivesRef.current = frame.objectives;
+        }
         soldiersRef.current = frame.soldiers;
         projectilesRef.current = frame.projectiles;
         smokeCloudsRef.current = frame.smokeClouds;
@@ -591,6 +615,9 @@ function EvoRaceApp() {
         }
       },
       onCredits: (c) => setMyCredits(c),
+      onAiOverlay: (ov) => {
+        aiOverlayRef.current = ov;
+      },
       onFinish: (payload) => {
         setFinishResult(payload);
         soundManager.playVictoryFanfare(
@@ -719,6 +746,9 @@ function EvoRaceApp() {
               simSpeedRef.current = st.simSpeed;
               zoneRadiusRef.current = st.zoneRadius;
               arenaMapRef.current = st.arenaMap;
+              if (st.objectives !== undefined) {
+                objectivesRef.current = st.objectives;
+              }
               if (prevPhase !== 'RACING' && st.phase === 'RACING') {
                 soundManager.playRoundStart();
               }
@@ -775,6 +805,9 @@ function EvoRaceApp() {
             }
             case 'arena:frame': {
               zoneRadiusRef.current = msg.zr;
+              if (msg.obj) {
+                objectivesRef.current = msg.obj as MatchObjectiveState;
+              }
 
               const decodedSoldiers: SoldierSnapshot[] = msg.s.map((arr: any[]) => {
                 const rawPath = Array.isArray(arr[22]) ? arr[22] : [];
@@ -1066,6 +1099,22 @@ function EvoRaceApp() {
             }
             case 'user:credits':
               setMyCredits(msg.credits);
+              break;
+            case 'user:progression':
+              if (msg.progression) setProgression(msg.progression as ProgressionSnapshot);
+              break;
+            case 'room:live_odds':
+              if (msg.liveOdds) {
+                setRoom((prev) => (prev ? { ...prev, liveOdds: msg.liveOdds } : prev));
+              }
+              break;
+            case 'arena:ai_overlay':
+              if (msg.overlay) aiOverlayRef.current = msg.overlay as AiTelemetryOverlay;
+              break;
+            case 'arena:duel_completed':
+              if (msg.result) {
+                showToast(`Duelo finalizado · Ganador: ${msg.result.winnerSide === 'draw' ? 'Empate' : msg.result.winnerSide === 'A' ? msg.result.snapshotALabel : msg.result.snapshotBLabel}`);
+              }
               break;
             case 'user:bonus_claimed': {
               setMyCredits(msg.credits);
@@ -1412,6 +1461,10 @@ function EvoRaceApp() {
           isHostOrGlobal={isHostOrGlobal}
           wsReady={wsReady}
           onSelectMode={handleSelectMode}
+          onSelectMatchMode={(matchMode: MatchMode) => {
+            soundManager.playUiClick();
+            sendWs({ type: 'mode:set', matchMode });
+          }}
           onConfigRoom={(cfg) => {
             soundManager.playUiClick();
             sendWs({ type: 'room:config', ...cfg });
@@ -1423,6 +1476,19 @@ function EvoRaceApp() {
           onOpenHistory={() => {
             soundManager.playUiClick();
             setHistoryOpen(true);
+          }}
+          onOpenMissions={() => {
+            soundManager.playUiClick();
+            sendWs({ type: 'progression:get' });
+            setMissionsOpen(true);
+          }}
+          onOpenCustomizer={() => {
+            soundManager.playUiClick();
+            setCustomizerOpen(true);
+          }}
+          onOpenDuels={() => {
+            soundManager.playUiClick();
+            setDuelsOpen(true);
           }}
           onResumeBattle={() => {
             soundManager.playUiClick();
@@ -1465,6 +1531,51 @@ function EvoRaceApp() {
             handleLaunchTurboTraining(rounds);
           }}
         />
+        {room && (
+          <SquadCustomizerModal
+            open={customizerOpen}
+            squadsMeta={room.squadsMeta || SQUAD_ROSTER}
+            squadProfiles={room.squadProfiles || []}
+            canEdit={isHostOrGlobal && room.phase === 'LOBBY'}
+            onSaveProfile={(profile: SquadCustomProfile) => {
+              sendWs({ type: 'squad:update', profile });
+              showToast('Escuadrón actualizado');
+            }}
+            onResetAll={() => {
+              sendWs({ type: 'squad:reset' });
+              showToast('Escuadrones restaurados');
+            }}
+            onClose={() => setCustomizerOpen(false)}
+          />
+        )}
+        <MissionsModal
+          open={missionsOpen}
+          progression={progression}
+          onClaimMission={(missionId: MissionId) => sendWs({ type: 'mission:claim', missionId })}
+          onClaimAchievement={(achievementId: AchievementId) => sendWs({ type: 'achievement:claim', achievementId })}
+          onClose={() => setMissionsOpen(false)}
+        />
+        {room && (
+          <GenerationDuelModal
+            open={duelsOpen}
+            vault={room.generationVault || []}
+            duelConfig={room.duelConfig ?? null}
+            lastDuelResult={room.lastDuelResult ?? null}
+            canControl={isHostOrGlobal && room.phase !== 'RACING'}
+            currentGeneration={room.arenaGeneration}
+            onSaveSnapshot={(label) => {
+              sendWs({ type: 'vault:save', label });
+              showToast('Generación guardada en bóveda');
+            }}
+            onStartDuel={(snapshotAId, snapshotBId) => {
+              sendWs({ type: 'duel:start', snapshotAId, snapshotBId });
+              setDuelsOpen(false);
+              setScreen('game');
+            }}
+            onStopDuel={() => sendWs({ type: 'duel:stop' })}
+            onClose={() => setDuelsOpen(false)}
+          />
+        )}
       </>
     );
   }
@@ -2047,6 +2158,7 @@ function EvoRaceApp() {
                 onSelectSoldier={handleSelectSoldier}
                 showSensors={showSensorsLocal}
                 showAiDebug={showAiDebug}
+                objectivesRef={objectivesRef}
                 phase={room.phase}
                 qualitySetting={qualitySetting}
                 onResolvedQuality={setResolvedQuality}
@@ -2071,6 +2183,9 @@ function EvoRaceApp() {
                 onSelectSoldier={handleSelectSoldier}
                 showSensors={showSensorsLocal}
                 showAiDebug={showAiDebug}
+                showAiOverlay={showAiOverlay}
+                objectivesRef={objectivesRef}
+                aiOverlayRef={aiOverlayRef}
                 generation={generation}
                 phase={room.phase}
               />
@@ -2200,6 +2315,36 @@ function EvoRaceApp() {
                   }
                 }}
                 onLaunchTurboTraining={handleLaunchTurboTraining}
+                onSelectMatchMode={(matchMode: MatchMode) => {
+                  soundManager.playUiClick();
+                  sendWs({ type: 'mode:set', matchMode });
+                }}
+                onPlaceSideBet={(market: Exclude<BetMarketType, 'winner'>, selection: string, amount: number) => {
+                  soundManager.playBetConfirm();
+                  sendWs({ type: 'bet:side', market, selection, amount });
+                }}
+                onOpenCustomizer={() => {
+                  soundManager.playUiClick();
+                  setCustomizerOpen(true);
+                }}
+                onOpenMissions={() => {
+                  soundManager.playUiClick();
+                  sendWs({ type: 'progression:get' });
+                  setMissionsOpen(true);
+                }}
+                onOpenDuels={() => {
+                  soundManager.playUiClick();
+                  setDuelsOpen(true);
+                }}
+                showAiOverlay={showAiOverlay}
+                onToggleAiOverlay={() => {
+                  soundManager.playUiClick();
+                  setShowAiOverlay((prev) => {
+                    const next = !prev;
+                    sendWs({ type: 'ai:overlay', enabled: next });
+                    return next;
+                  });
+                }}
               />
             </div>
 
@@ -2282,6 +2427,53 @@ function EvoRaceApp() {
           handleLaunchTurboTraining(rounds);
         }}
       />
+
+      {room && (
+        <SquadCustomizerModal
+          open={customizerOpen}
+          squadsMeta={room.squadsMeta || SQUAD_ROSTER}
+          squadProfiles={room.squadProfiles || []}
+          canEdit={isHostOrGlobal && room.phase === 'LOBBY'}
+          onSaveProfile={(profile: SquadCustomProfile) => {
+            sendWs({ type: 'squad:update', profile });
+            showToast('Escuadrón actualizado');
+          }}
+          onResetAll={() => {
+            sendWs({ type: 'squad:reset' });
+            showToast('Escuadrones restaurados');
+          }}
+          onClose={() => setCustomizerOpen(false)}
+        />
+      )}
+
+      <MissionsModal
+        open={missionsOpen}
+        progression={progression}
+        onClaimMission={(missionId: MissionId) => sendWs({ type: 'mission:claim', missionId })}
+        onClaimAchievement={(achievementId: AchievementId) => sendWs({ type: 'achievement:claim', achievementId })}
+        onClose={() => setMissionsOpen(false)}
+      />
+
+      {room && (
+        <GenerationDuelModal
+          open={duelsOpen}
+          vault={room.generationVault || []}
+          duelConfig={room.duelConfig ?? null}
+          lastDuelResult={room.lastDuelResult ?? null}
+          canControl={isHostOrGlobal && room.phase !== 'RACING'}
+          currentGeneration={room.arenaGeneration}
+          onSaveSnapshot={(label) => {
+            sendWs({ type: 'vault:save', label });
+            showToast('Generación guardada en bóveda');
+          }}
+          onStartDuel={(snapshotAId, snapshotBId) => {
+            sendWs({ type: 'duel:start', snapshotAId, snapshotBId });
+            setDuelsOpen(false);
+          }}
+          onStopDuel={() => sendWs({ type: 'duel:stop' })}
+          onClose={() => setDuelsOpen(false)}
+        />
+      )}
     </div>
   );
 }

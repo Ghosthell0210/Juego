@@ -18,6 +18,8 @@ import {
   ArenaSubMode,
   clampTeamCount,
   DEFAULT_TEAM_COUNT,
+  MATCH_MODE_LABELS,
+  MatchMode,
   RoomSnapshot,
   WeatherMode,
 } from '../../shared/types.ts';
@@ -29,6 +31,7 @@ interface ModeSelectScreenProps {
   isHostOrGlobal: boolean;
   wsReady: boolean;
   onSelectMode: (arenaSubMode: ArenaSubMode) => void;
+  onSelectMatchMode?: (matchMode: MatchMode) => void;
   onConfigRoom: (cfg: {
     arenaMapKey?: ArenaMapKey;
     weather?: WeatherMode;
@@ -36,6 +39,9 @@ interface ModeSelectScreenProps {
   }) => void;
   onOpenRooms: () => void;
   onOpenHistory: () => void;
+  onOpenMissions?: () => void;
+  onOpenCustomizer?: () => void;
+  onOpenDuels?: () => void;
   onResumeBattle: () => void;
   onClaimBonus: () => void;
   onLogout: () => void;
@@ -59,15 +65,20 @@ export const ModeSelectScreen: React.FC<ModeSelectScreenProps> = ({
   isHostOrGlobal,
   wsReady,
   onSelectMode,
+  onSelectMatchMode,
   onConfigRoom,
   onOpenRooms,
   onOpenHistory,
+  onOpenMissions,
+  onOpenCustomizer,
+  onOpenDuels,
   onResumeBattle,
   onClaimBonus,
   onLogout,
 }) => {
   const activeMapKey = room?.arenaMap.key ?? 'bunker';
   const activeWeather = room?.weather ?? 'dry';
+  const activeMatchMode: MatchMode = room?.matchMode ?? 'elimination';
   const activeTeamCount = clampTeamCount(room?.teamCount ?? room?.squadsMeta?.length, DEFAULT_TEAM_COUNT);
   const battleInProgress = room?.phase === 'RACING';
 
@@ -270,6 +281,65 @@ export const ModeSelectScreen: React.FC<ModeSelectScreenProps> = ({
                   <CloudRain className="w-3.5 h-3.5" aria-hidden="true" />
                   Tormenta Nocturna
                 </button>
+              </div>
+            </div>
+
+            <div className="space-y-2 pt-2 border-t border-[#243044]">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="text-xs font-semibold text-slate-300">Modo de Juego</span>
+                <span className="text-xs text-slate-400">
+                  {MATCH_MODE_LABELS[activeMatchMode].desc}
+                </span>
+              </div>
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+                {(['elimination', 'domination', 'demolition', 'tournament'] as MatchMode[]).map((m) => {
+                  const active = activeMatchMode === m;
+                  return (
+                    <button
+                      key={m}
+                      type="button"
+                      disabled={!room || !isHostOrGlobal || battleInProgress}
+                      aria-pressed={active}
+                      onClick={() => onSelectMatchMode?.(m)}
+                      className={`min-h-[44px] px-3 rounded-lg border text-xs font-semibold whitespace-nowrap transition-colors disabled:opacity-50 ${focusRing} ${
+                        active
+                          ? 'bg-emerald-400 text-slate-950 border-emerald-300 font-bold'
+                          : 'bg-[#090D16] border-[#243044] text-slate-300 hover:text-white'
+                      }`}
+                    >
+                      {MATCH_MODE_LABELS[m].label}
+                    </button>
+                  );
+                })}
+              </div>
+              <div className="flex flex-wrap gap-2 pt-1">
+                {onOpenCustomizer && (
+                  <button
+                    type="button"
+                    onClick={onOpenCustomizer}
+                    className={`min-h-[40px] px-3 rounded-lg border border-[#243044] bg-[#090D16] hover:border-cyan-400 text-xs font-semibold text-slate-200 whitespace-nowrap ${focusRing}`}
+                  >
+                    Personalizar escuadrones
+                  </button>
+                )}
+                {onOpenMissions && (
+                  <button
+                    type="button"
+                    onClick={onOpenMissions}
+                    className={`min-h-[40px] px-3 rounded-lg border border-[#243044] bg-[#090D16] hover:border-amber-400 text-xs font-semibold text-amber-200 whitespace-nowrap ${focusRing}`}
+                  >
+                    Misiones y logros
+                  </button>
+                )}
+                {onOpenDuels && (
+                  <button
+                    type="button"
+                    onClick={onOpenDuels}
+                    className={`min-h-[40px] px-3 rounded-lg border border-[#243044] bg-[#090D16] hover:border-cyan-400 text-xs font-semibold text-cyan-200 whitespace-nowrap ${focusRing}`}
+                  >
+                    Duelos entre generaciones
+                  </button>
+                )}
               </div>
             </div>
           </section>

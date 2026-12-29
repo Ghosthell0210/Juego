@@ -242,6 +242,29 @@ export class ArenaNavGrid {
     return this.influenceHeat[cell.r * this.cols + cell.c];
   }
 
+  public getInfluenceHeatmap(maxCols = 20, maxRows = 13): { cols: number; rows: number; heat: number[] } {
+    const outCols = Math.max(4, Math.min(this.cols, maxCols));
+    const outRows = Math.max(3, Math.min(this.rows, maxRows));
+    const heat = new Array<number>(outCols * outRows).fill(0);
+    for (let r = 0; r < outRows; r++) {
+      const srcR0 = Math.floor((r * this.rows) / outRows);
+      const srcR1 = Math.max(srcR0 + 1, Math.floor(((r + 1) * this.rows) / outRows));
+      for (let c = 0; c < outCols; c++) {
+        const srcC0 = Math.floor((c * this.cols) / outCols);
+        const srcC1 = Math.max(srcC0 + 1, Math.floor(((c + 1) * this.cols) / outCols));
+        let peak = 0;
+        for (let sr = srcR0; sr < srcR1; sr++) {
+          for (let sc = srcC0; sc < srcC1; sc++) {
+            const v = this.influenceHeat[sr * this.cols + sc];
+            if (v > peak) peak = v;
+          }
+        }
+        heat[r * outCols + c] = Math.min(100, Math.round((peak / 12) * 100));
+      }
+    }
+    return { cols: outCols, rows: outRows, heat };
+  }
+
   public applyInfluenceToHazards(weightScale = 0.45): void {
     for (let i = 0; i < this.dangerCost.length; i++) {
       if (this.influenceHeat[i] > 0.05) {

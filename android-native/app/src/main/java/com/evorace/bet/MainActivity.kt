@@ -119,6 +119,11 @@ import com.evorace.bet.ui.TacticalSurfaceAlt
 import com.evorace.bet.ui.TacticalText
 import com.evorace.bet.ui.TacticalVoid
 import com.evorace.bet.ui.TrainingReportDialog
+import com.evorace.bet.ui.GenerationDuelSheet
+import com.evorace.bet.ui.MissionsAndAchievementsSheet
+import com.evorace.bet.ui.ObjectiveStatusBar
+import com.evorace.bet.ui.SquadCustomizerSheet
+import com.evorace.bet.ui.TournamentBracketStrip
 import com.evorace.bet.ui.parseSquadColor
 import com.evorace.bet.ui.squadColorForTeam
 
@@ -288,6 +293,9 @@ private fun EvoRaceNativeScreen(
     val trainingReport by vm.trainingReport.collectAsState()
     val publicSummary by vm.publicSummary.collectAsState()
     val loadingSummary by vm.loadingSummary.collectAsState()
+    val progression by vm.progression.collectAsState()
+    val aiOverlay by vm.aiOverlay.collectAsState()
+    val showAiOverlay by vm.showAiOverlay.collectAsState()
 
     val snackbarHostState = remember { SnackbarHostState() }
     var showServerDialog by remember { mutableStateOf(false) }
@@ -297,6 +305,9 @@ private fun EvoRaceNativeScreen(
     var showOperatorsSheet by remember { mutableStateOf(false) }
     var showStatsSheet by remember { mutableStateOf(false) }
     var showAccountDialog by remember { mutableStateOf(false) }
+    var showSquadCustomizerSheet by remember { mutableStateOf(false) }
+    var showMissionsSheet by remember { mutableStateOf(false) }
+    var showDuelSheet by remember { mutableStateOf(false) }
     var dismissedFinishTimeMs by remember { mutableStateOf<Long?>(null) }
     var viewMode by remember { mutableStateOf(ArenaViewMode.VIEW_2D) }
     var graphicsBackend by remember { mutableStateOf<String?>(null) }
@@ -601,6 +612,16 @@ private fun EvoRaceNativeScreen(
                 }
             }
 
+            // Mode objective status bar (Domination / Demolition) & Tournament bracket strip
+            roomState.objectives?.let { obj ->
+                if (obj.mode == "domination" || obj.mode == "demolition") {
+                    ObjectiveStatusBar(objectives = obj, squadsMeta = roomState.squadsMeta)
+                }
+            }
+            roomState.tournament?.let { bracket ->
+                TournamentBracketStrip(bracket = bracket, squadsMeta = roomState.squadsMeta)
+            }
+
             // Main hardware-accelerated Arena viewport (Vulkan PBR 3D / Helmet POV / Tactical 2D)
             Box(
                 modifier = Modifier
@@ -614,7 +635,10 @@ private fun EvoRaceNativeScreen(
                         squadsMeta = roomState.squadsMeta,
                         focusedSoldierId = focusedId,
                         weather = roomState.weather,
-                        onSelectSoldier = vm::setFocusedSoldier
+                        onSelectSoldier = vm::setFocusedSoldier,
+                        objectives = roomState.objectives,
+                        aiOverlay = aiOverlay,
+                        showAiOverlay = showAiOverlay
                     )
                 } else {
                     ArenaVulkan3DView(
@@ -745,6 +769,22 @@ private fun EvoRaceNativeScreen(
                             )
                         }
                     }
+                    // Live AI tactical heatmap & blackboard vector toggle
+                    Surface(
+                        onClick = { vm.toggleAiOverlay() },
+                        color = if (showAiOverlay) TacticalAmber else Color(0xCC0B0F19),
+                        shape = RoundedCornerShape(6.dp),
+                        border = BorderStroke(1.dp, if (showAiOverlay) TacticalAmber else TacticalBorder)
+                    ) {
+                        Text(
+                            text = "IA",
+                            color = if (showAiOverlay) TacticalVoid else TacticalAmber,
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.Bold,
+                            fontFamily = FontFamily.Monospace,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp)
+                        )
+                    }
                 }
 
                 // Quick operator cycle button in Helmet POV mode
@@ -830,6 +870,57 @@ private fun EvoRaceNativeScreen(
                     onClick = { showAccountDialog = true },
                     modifier = Modifier.weight(1f)
                 )
+            }
+            // Secondary quick-access row for v2 expansion features
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(TacticalBg)
+                    .padding(horizontal = 8.dp, vertical = 2.dp)
+            ) {
+                Surface(
+                    onClick = { showSquadCustomizerSheet = true },
+                    color = TacticalSurface,
+                    shape = RoundedCornerShape(6.dp),
+                    border = BorderStroke(1.dp, TacticalBorder),
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(34.dp)
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        Text("Escuadrones", color = TacticalCyan, fontSize = 10.sp, fontWeight = FontWeight.SemiBold)
+                    }
+                }
+                Surface(
+                    onClick = {
+                        vm.requestProgression()
+                        showMissionsSheet = true
+                    },
+                    color = TacticalSurface,
+                    shape = RoundedCornerShape(6.dp),
+                    border = BorderStroke(1.dp, TacticalBorder),
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(34.dp)
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        Text("Misiones", color = TacticalAmber, fontSize = 10.sp, fontWeight = FontWeight.SemiBold)
+                    }
+                }
+                Surface(
+                    onClick = { showDuelSheet = true },
+                    color = TacticalSurface,
+                    shape = RoundedCornerShape(6.dp),
+                    border = BorderStroke(1.dp, TacticalBorder),
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(34.dp)
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        Text("Duelos IA", color = TacticalEmerald, fontSize = 10.sp, fontWeight = FontWeight.SemiBold)
+                    }
+                }
             }
 
             // Bottom action dock
@@ -955,7 +1046,8 @@ private fun EvoRaceNativeScreen(
             onSelectTeamCount = vm::sendConfigureTeamCount,
             onStartTraining = vm::sendStartTraining,
             onStopTraining = vm::sendStopTraining,
-            onResetEvolution = vm::sendResetEvolution
+            onResetEvolution = vm::sendResetEvolution,
+            onSelectMatchMode = vm::sendSetMatchMode
         )
     }
 
@@ -967,7 +1059,8 @@ private fun EvoRaceNativeScreen(
             onDismiss = { showBetSheet = false },
             onPlaceBet = vm::sendPlaceBet,
             onCancelBet = vm::sendCancelBet,
-            onClaimBonus = vm::sendClaimBonus
+            onClaimBonus = vm::sendClaimBonus,
+            onPlaceSideBet = vm::sendPlaceSideBet
         )
     }
 
@@ -1027,6 +1120,39 @@ private fun EvoRaceNativeScreen(
                 dismissedFinishTimeMs = finishInfo.finishTimeMs
                 vm.sendNextRound()
             }
+        )
+    }
+
+    if (showSquadCustomizerSheet) {
+        SquadCustomizerSheet(
+            squadsMeta = roomState.squadsMeta,
+            profiles = roomState.squadProfiles,
+            onDismiss = { showSquadCustomizerSheet = false },
+            onSaveProfile = vm::sendUpdateSquadProfile,
+            onResetAll = vm::sendResetSquadProfiles
+        )
+    }
+
+    if (showMissionsSheet) {
+        MissionsAndAchievementsSheet(
+            progression = progression,
+            offlineMode = offlineMode,
+            onDismiss = { showMissionsSheet = false },
+            onClaimMission = vm::sendClaimMission,
+            onClaimAchievement = vm::sendClaimAchievement
+        )
+    }
+
+    if (showDuelSheet) {
+        GenerationDuelSheet(
+            vault = roomState.generationVault,
+            duelConfig = roomState.duelConfig,
+            lastResult = roomState.lastDuelResult,
+            offlineMode = offlineMode,
+            onDismiss = { showDuelSheet = false },
+            onSaveSnapshot = vm::sendSaveGenerationSnapshot,
+            onStartDuel = vm::sendStartGenerationDuel,
+            onStopDuel = vm::sendStopGenerationDuel
         )
     }
 }

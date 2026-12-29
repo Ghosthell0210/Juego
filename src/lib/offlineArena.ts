@@ -2,6 +2,13 @@ import { generateArenaMap } from '../../server/arenaMaps.ts';
 import { ArenaBrain, evolveArenaSquads, fitBrainsToTeamCount } from '../../server/arenaNeural.ts';
 import { ArenaPhysicsEngine } from '../../server/arenaPhysics.ts';
 import {
+  advanceTournamentBracket,
+  buildTournamentBracket,
+  computeLiveOdds,
+} from '../../server/matchObjectives.ts';
+import {
+  AiTelemetryOverlay,
+  applySquadProfiles,
   ArenaEventSnapshot,
   ArenaMapKey,
   ArenaSubMode,
@@ -14,15 +21,20 @@ import {
   FireZoneSnapshot,
   FitnessHistoryPoint,
   getSquadsMeta,
+  MatchMode,
+  MatchObjectiveState,
   ProjectileSnapshot,
   RaceFinishPayload,
   RoomBetSummary,
   RoomPhase,
   RoomSnapshot,
+  sanitizeSquadCustomProfile,
   SQUAD_ROSTER,
   SimSpeed,
   SmokeCloudSnapshot,
   SoldierSnapshot,
+  SquadCustomProfile,
+  TournamentBracket,
   WeatherMode,
 } from '../../shared/types.ts';
 
@@ -41,6 +53,8 @@ interface OfflinePersistedState {
   teamCount: number;
   weather: WeatherMode;
   arenaSubMode: ArenaSubMode;
+  matchMode?: MatchMode;
+  squadProfiles?: SquadCustomProfile[];
   history: FitnessHistoryPoint[];
 }
 
@@ -56,6 +70,7 @@ export interface OfflineFramePayload {
   destroyedObstacleIds: number[];
   events: ArenaEventSnapshot[];
   zoneRadius: number;
+  objectives?: MatchObjectiveState | null;
 }
 
 export interface OfflineCallbacks {
@@ -64,6 +79,7 @@ export interface OfflineCallbacks {
   onArenaFrame: (frame: OfflineFramePayload) => void;
   onCredits: (credits: number) => void;
   onFinish: (payload: RaceFinishPayload) => void;
+  onAiOverlay?: (overlay: AiTelemetryOverlay) => void;
   onToast?: (msg: string) => void;
 }
 
@@ -95,6 +111,8 @@ function loadOfflineState(): OfflinePersistedState {
       teamCount: clampTeamCount(parsed.teamCount, fallback.teamCount),
       weather: parsed.weather ?? fallback.weather,
       arenaSubMode: parsed.arenaSubMode ?? fallback.arenaSubMode,
+      matchMode: parsed.matchMode ?? 'elimination',
+      squadProfiles: Array.isArray(parsed.squadProfiles) ? parsed.squadProfiles : [],
       history: Array.isArray(parsed.history) ? parsed.history.slice(-120) : [],
     };
   } catch {
@@ -124,6 +142,8 @@ export class OfflineArenaController {
   private tickHandle: number | null = null;
   private tickCount = 0;
   private autoResetAt = 0;
+  private tournament: TournamentBracket | null = null;
+  private aiOverlayEnabled = false;
   private readonly callbacks: OfflineCallbacks;
 
   constructor(callbacks: OfflineCallbacks) {
@@ -131,6 +151,12 @@ export class OfflineArenaController {
     this.persisted = loadOfflineState();
     const map = generateArenaMap(this.persisted.mapKey, this.arenaSeed, this.persisted.teamCount);
     this.engine = new ArenaPhysicsEngine(map, this.persisted.weather, undefined, this.persisted.arenaSubMode);
+    this.engine.setMatchMode(this.persisted.matchMode ?? 'elimination');
+    this.engine.setSquadProfiles(this.persisted.squadProfiles ?? []);
+    this.engine.reset(map, this.persisted.weather, undefined, this.persisted.arenaSubMode);
+    if (this.persisted.matchMode === 'tournament') {
+      this.tournament = buildTournamentBracket(this.persisted.teamCount);
+    }
     this.brains = this.engine.soldiers.map((s) => s.brain);
   }
 
@@ -280,6 +306,52 @@ export class OfflineArenaController {
         this.resetRound(false);
         return true;
 
+      case 'mode:set': {
+        const m = msg.matchMode;
+        if (m === 'elimination' || m === 'domination' || m === 'demolition' || m === 'tournament') {
+          this.persisted.matchMode = m;
+          if (m === 'demolition' && this.persisted.teamCount !== 2) {
+            this.persisted.teamCount = 2;
+          }
+          this.tournament = m === 'tournament' ? buildTournamentBracket(this.persisted.teamCount) : null;
+          saveOfflineState(this.persisted);
+          this.resetRound(true);
+        }
+        return true;
+      }
+
+      case 'squad:update': {
+        if (msg.profile && typeof msg.profile === 'object') {
+          const raw = msg.profile as Partial<SquadCustomProfile>;
+          const clean = sanitizeSquadCustomProfile(raw, typeof raw.index === 'number' ? raw.index : 0);
+          const list = [...(this.persisted.squadProfiles ?? [])];
+          const existingIdx = list.findIndex((p) => p.index === clean.index);
+          if (existingIdx >= 0) list[existingIdx] = clean;
+          else list.push(clean);
+          this.persisted.squadProfiles = list;
+          this.engine.setSquadProfiles(list);
+          saveOfflineState(this.persisted);
+          this.resetRound(this.phase === 'LOBBY');
+        }
+        return true;
+      }
+
+      case 'squad:reset': {
+        this.persisted.squadProfiles = [];
+        this.engine.setSquadProfiles([]);
+        saveOfflineState(this.persisted);
+        this.resetRound(this.phase === 'LOBBY');
+        return true;
+      }
+
+      case 'ai:overlay': {
+        this.aiOverlayEnabled = msg.enabled === true;
+        if (this.aiOverlayEnabled) {
+          this.callbacks.onAiOverlay?.(this.engine.getAiTelemetryOverlay());
+        }
+        return true;
+      }
+
       default:
         return true;
     }
@@ -307,6 +379,9 @@ export class OfflineArenaController {
 
     if (this.tickCount % 2 === 0) {
       this.callbacks.onArenaFrame(this.buildFrame(this.engine.drainEvents()));
+    }
+    if (this.tickCount % 8 === 0 && this.aiOverlayEnabled) {
+      this.callbacks.onAiOverlay?.(this.engine.getAiTelemetryOverlay());
     }
     if (this.tickCount % 20 === 0) {
       this.emitRoomState();
@@ -390,6 +465,9 @@ export class OfflineArenaController {
       settlements,
     };
     this.lastFinish = finishPayload;
+    if (this.persisted.matchMode === 'tournament' && this.tournament) {
+      this.tournament = advanceTournamentBracket(this.tournament, winnerTeam);
+    }
     this.autoResetAt = Date.now() + 8500;
     this.callbacks.onFinish(finishPayload);
     this.emitRoomState();
@@ -405,7 +483,12 @@ export class OfflineArenaController {
           this.persisted.arenaSubMode === 'rookie'
         )
       : undefined;
+    this.engine.setMatchMode(this.persisted.matchMode ?? 'elimination');
+    this.engine.setSquadProfiles(this.persisted.squadProfiles ?? []);
     this.engine.reset(map, this.persisted.weather, nextBrains, this.persisted.arenaSubMode);
+    if (this.persisted.matchMode === 'tournament' && this.tournament && !this.tournament.active) {
+      this.tournament = buildTournamentBracket(this.persisted.teamCount);
+    }
     this.brains = this.engine.soldiers.map((s) => s.brain);
     this.phase = keepLobby ? 'LOBBY' : 'RACING';
     this.lastFinish = null;
@@ -427,6 +510,7 @@ export class OfflineArenaController {
       destroyedObstacleIds: this.engine.getDestroyedObstacleIds(),
       events,
       zoneRadius: Math.round(this.engine.zoneRadius),
+      objectives: this.engine.getObjectiveSnapshot(),
     };
   }
 
@@ -472,7 +556,7 @@ export class OfflineArenaController {
       ],
       bets: this.bet ? [this.bet] : [],
       carPools,
-      squadsMeta: getSquadsMeta(teamCount),
+      squadsMeta: applySquadProfiles(getSquadsMeta(teamCount), this.persisted.squadProfiles),
       arenaMap: this.engine.map,
       lastFinish: this.lastFinish,
       arenaFitnessHistory: this.persisted.history,
@@ -483,6 +567,25 @@ export class OfflineArenaController {
         startGeneration: this.persisted.generation,
       },
       lastTrainingReport: null,
+      matchMode: this.persisted.matchMode ?? 'elimination',
+      objectives: this.engine.getObjectiveSnapshot() ?? undefined,
+      tournament: this.tournament,
+      liveOdds: computeLiveOdds({
+        soldiers: this.engine.soldiers.map((s) => ({
+          team: s.team,
+          alive: s.alive,
+          downed: s.downed,
+          hp: s.hp,
+          maxHp: s.maxHp,
+          armor: s.armor,
+          weaponId: s.weaponId,
+        })),
+        teamCount,
+        pools: carPools,
+        objectives: this.engine.objectives,
+        phase: this.phase,
+      }),
+      squadProfiles: this.persisted.squadProfiles ?? [],
     };
     this.callbacks.onRoomState(snapshot);
   }

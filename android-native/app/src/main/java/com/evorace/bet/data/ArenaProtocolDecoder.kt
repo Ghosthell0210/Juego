@@ -139,7 +139,17 @@ object ArenaProtocolDecoder {
             trainingActive = tbObj?.optBoolean("active", false) ?: false,
             trainingCompletedRounds = tbObj?.optInt("completedRounds", 0) ?: 0,
             trainingTargetRounds = tbObj?.optInt("targetRounds", 0) ?: 0,
-            arenaFitnessHistory = decodeFitnessHistory(obj.optJSONArray("arenaFitnessHistory"))
+            arenaFitnessHistory = decodeFitnessHistory(obj.optJSONArray("arenaFitnessHistory")),
+            matchMode = obj.optString("matchMode", "elimination"),
+            objectives = obj.optJSONObject("objectives")?.let { decodeObjectives(it) },
+            tournament = obj.optJSONObject("tournament")?.let { decodeTournament(it) },
+            liveOdds = obj.optJSONObject("liveOdds")?.let { decodeLiveOdds(it) },
+            sideBets = decodeSideBets(obj.optJSONArray("sideBets")),
+            squadProfiles = decodeSquadProfiles(obj.optJSONArray("squadProfiles")),
+            duelConfig = obj.optJSONObject("duelConfig")?.let { decodeDuelConfig(it) },
+            lastDuelResult = obj.optJSONObject("lastDuelResult")?.let { decodeDuelResult(it) },
+            generationVault = decodeGenerationVault(obj.optJSONArray("generationVault")),
+            aiOverlaySubscribers = obj.optInt("aiOverlaySubscribers", 0)
         )
     }
 
@@ -681,7 +691,335 @@ object ArenaProtocolDecoder {
             events = events,
             zoneRadius = msg.optDouble("zr", 960.0).toFloat(),
             elapsedMs = msg.optLong("t", 0L),
-            generation = msg.optInt("gen", 1)
+            generation = msg.optInt("gen", 1),
+            objectives = msg.optJSONObject("obj")?.let { decodeObjectives(it) }
+        )
+    }
+
+    fun decodeObjectives(obj: JSONObject): MatchObjectiveState {
+        val scoresArr = obj.optJSONArray("teamScores")
+        val scores = buildList {
+            if (scoresArr != null) {
+                for (i in 0 until scoresArr.length()) add(scoresArr.optInt(i, 0))
+            }
+        }
+        val zonesArr = obj.optJSONArray("zones")
+        val zones = buildList {
+            if (zonesArr != null) {
+                for (i in 0 until zonesArr.length()) {
+                    val z = zonesArr.optJSONObject(i) ?: continue
+                    add(
+                        CaptureZoneSnapshot(
+                            id = z.optInt("id", i),
+                            label = z.optString("label", "A"),
+                            x = z.optDouble("x", 0.0).toFloat(),
+                            y = z.optDouble("y", 0.0).toFloat(),
+                            radius = z.optDouble("radius", 72.0).toFloat(),
+                            ownerTeam = z.optInt("ownerTeam", -1),
+                            progress = z.optDouble("progress", 0.0).toFloat(),
+                            capturingTeam = z.optInt("capturingTeam", -1),
+                            contested = z.optBoolean("contested", false)
+                        )
+                    )
+                }
+            }
+        }
+        val bombObj = obj.optJSONObject("bomb")
+        val bomb = bombObj?.let { b ->
+            val sitesArr = b.optJSONArray("sites")
+            val sites = buildList {
+                if (sitesArr != null) {
+                    for (i in 0 until sitesArr.length()) {
+                        val s = sitesArr.optJSONObject(i) ?: continue
+                        add(
+                            BombSiteDef(
+                                label = s.optString("label", if (i == 0) "A" else "B"),
+                                x = s.optDouble("x", 0.0).toFloat(),
+                                y = s.optDouble("y", 0.0).toFloat(),
+                                radius = s.optDouble("radius", 56.0).toFloat()
+                            )
+                        )
+                    }
+                }
+            }
+            BombObjectiveSnapshot(
+                phase = b.optString("phase", "idle"),
+                attackerTeam = b.optInt("attackerTeam", 0),
+                defenderTeam = b.optInt("defenderTeam", 1),
+                carrierId = b.optInt("carrierId", -1),
+                x = b.optDouble("x", 0.0).toFloat(),
+                y = b.optDouble("y", 0.0).toFloat(),
+                siteLabel = b.optString("siteLabel", ""),
+                timer = b.optDouble("timer", 0.0).toFloat(),
+                maxTimer = b.optDouble("maxTimer", 18.0).toFloat(),
+                defuseProgress = b.optDouble("defuseProgress", 0.0).toFloat(),
+                sites = sites
+            )
+        }
+        return MatchObjectiveState(
+            mode = obj.optString("mode", "elimination"),
+            targetScore = obj.optInt("targetScore", 100),
+            teamScores = scores,
+            zones = zones,
+            bomb = bomb,
+            firstBloodTeam = obj.optInt("firstBloodTeam", -1),
+            firstBloodSoldierId = obj.optInt("firstBloodSoldierId", -1)
+        )
+    }
+
+    fun decodeTournament(obj: JSONObject): TournamentBracket {
+        val mArr = obj.optJSONArray("matches")
+        val matches = buildList {
+            if (mArr != null) {
+                for (i in 0 until mArr.length()) {
+                    val m = mArr.optJSONObject(i) ?: continue
+                    add(
+                        TournamentMatch(
+                            matchId = m.optString("matchId"),
+                            round = m.optInt("round", 1),
+                            slot = m.optInt("slot", i),
+                            teamA = m.optInt("teamA", -1),
+                            teamB = m.optInt("teamB", -1),
+                            winnerTeam = m.optInt("winnerTeam", -1),
+                            status = m.optString("status", "pending")
+                        )
+                    )
+                }
+            }
+        }
+        return TournamentBracket(
+            active = obj.optBoolean("active", false),
+            totalTeams = obj.optInt("totalTeams", 0),
+            currentRound = obj.optInt("currentRound", 1),
+            activeMatchId = obj.optString("activeMatchId").takeIf { it.isNotBlank() && it != "null" },
+            championTeam = obj.optInt("championTeam", -1),
+            matches = matches
+        )
+    }
+
+    fun decodeLiveOdds(obj: JSONObject): LiveOddsSnapshot {
+        val tArr = obj.optJSONArray("teams")
+        val teams = buildList {
+            if (tArr != null) {
+                for (i in 0 until tArr.length()) {
+                    val t = tArr.optJSONObject(i) ?: continue
+                    add(
+                        TeamLiveOdds(
+                            team = t.optInt("team", i),
+                            probability = t.optDouble("probability", 0.33),
+                            odds = t.optDouble("odds", 2.0),
+                            trend = t.optString("trend", "flat")
+                        )
+                    )
+                }
+            }
+        }
+        val wcObj = obj.optJSONObject("weaponClassOdds")
+        val wcOdds = buildMap<String, Double> {
+            if (wcObj != null) {
+                val keys = wcObj.keys()
+                while (keys.hasNext()) {
+                    val k = keys.next()
+                    put(k, wcObj.optDouble(k, 2.5))
+                }
+            }
+        }
+        return LiveOddsSnapshot(
+            locked = obj.optBoolean("locked", false),
+            lockReason = obj.optString("lockReason").takeIf { it.isNotBlank() && it != "null" },
+            teams = teams,
+            firstBloodOpen = obj.optBoolean("firstBloodOpen", false),
+            weaponClassOdds = wcOdds,
+            updatedAt = obj.optLong("updatedAt", 0L)
+        )
+    }
+
+    fun decodeSideBets(arr: JSONArray?): List<SideBetSummary> = buildList {
+        if (arr == null) return@buildList
+        for (i in 0 until arr.length()) {
+            val b = arr.optJSONObject(i) ?: continue
+            add(
+                SideBetSummary(
+                    betId = b.optString("betId"),
+                    clientId = b.optString("clientId"),
+                    displayName = b.optString("displayName", "Operador"),
+                    market = b.optString("market", "first_blood"),
+                    selection = b.optString("selection"),
+                    selectionLabel = b.optString("selectionLabel"),
+                    amount = b.optInt("amount", 0),
+                    odds = b.optDouble("odds", 1.0),
+                    status = b.optString("status", "open"),
+                    payout = b.optInt("payout", 0)
+                )
+            )
+        }
+    }
+
+    fun decodeSquadProfiles(arr: JSONArray?): List<SquadCustomProfile> = buildList {
+        if (arr == null) return@buildList
+        for (i in 0 until arr.length()) {
+            val p = arr.optJSONObject(i) ?: continue
+            val slotsArr = p.optJSONArray("slots")
+            val slots = buildList {
+                if (slotsArr != null) {
+                    for (j in 0 until slotsArr.length()) {
+                        val s = slotsArr.optJSONObject(j)
+                        if (s == null) {
+                            add(SquadSlotLoadout())
+                        } else {
+                            add(
+                                SquadSlotLoadout(
+                                    weaponId = s.optString("weaponId").takeIf { it.isNotBlank() && it != "null" },
+                                    ammoType = s.optString("ammoType").takeIf { it.isNotBlank() && it != "null" }
+                                )
+                            )
+                        }
+                    }
+                }
+            }
+            add(
+                SquadCustomProfile(
+                    index = p.optInt("index", i),
+                    name = p.optString("name").takeIf { it.isNotBlank() && it != "null" },
+                    colorHex = p.optString("color").takeIf { it.isNotBlank() && it != "null" },
+                    accentHex = p.optString("accent").takeIf { it.isNotBlank() && it != "null" },
+                    slots = slots
+                )
+            )
+        }
+    }
+
+    fun decodeGenerationVault(arr: JSONArray?): List<GenerationSnapshotSummary> = buildList {
+        if (arr == null) return@buildList
+        for (i in 0 until arr.length()) {
+            val s = arr.optJSONObject(i) ?: continue
+            add(
+                GenerationSnapshotSummary(
+                    id = s.optString("id"),
+                    label = s.optString("label", "Gen ${s.optInt("generation", 1)}"),
+                    generation = s.optInt("generation", 1),
+                    bestFitness = s.optDouble("bestFitness", 0.0),
+                    avgFitness = s.optDouble("avgFitness", 0.0),
+                    mutationRate = s.optDouble("mutationRate", 0.0),
+                    savedAt = s.optString("savedAt"),
+                    source = s.optString("source", "manual")
+                )
+            )
+        }
+    }
+
+    fun decodeDuelConfig(obj: JSONObject): DuelConfig = DuelConfig(
+        active = obj.optBoolean("active", false),
+        snapshotAId = obj.optString("snapshotAId"),
+        snapshotALabel = obj.optString("snapshotALabel"),
+        snapshotBId = obj.optString("snapshotBId"),
+        snapshotBLabel = obj.optString("snapshotBLabel")
+    )
+
+    fun decodeDuelResult(obj: JSONObject): DuelResultPayload {
+        fun parseStats(s: JSONObject?): DuelTeamStats = DuelTeamStats(
+            team = s?.optInt("team", 0) ?: 0,
+            label = s?.optString("label", "Equipo") ?: "Equipo",
+            kills = s?.optInt("kills", 0) ?: 0,
+            damage = s?.optInt("damage", 0) ?: 0,
+            survivors = s?.optInt("survivors", 0) ?: 0,
+            fitnessAvg = s?.optDouble("fitnessAvg", 0.0) ?: 0.0
+        )
+        return DuelResultPayload(
+            snapshotAId = obj.optString("snapshotAId"),
+            snapshotALabel = obj.optString("snapshotALabel"),
+            snapshotBId = obj.optString("snapshotBId"),
+            snapshotBLabel = obj.optString("snapshotBLabel"),
+            winnerSide = obj.optString("winnerSide", "draw"),
+            durationMs = obj.optLong("durationMs", 0L),
+            statsA = parseStats(obj.optJSONObject("statsA")),
+            statsB = parseStats(obj.optJSONObject("statsB")),
+            finishedAt = obj.optString("finishedAt")
+        )
+    }
+
+    fun decodeProgression(obj: JSONObject): ProgressionSnapshot {
+        val mArr = obj.optJSONArray("missions")
+        val missions = buildList {
+            if (mArr != null) {
+                for (i in 0 until mArr.length()) {
+                    val m = mArr.optJSONObject(i) ?: continue
+                    add(
+                        MissionProgress(
+                            id = m.optString("id"),
+                            title = m.optString("title"),
+                            description = m.optString("description"),
+                            progress = m.optInt("progress", 0),
+                            target = m.optInt("target", 1),
+                            rewardCredits = m.optInt("rewardCredits", 0),
+                            status = m.optString("status", "active")
+                        )
+                    )
+                }
+            }
+        }
+        val aArr = obj.optJSONArray("achievements")
+        val achievements = buildList {
+            if (aArr != null) {
+                for (i in 0 until aArr.length()) {
+                    val a = aArr.optJSONObject(i) ?: continue
+                    add(
+                        AchievementState(
+                            id = a.optString("id"),
+                            title = a.optString("title"),
+                            description = a.optString("description"),
+                            progress = a.optInt("progress", 0),
+                            target = a.optInt("target", 1),
+                            rewardCredits = a.optInt("rewardCredits", 0),
+                            unlocked = a.optBoolean("unlocked", false),
+                            claimed = a.optBoolean("claimed", false)
+                        )
+                    )
+                }
+            }
+        }
+        return ProgressionSnapshot(
+            dayKey = obj.optString("dayKey"),
+            missions = missions,
+            achievements = achievements
+        )
+    }
+
+    fun decodeAiOverlay(obj: JSONObject): AiTelemetryOverlay {
+        val heatArr = obj.optJSONArray("heat")
+        val heat = buildList {
+            if (heatArr != null) {
+                for (i in 0 until heatArr.length()) add(heatArr.optInt(i, 0))
+            }
+        }
+        val bbArr = obj.optJSONArray("blackboards")
+        val bbs = buildList {
+            if (bbArr != null) {
+                for (i in 0 until bbArr.length()) {
+                    val b = bbArr.optJSONObject(i) ?: continue
+                    add(
+                        AiBlackboardEntry(
+                            team = b.optInt("team", i),
+                            focusTargetId = b.optInt("focusTargetId", -1),
+                            suppressorId = b.optInt("suppressorId", -1),
+                            flankerId = b.optInt("flankerId", -1),
+                            breacherId = b.optInt("breacherId", -1),
+                            breachDoorId = b.optInt("breachDoorId", -1),
+                            woundedAllyId = b.optInt("woundedAllyId", -1),
+                            downedAllyId = b.optInt("downedAllyId", -1),
+                            hasRecon = b.optBoolean("hasRecon", false),
+                            contactCount = b.optInt("contactCount", 0)
+                        )
+                    )
+                }
+            }
+        }
+        return AiTelemetryOverlay(
+            cols = obj.optInt("cols", 20),
+            rows = obj.optInt("rows", 13),
+            heat = heat,
+            blackboards = bbs,
+            updatedAt = obj.optLong("updatedAt", 0L)
         )
     }
 }

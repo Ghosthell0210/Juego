@@ -5,7 +5,16 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createServer as createViteServer } from 'vite';
 import { WebSocket, WebSocketServer } from 'ws';
-import { ArenaMapKey, ArenaSubMode, SimSpeed, WeatherMode } from './shared/types.ts';
+import {
+  AchievementId,
+  ArenaMapKey,
+  ArenaSubMode,
+  MatchMode,
+  MissionId,
+  SimSpeed,
+  SquadCustomProfile,
+  WeatherMode,
+} from './shared/types.ts';
 import { verifyFirebaseToken } from './server/firebase-admin.ts';
 import { RoomManager } from './server/rooms.ts';
 
@@ -19,6 +28,7 @@ const VALID_MAPS = new Set<ArenaMapKey>(['bunker', 'ruins', 'compound', 'nexus',
 const VALID_SUBMODES = new Set<ArenaSubMode>(['rookie', 'training']);
 const VALID_WEATHERS = new Set<WeatherMode>(['dry', 'wet']);
 const VALID_SPEEDS = new Set<SimSpeed>([1, 2, 4, 25, 50, 100]);
+const VALID_MATCH_MODES = new Set<MatchMode>(['elimination', 'domination', 'demolition', 'tournament']);
 
 export class WsRateLimiter {
   private timestamps: number[] = [];
@@ -335,6 +345,67 @@ async function startServer() {
           }
           case 'evo:reset': {
             roomManager.resetEvolution(client);
+            break;
+          }
+          case 'mode:set': {
+            if (typeof msg.matchMode === 'string' && VALID_MATCH_MODES.has(msg.matchMode as MatchMode)) {
+              roomManager.setMatchMode(client, msg.matchMode as MatchMode);
+            }
+            break;
+          }
+          case 'bet:side': {
+            if (
+              (msg.market === 'first_blood' || msg.market === 'mvp' || msg.market === 'winning_weapon_class') &&
+              typeof msg.selection === 'string' &&
+              typeof msg.amount === 'number'
+            ) {
+              roomManager.placeSideBet(client, msg.market, msg.selection.slice(0, 32), msg.amount);
+            }
+            break;
+          }
+          case 'squad:update': {
+            if (msg.profile && typeof msg.profile === 'object') {
+              roomManager.setSquadProfile(client, msg.profile as Partial<SquadCustomProfile>);
+            }
+            break;
+          }
+          case 'squad:reset': {
+            roomManager.resetSquadProfiles(client);
+            break;
+          }
+          case 'vault:save': {
+            const label = typeof msg.label === 'string' ? msg.label : undefined;
+            roomManager.saveGenerationSnapshot(client, label);
+            break;
+          }
+          case 'duel:start': {
+            if (typeof msg.snapshotAId === 'string' && typeof msg.snapshotBId === 'string') {
+              roomManager.startGenerationDuel(client, msg.snapshotAId.slice(0, 64), msg.snapshotBId.slice(0, 64));
+            }
+            break;
+          }
+          case 'duel:stop': {
+            roomManager.stopGenerationDuel(client);
+            break;
+          }
+          case 'ai:overlay': {
+            roomManager.setAiOverlaySubscription(client, msg.enabled === true);
+            break;
+          }
+          case 'progression:get': {
+            roomManager.sendProgression(client);
+            break;
+          }
+          case 'mission:claim': {
+            if (typeof msg.missionId === 'string') {
+              roomManager.claimMission(client, msg.missionId as MissionId);
+            }
+            break;
+          }
+          case 'achievement:claim': {
+            if (typeof msg.achievementId === 'string') {
+              roomManager.claimAchievement(client, msg.achievementId as AchievementId);
+            }
             break;
           }
         }

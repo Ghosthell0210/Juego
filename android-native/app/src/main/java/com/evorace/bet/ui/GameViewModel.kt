@@ -18,6 +18,9 @@ import com.evorace.bet.data.PublicSummaryData
 import com.evorace.bet.data.RoomUiState
 import com.evorace.bet.data.ServerConfigStore
 import com.evorace.bet.data.TrainingReport
+import com.evorace.bet.data.AiTelemetryOverlay
+import com.evorace.bet.data.ProgressionSnapshot
+import com.evorace.bet.data.SquadCustomProfile
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -85,6 +88,15 @@ class GameViewModel(application: Application) : AndroidViewModel(application), E
     private val _loadingSummary = MutableStateFlow(false)
     val loadingSummary: StateFlow<Boolean> = _loadingSummary.asStateFlow()
 
+    private val _progression = MutableStateFlow<ProgressionSnapshot?>(null)
+    val progression: StateFlow<ProgressionSnapshot?> = _progression.asStateFlow()
+
+    private val _aiOverlay = MutableStateFlow<AiTelemetryOverlay?>(null)
+    val aiOverlay: StateFlow<AiTelemetryOverlay?> = _aiOverlay.asStateFlow()
+
+    private val _showAiOverlay = MutableStateFlow(false)
+    val showAiOverlay: StateFlow<Boolean> = _showAiOverlay.asStateFlow()
+
     private var reconnectJob: Job? = null
     private var reconnectAttempt = 0
     private var lastProcessedEventSeq = 0
@@ -124,6 +136,9 @@ class GameViewModel(application: Application) : AndroidViewModel(application), E
                 _liveFrame.value = frame
                 _roomState.value = room
                 _myCredits.value = offlineEngine.getCredits()
+                if (_showAiOverlay.value) {
+                    _aiOverlay.value = offlineEngine.getAiTelemetryOverlay()
+                }
                 handleFrameEvents(frame)
             }
         }
@@ -353,6 +368,103 @@ class GameViewModel(application: Application) : AndroidViewModel(application), E
         _trainingReport.value = null
     }
 
+    fun sendSetMatchMode(mode: String) {
+        soundEngine.playUiClick()
+        if (_offlineMode.value) {
+            offlineEngine.setMatchMode(mode)
+            _roomState.value = offlineEngine.buildRoomState()
+            _liveFrame.value = offlineEngine.buildLiveFrame()
+            return
+        }
+        client.setMatchMode(mode)
+    }
+
+    fun sendPlaceSideBet(market: String, selection: String, amount: Int) {
+        soundEngine.playBetConfirm()
+        if (_offlineMode.value) {
+            _toastMessage.value = "Apuestas secundarias disponibles en modo online."
+            return
+        }
+        client.placeSideBet(market, selection, amount)
+    }
+
+    fun sendUpdateSquadProfile(profile: SquadCustomProfile) {
+        soundEngine.playUiClick()
+        if (_offlineMode.value) {
+            offlineEngine.updateSquadProfile(profile)
+            _roomState.value = offlineEngine.buildRoomState()
+            _liveFrame.value = offlineEngine.buildLiveFrame()
+            _toastMessage.value = "Escuadrón actualizado localmente"
+            return
+        }
+        client.updateSquadProfile(profile)
+    }
+
+    fun sendResetSquadProfiles() {
+        soundEngine.playUiClick()
+        if (_offlineMode.value) {
+            offlineEngine.resetSquadProfiles()
+            _roomState.value = offlineEngine.buildRoomState()
+            _liveFrame.value = offlineEngine.buildLiveFrame()
+            _toastMessage.value = "Escuadrones restaurados"
+            return
+        }
+        client.resetSquadProfiles()
+    }
+
+    fun sendSaveGenerationSnapshot(label: String? = null) {
+        soundEngine.playUiClick()
+        if (_offlineMode.value) {
+            _toastMessage.value = "Bóveda de generaciones disponible en modo online."
+            return
+        }
+        client.saveGenerationSnapshot(label)
+    }
+
+    fun sendStartGenerationDuel(snapshotAId: String, snapshotBId: String) {
+        soundEngine.playRoundStart()
+        if (_offlineMode.value) {
+            _toastMessage.value = "Duelos entre generaciones disponibles en modo online."
+            return
+        }
+        client.startGenerationDuel(snapshotAId, snapshotBId)
+    }
+
+    fun sendStopGenerationDuel() {
+        soundEngine.playUiClick()
+        if (_offlineMode.value) return
+        client.stopGenerationDuel()
+    }
+
+    fun toggleAiOverlay() {
+        val next = !_showAiOverlay.value
+        _showAiOverlay.value = next
+        soundEngine.playUiClick()
+        if (_offlineMode.value) {
+            _aiOverlay.value = if (next) offlineEngine.getAiTelemetryOverlay() else null
+            return
+        }
+        if (!next) _aiOverlay.value = null
+        client.setAiOverlay(next)
+    }
+
+    fun requestProgression() {
+        if (_offlineMode.value) return
+        client.requestProgression()
+    }
+
+    fun sendClaimMission(missionId: String) {
+        soundEngine.playBetConfirm()
+        if (_offlineMode.value) return
+        client.claimMission(missionId)
+    }
+
+    fun sendClaimAchievement(achievementId: String) {
+        soundEngine.playBetConfirm()
+        if (_offlineMode.value) return
+        client.claimAchievement(achievementId)
+    }
+
     fun clearCombatLog() {
         _combatLog.value = emptyList()
     }
@@ -470,10 +582,37 @@ class GameViewModel(application: Application) : AndroidViewModel(application), E
                 val prevDoors = _liveFrame.value.doors
                 val decoded = ArenaProtocolDecoder.decodeCompactFrame(json, prevDoors)
                 _liveFrame.value = decoded
+                decoded.objectives?.let { obj ->
+                    _roomState.value = _roomState.value.copy(objectives = obj)
+                }
                 if (decoded.events.isNotEmpty() && decoded.events.maxOf { it.seq } < lastProcessedEventSeq) {
                     lastProcessedEventSeq = 0
                 }
                 handleFrameEvents(decoded)
+            }
+            "room:live_odds" -> {
+                val oddsObj = json.optJSONObject("liveOdds") ?: json
+                val decodedOdds = ArenaProtocolDecoder.decodeLiveOdds(oddsObj)
+                _roomState.value = _roomState.value.copy(liveOdds = decodedOdds)
+            }
+            "user:progression" -> {
+                val pObj = json.optJSONObject("progression") ?: return
+                _progression.value = ArenaProtocolDecoder.decodeProgression(pObj)
+            }
+            "arena:ai_overlay" -> {
+                val ovObj = json.optJSONObject("overlay") ?: json
+                _aiOverlay.value = ArenaProtocolDecoder.decodeAiOverlay(ovObj)
+            }
+            "arena:duel_completed" -> {
+                val resObj = json.optJSONObject("result") ?: return
+                val res = ArenaProtocolDecoder.decodeDuelResult(resObj)
+                _roomState.value = _roomState.value.copy(lastDuelResult = res)
+                val winLabel = when (res.winnerSide) {
+                    "A" -> res.snapshotALabel
+                    "B" -> res.snapshotBLabel
+                    else -> "Empate"
+                }
+                _toastMessage.value = "Duelo IA finalizado: $winLabel"
             }
             "error" -> {
                 val err = json.optString("message", "Error del servidor")

@@ -88,6 +88,7 @@ interface Arena3DCanvasProps {
   onSelectSoldier: (id: number) => void;
   showSensors: boolean;
   showAiDebug?: boolean;
+  objectivesRef?: React.MutableRefObject<import('../../shared/types.ts').MatchObjectiveState | null>;
   phase: RoomPhase;
   qualitySetting?: GraphicsQualitySetting;
   onResolvedQuality?: (tier: GraphicsQualityTier) => void;
@@ -212,6 +213,7 @@ export const Arena3DCanvas: React.FC<Arena3DCanvasProps> = ({
   onSelectSoldier,
   showSensors,
   showAiDebug = false,
+  objectivesRef,
   phase,
   qualitySetting = 'auto',
   onResolvedQuality,
@@ -1014,6 +1016,25 @@ export const Arena3DCanvas: React.FC<Arena3DCanvasProps> = ({
     zoneWall.visible = false;
     scene.add(zoneWall);
 
+    // Objective markers (Domination capture zones A/B/C & Demolition bomb sites/beacon)
+    const zoneRings3D: THREE.Mesh[] = [];
+    for (let i = 0; i < 3; i++) {
+      const m = new THREE.Mesh(
+        new THREE.RingGeometry(0.88, 1.0, 36),
+        new THREE.MeshBasicMaterial({ color: 0x94a3b8, transparent: true, opacity: 0.55, side: THREE.DoubleSide, depthWrite: false })
+      );
+      m.rotation.x = -Math.PI / 2;
+      m.position.y = 0.08;
+      m.visible = false;
+      scene.add(m);
+      zoneRings3D.push(m);
+    }
+    const bombBeaconMat = new THREE.MeshBasicMaterial({ color: 0xf59e0b, transparent: true, opacity: 0.85 });
+    const bombBeacon = new THREE.Mesh(new THREE.CylinderGeometry(0.18, 0.18, 2.2, 16), bombBeaconMat);
+    bombBeacon.position.y = 1.1;
+    bombBeacon.visible = false;
+    scene.add(bombBeacon);
+
     // Dynamic Sculpted Special Forces Soldier 3D Rigs (10..30 soldiers for 2..6 squads)
     const soldierCount = Math.max(
       10,
@@ -1796,6 +1817,48 @@ export const Arena3DCanvas: React.FC<Arena3DCanvasProps> = ({
         zoneWall.scale.set(r3d, 1, r3d);
       } else {
         zoneWall.visible = false;
+      }
+
+      // Sync 3D objective markers
+      const obj3d = objectivesRef?.current;
+      if (obj3d?.mode === 'domination') {
+        bombBeacon.visible = false;
+        for (let i = 0; i < zoneRings3D.length; i++) {
+          const z = obj3d.zones[i];
+          const ring = zoneRings3D[i];
+          if (!z) {
+            ring.visible = false;
+            continue;
+          }
+          ring.visible = true;
+          ring.position.set(to3DX(z.x, arenaMap.width), 0.12, to3DZ(z.y, arenaMap.height));
+          const r = z.radius * WORLD_SCALE;
+          ring.scale.set(r, r, 1);
+          const ownerSq = z.ownerTeam >= 0 ? squadsMeta.find((s) => s.index === z.ownerTeam) : null;
+          (ring.material as THREE.MeshBasicMaterial).color.set(z.contested ? '#F59E0B' : ownerSq?.color ?? '#94A3B8');
+        }
+      } else if (obj3d?.mode === 'demolition' && obj3d.bomb) {
+        for (let i = 0; i < zoneRings3D.length; i++) {
+          const st = obj3d.bomb.sites[i];
+          const ring = zoneRings3D[i];
+          if (!st) {
+            ring.visible = false;
+            continue;
+          }
+          ring.visible = true;
+          ring.position.set(to3DX(st.x, arenaMap.width), 0.12, to3DZ(st.y, arenaMap.height));
+          const r = st.radius * WORLD_SCALE;
+          ring.scale.set(r, r, 1);
+          (ring.material as THREE.MeshBasicMaterial).color.set(
+            obj3d.bomb.phase === 'planted' && obj3d.bomb.siteLabel === st.label ? '#F43F5E' : '#F59E0B'
+          );
+        }
+        bombBeacon.visible = obj3d.bomb.phase === 'idle' || obj3d.bomb.phase === 'planted' || obj3d.bomb.phase === 'carried';
+        bombBeacon.position.set(to3DX(obj3d.bomb.x, arenaMap.width), 1.1, to3DZ(obj3d.bomb.y, arenaMap.height));
+        bombBeaconMat.color.set(obj3d.bomb.phase === 'planted' ? '#F43F5E' : '#F59E0B');
+      } else {
+        for (let i = 0; i < zoneRings3D.length; i++) zoneRings3D[i].visible = false;
+        bombBeacon.visible = false;
       }
 
       // Sync destructible obstacle visibility only when destroyed list changes

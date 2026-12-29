@@ -123,4 +123,64 @@ class EvoRaceClient(
         activeSocket?.cancel()
         activeSocket = null
     }
+
+    fun setMatchMode(mode: String): Boolean =
+        send(JSONObject().put("type", "mode:set").put("matchMode", mode))
+
+    fun placeSideBet(market: String, selection: String, amount: Int): Boolean =
+        send(
+            JSONObject()
+                .put("type", "bet:side")
+                .put("market", market)
+                .put("selection", selection)
+                .put("amount", amount)
+        )
+
+    fun updateSquadProfile(profile: SquadCustomProfile): Boolean {
+        val slotsArr = org.json.JSONArray()
+        profile.slots.forEach { slot ->
+            val obj = JSONObject()
+            slot.weaponId?.let { obj.put("weaponId", it) }
+            slot.ammoType?.let { obj.put("ammoType", it) }
+            slotsArr.put(obj)
+        }
+        val prof = JSONObject().put("index", profile.index)
+        profile.name?.takeIf { it.isNotBlank() }?.let { prof.put("name", it) }
+        profile.colorHex?.takeIf { it.isNotBlank() }?.let { prof.put("color", it) }
+        profile.accentHex?.takeIf { it.isNotBlank() }?.let { prof.put("accent", it) }
+        if (slotsArr.length() > 0) prof.put("slots", slotsArr)
+        return send(JSONObject().put("type", "squad:update").put("profile", prof))
+    }
+
+    fun resetSquadProfiles(): Boolean =
+        send(JSONObject().put("type", "squad:reset"))
+
+    fun saveGenerationSnapshot(label: String? = null): Boolean {
+        val msg = JSONObject().put("type", "vault:save")
+        if (!label.isNullOrBlank()) msg.put("label", label.trim().take(32))
+        return send(msg)
+    }
+
+    fun startGenerationDuel(snapshotAId: String, snapshotBId: String): Boolean =
+        send(
+            JSONObject()
+                .put("type", "duel:start")
+                .put("snapshotAId", snapshotAId)
+                .put("snapshotBId", snapshotBId)
+        )
+
+    fun stopGenerationDuel(): Boolean =
+        send(JSONObject().put("type", "duel:stop"))
+
+    fun setAiOverlay(enabled: Boolean): Boolean =
+        send(JSONObject().put("type", "ai:overlay").put("enabled", enabled))
+
+    fun requestProgression(): Boolean =
+        send(JSONObject().put("type", "progression:get"))
+
+    fun claimMission(missionId: String): Boolean =
+        send(JSONObject().put("type", "mission:claim").put("missionId", missionId))
+
+    fun claimAchievement(achievementId: String): Boolean =
+        send(JSONObject().put("type", "achievement:claim").put("achievementId", achievementId))
 }

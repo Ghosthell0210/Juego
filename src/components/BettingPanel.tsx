@@ -15,13 +15,18 @@ import {
 import {
   ArenaMapKey,
   ArenaSubMode,
+  BetMarketType,
   getSquadsMeta,
+  MATCH_MODE_LABELS,
+  MatchMode,
   RoomSnapshot,
   SimSpeed,
   SQUAD_ROSTER,
   SquadMeta,
+  WEAPON_CLASS_SHORT_ES,
   WeatherMode,
 } from '../../shared/types.ts';
+import { TournamentBracketBar } from './TournamentBracketBar.tsx';
 
 interface BettingPanelProps {
   room: RoomSnapshot;
@@ -51,6 +56,13 @@ interface BettingPanelProps {
   onStopTrainingBatch: () => void;
   onOpenTrainingReport: () => void;
   onLaunchTurboTraining?: (rounds?: number) => void;
+  onSelectMatchMode?: (mode: MatchMode) => void;
+  onPlaceSideBet?: (market: Exclude<BetMarketType, 'winner'>, selection: string, amount: number) => void;
+  onOpenCustomizer?: () => void;
+  onOpenMissions?: () => void;
+  onOpenDuels?: () => void;
+  showAiOverlay?: boolean;
+  onToggleAiOverlay?: () => void;
 }
 
 const ARENA_OPTIONS: { key: ArenaMapKey; label: string }[] = [
@@ -139,9 +151,18 @@ export const BettingPanel: React.FC<BettingPanelProps> = React.memo(({
   onStopTrainingBatch,
   onOpenTrainingReport,
   onLaunchTurboTraining,
+  onSelectMatchMode,
+  onPlaceSideBet,
+  onOpenCustomizer,
+  onOpenMissions,
+  onOpenDuels,
+  showAiOverlay = false,
+  onToggleAiOverlay,
 }) => {
   const [amountInput, setAmountInput] = useState<string>('100');
   const [trainingRoundsInput, setTrainingRoundsInput] = useState<string>('109');
+  const [sideMarket, setSideMarket] = useState<Exclude<BetMarketType, 'winner'>>('first_blood');
+  const [sideWeaponClass, setSideWeaponClass] = useState<string>('carbine');
 
   const isTrainingMode = room.arenaSubMode === 'training';
   const batch = room.trainingBatch;
@@ -323,6 +344,71 @@ export const BettingPanel: React.FC<BettingPanelProps> = React.memo(({
               })}
             </div>
           </div>
+
+          <div className="space-y-1.5 pt-1">
+            <span className="text-xs font-semibold text-slate-200 block">Modo de juego</span>
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-1 p-1 bg-[#090D16] border border-[#243044] rounded-lg">
+              {(['elimination', 'domination', 'demolition', 'tournament'] as MatchMode[]).map((m) => {
+                const active = (room.matchMode ?? 'elimination') === m;
+                return (
+                  <button
+                    key={m}
+                    type="button"
+                    disabled={!isHostOrGlobal}
+                    onClick={() => onSelectMatchMode?.(m)}
+                    className={`min-h-[38px] px-2 rounded text-[11px] font-semibold whitespace-nowrap ${focusRing} ${
+                      active
+                        ? 'bg-emerald-400 text-slate-950 font-bold'
+                        : 'text-slate-300 hover:text-white'
+                    } disabled:opacity-50`}
+                  >
+                    {MATCH_MODE_LABELS[m].short}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {room.tournament && (
+        <TournamentBracketBar tournament={room.tournament} squadsMeta={activeSquads} />
+      )}
+
+      {room.objectives && room.matchMode === 'domination' && (
+        <div className="bg-[#090D16] border border-[#243044] rounded-lg px-3 py-2 space-y-1.5 text-xs font-mono">
+          <div className="flex items-center justify-between text-slate-300">
+            <span>Dominación · Meta {room.objectives.targetScore}</span>
+            <span>Zonas: {room.objectives.zones.map((z) => z.label).join(' / ')}</span>
+          </div>
+          <div className="flex flex-wrap gap-x-3 gap-y-1 tabular-nums">
+            {activeSquads.map((sq) => (
+              <span key={sq.index} style={{ color: sq.color }}>
+                {sq.code}: {room.objectives?.teamScores[sq.index] ?? 0}
+              </span>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {room.objectives?.bomb && room.matchMode === 'demolition' && (
+        <div className="bg-[#090D16] border border-amber-400/40 rounded-lg px-3 py-2 flex items-center justify-between text-xs font-mono tabular-nums">
+          <span className="text-amber-300">
+            {room.objectives.bomb.phase === 'planted'
+              ? `Bomba ${room.objectives.bomb.siteLabel} activa`
+              : room.objectives.bomb.phase === 'carried'
+                ? 'Bomba en transporte'
+                : room.objectives.bomb.phase === 'defused'
+                  ? 'Bomba desactivada'
+                  : room.objectives.bomb.phase === 'detonated'
+                    ? 'Bomba detonada'
+                    : 'Bomba sin recoger'}
+          </span>
+          <span className="text-white font-bold">
+            {room.objectives.bomb.phase === 'planted'
+              ? `${room.objectives.bomb.timer.toFixed(1)}s`
+              : `${room.objectives.bomb.sites.map((s) => s.label).join('/')}`}
+          </span>
         </div>
       )}
 
@@ -376,7 +462,16 @@ export const BettingPanel: React.FC<BettingPanelProps> = React.memo(({
                     2 Asalto · 1 Francotirador · 1 Médico · 1 CQB
                   </div>
                 </div>
-                <div className="text-right font-mono tabular-nums text-xs shrink-0">
+                <div className="text-right font-mono tabular-nums text-xs shrink-0 space-y-0.5">
+                  {(() => {
+                    const live = room.liveOdds?.teams.find((t) => t.team === sq.index);
+                    const arrow = live?.trend === 'up' ? '↑' : live?.trend === 'down' ? '↓' : '·';
+                    return (
+                      <div className="text-[11px] text-cyan-300 font-bold">
+                        {live ? `${live.odds.toFixed(2)}x ${arrow}` : '—'}
+                      </div>
+                    );
+                  })()}
                   <span className={sqPool > 0 ? 'text-amber-300 font-semibold' : 'text-slate-400'}>
                     {sqPool.toLocaleString()} pts
                   </span>
@@ -385,6 +480,78 @@ export const BettingPanel: React.FC<BettingPanelProps> = React.memo(({
             );
           })}
         </div>
+
+        {/* Mercados secundarios en vivo */}
+        {onPlaceSideBet && (
+          <div className="bg-[#090D16] border border-[#243044] rounded-xl p-3 space-y-2.5">
+            <div className="flex items-center justify-between text-xs">
+              <span className="font-semibold text-slate-200">Apuestas secundarias</span>
+              <span className={`font-mono text-[11px] ${room.liveOdds?.locked ? 'text-rose-300' : 'text-emerald-300'}`}>
+                {room.liveOdds?.locked ? room.liveOdds.lockReason ?? 'Bloqueado' : 'Abierto'}
+              </span>
+            </div>
+            <div className="grid grid-cols-3 gap-1">
+              {([
+                ['first_blood', '1ª Baja'],
+                ['mvp', 'MVP'],
+                ['winning_weapon_class', 'Arma'],
+              ] as const).map(([key, label]) => (
+                <button
+                  key={key}
+                  type="button"
+                  onClick={() => setSideMarket(key)}
+                  className={`min-h-[36px] rounded text-[11px] font-semibold border ${
+                    sideMarket === key
+                      ? 'bg-cyan-500/20 border-cyan-400 text-cyan-200'
+                      : 'bg-[#0F1420] border-[#243044] text-slate-400'
+                  }`}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+            {sideMarket === 'winning_weapon_class' && (
+              <select
+                value={sideWeaponClass}
+                onChange={(e) => setSideWeaponClass(e.target.value)}
+                aria-label="Clase de arma ganadora"
+                className="min-h-[38px] w-full bg-[#0F1420] border border-[#243044] rounded-lg px-2.5 text-xs text-white"
+              >
+                {Object.entries(WEAPON_CLASS_SHORT_ES).map(([k, lbl]) => (
+                  <option key={k} value={k}>
+                    {lbl} ({room.liveOdds?.weaponClassOdds[k]?.toFixed(2) ?? '3.50'}x)
+                  </option>
+                ))}
+              </select>
+            )}
+            <button
+              type="button"
+              disabled={
+                room.liveOdds?.locked ||
+                room.phase === 'FINISHED' ||
+                (sideMarket === 'first_blood' && room.liveOdds?.firstBloodOpen === false) ||
+                numericAmount < 10
+              }
+              onClick={() => {
+                const selection =
+                  sideMarket === 'first_blood'
+                    ? String(safeSelectedSquadId)
+                    : sideMarket === 'mvp'
+                      ? String(safeSelectedSquadId * 5)
+                      : sideWeaponClass;
+                onPlaceSideBet(sideMarket, selection, Math.max(10, numericAmount));
+              }}
+              className="min-h-[40px] w-full rounded-lg border border-amber-400/50 bg-amber-500/15 hover:bg-amber-500/25 text-amber-200 text-xs font-semibold disabled:opacity-40"
+            >
+              Apostar {numericAmount} pts ·{' '}
+              {sideMarket === 'first_blood'
+                ? `1ª Baja (${selectedMeta.code})`
+                : sideMarket === 'mvp'
+                  ? `MVP (${selectedMeta.code} #1)`
+                  : WEAPON_CLASS_SHORT_ES[sideWeaponClass as keyof typeof WEAPON_CLASS_SHORT_ES]}
+            </button>
+          </div>
+        )}
 
         {isTrainingMode && (
           <div
@@ -738,6 +905,50 @@ export const BettingPanel: React.FC<BettingPanelProps> = React.memo(({
           <Eye className="w-4 h-4" aria-hidden="true" />
           Sensores tácticos
         </button>
+
+        <div className="grid grid-cols-2 gap-1.5">
+          {onToggleAiOverlay && (
+            <button
+              type="button"
+              aria-pressed={showAiOverlay}
+              onClick={onToggleAiOverlay}
+              className={`min-h-[40px] px-2 rounded-lg text-[11px] font-semibold border transition-colors ${focusRing} ${
+                showAiOverlay
+                  ? 'bg-emerald-500/20 border-emerald-400 text-emerald-200'
+                  : 'bg-[#090D16] border-[#243044] text-slate-300'
+              }`}
+            >
+              Vista IA
+            </button>
+          )}
+          {onOpenCustomizer && (
+            <button
+              type="button"
+              onClick={onOpenCustomizer}
+              className={`min-h-[40px] px-2 rounded-lg text-[11px] font-semibold border border-[#243044] bg-[#090D16] hover:border-cyan-400 text-slate-300 ${focusRing}`}
+            >
+              Escuadrones
+            </button>
+          )}
+          {onOpenDuels && (
+            <button
+              type="button"
+              onClick={onOpenDuels}
+              className={`min-h-[40px] px-2 rounded-lg text-[11px] font-semibold border border-[#243044] bg-[#090D16] hover:border-cyan-400 text-cyan-200 ${focusRing}`}
+            >
+              Duelos IA
+            </button>
+          )}
+          {onOpenMissions && (
+            <button
+              type="button"
+              onClick={onOpenMissions}
+              className={`min-h-[40px] px-2 rounded-lg text-[11px] font-semibold border border-[#243044] bg-[#090D16] hover:border-amber-400 text-amber-200 ${focusRing}`}
+            >
+              Misiones
+            </button>
+          )}
+        </div>
       </div>
     </section>
   );

@@ -5,26 +5,41 @@ import {
   computeRoleAverageFitness,
 } from '../shared/evolutionStats.ts';
 import {
+  AchievementId,
+  applySquadProfiles,
   ArenaMapData,
   ArenaMapKey,
   ArenaSubMode,
+  BetMarketType,
   clampTeamCount,
   DEFAULT_TEAM_COUNT,
+  DuelConfig,
+  DuelResultPayload,
   FitnessHistoryPoint,
   GameMode,
   getSquadsMeta,
+  LiveOddsSnapshot,
   MapOrTrackKey,
+  MatchMode,
+  MissionId,
   RaceFinishPayload,
   RoomBetSummary,
   RoomParticipant,
   RoomPhase,
   RoomSnapshot,
+  sanitizeSquadCustomProfile,
+  SideBetSummary,
   SimSpeed,
   SoldierRole,
   SQUAD_ROLE_PATTERN,
   SQUAD_ROSTER,
+  SquadCustomProfile,
+  TournamentBracket,
   TrainingBatchState,
   TrainingReportPayload,
+  WEAPON_CATALOG,
+  WEAPON_CLASS_SHORT_ES,
+  WeaponClass,
   WeatherMode,
 } from '../shared/types.ts';
 import { generateArenaMap } from './arenaMaps.ts';
@@ -38,6 +53,12 @@ import {
   serializeArenaBrains,
 } from './evolutionStore.ts';
 import { EconomyStore } from './economyStore.ts';
+import { GenerationVaultStore } from './generationVault.ts';
+import {
+  advanceTournamentBracket,
+  buildTournamentBracket,
+  computeLiveOdds,
+} from './matchObjectives.ts';
 
 export interface ClientSession {
   clientId: string;
@@ -61,6 +82,11 @@ interface ActiveRoomBet {
   isGuest: boolean;
   carIndex: number;
   amount: number;
+}
+
+interface ActiveSideBet extends SideBetSummary {
+  guestSessionId: string | null;
+  participantKey: string;
 }
 
 interface TrainingTracker {
@@ -113,6 +139,16 @@ interface RoomState {
   arenaFitnessHistory: FitnessHistoryPoint[];
   training: TrainingTracker;
   lastTrainingReport: TrainingReportPayload | null;
+  matchMode: MatchMode;
+  tournament: TournamentBracket | null;
+  liveOdds: LiveOddsSnapshot | null;
+  sideBets: Map<string, ActiveSideBet>;
+  firstBloodSettled: boolean;
+  squadProfiles: SquadCustomProfile[];
+  duelConfig: DuelConfig | null;
+  preDuelTeamCount: number | null;
+  lastDuelResult: DuelResultPayload | null;
+  aiOverlaySubscribers: Set<string>;
   lastActivityAt: number;
   tickCounter: number;
 }
@@ -255,15 +291,17 @@ export class RoomManager {
   private readonly clients = new Map<string, ClientSession>();
   private readonly rooms = new Map<string, RoomState>();
   private readonly economyStore: EconomyStore;
+  private readonly generationVault: GenerationVaultStore;
   private persistedEvolution: PersistedEvolutionState | null = null;
   private readonly evolutionStorePath?: string;
 
   private tickHandle: ReturnType<typeof setInterval> | null = null;
   private cleanupHandle: ReturnType<typeof setInterval> | null = null;
 
-  constructor(evolutionStorePath?: string, economyStorePath?: string) {
+  constructor(evolutionStorePath?: string, economyStorePath?: string, vaultStorePath?: string) {
     this.evolutionStorePath = evolutionStorePath;
     this.economyStore = new EconomyStore(economyStorePath);
+    this.generationVault = new GenerationVaultStore(vaultStorePath);
     this.persistedEvolution = loadEvolutionState(this.evolutionStorePath);
     this.createRoomInternal(GLOBAL_ROOM_CODE, true);
     this.startLoop();
@@ -290,6 +328,16 @@ export class RoomManager {
     };
     this.persistedEvolution = state;
     saveEvolutionState(state, this.evolutionStorePath);
+    if (room.arenaGeneration > 1 && (room.arenaGeneration % 10 === 0 || force)) {
+      this.generationVault.recordSnapshot({
+        generation: room.arenaGeneration,
+        bestFitness: room.arenaBestFitnessRecord,
+        avgFitness: room.arenaRollingAvg,
+        mutationRatePct: room.arenaMutationRate,
+        brains: room.arenaBrains,
+        source: room.arenaGeneration % 10 === 0 ? 'milestone' : 'record',
+      });
+    }
   }
 
   private createRoomInternal(roomCode: string, isGlobal: boolean): RoomState {
@@ -357,9 +405,20 @@ export class RoomManager {
         batchHistory: [],
       },
       lastTrainingReport: null,
+      matchMode: 'elimination',
+      tournament: null,
+      liveOdds: null,
+      sideBets: new Map(),
+      firstBloodSettled: false,
+      squadProfiles: [],
+      duelConfig: null,
+      preDuelTeamCount: null,
+      lastDuelResult: null,
+      aiOverlaySubscribers: new Set(),
       lastActivityAt: Date.now(),
       tickCounter: 0,
     };
+    room.liveOdds = this.recomputeRoomLiveOdds(room);
 
     this.rooms.set(roomCode, room);
     return room;
@@ -555,12 +614,39 @@ export class RoomManager {
             }
 
             if (winnerTeam !== null) {
+              if (room.duelConfig?.active) {
+                this.finishGenerationDuel(room, winnerTeam, finishTimeMs);
+                room.autoResetAt = 0;
+                continue;
+              }
               // Combate único siempre finaliza al concluir la ronda (sin bucle infinito oculto)
               this.recordArenaFitnessPoint(room);
               this.persistRoomEvolution(room);
               this.handleMatchFinish(room, winnerTeam, finishTimeMs, mvpName);
               room.autoResetAt = Date.now() + 12000;
               continue;
+            }
+            if (!room.firstBloodSettled && (room.arenaEngine.objectives?.firstBloodTeam ?? -1) >= 0) {
+              room.firstBloodSettled = true;
+              this.settleFirstBloodSideBets(room, room.arenaEngine.objectives!.firstBloodTeam);
+            }
+            if (room.tickCounter % 15 === 0) {
+              room.liveOdds = this.recomputeRoomLiveOdds(room);
+              this.broadcastToRoom(room, { type: 'room:live_odds', liveOdds: room.liveOdds });
+            }
+            if (room.tickCounter % 8 === 0 && room.aiOverlaySubscribers.size > 0) {
+              const overlay = room.arenaEngine.getAiTelemetryOverlay();
+              const encoded = JSON.stringify({ type: 'arena:ai_overlay', overlay });
+              for (const cid of room.aiOverlaySubscribers) {
+                const sub = this.clients.get(cid);
+                if (sub && sub.roomCode === room.roomCode && sub.ws.readyState === WebSocket.OPEN && sub.ws.bufferedAmount < 512 * 1024) {
+                  try {
+                    sub.ws.send(encoded);
+                  } catch {
+                    // Socket cerrado
+                  }
+                }
+              }
             }
           }
 
@@ -754,6 +840,7 @@ export class RoomManager {
                 drs: compactDoors,
                 do: destroyedObstacles,
                 ev: drainedEvents,
+                ...(room.matchMode !== 'elimination' ? { obj: room.arenaEngine.getObjectiveSnapshot() } : {}),
               });
             }
           }
@@ -914,6 +1001,7 @@ export class RoomManager {
     const room = this.rooms.get(client.roomCode);
     if (room) {
       room.clients.delete(clientId);
+      room.aiOverlaySubscribers.delete(clientId);
       const pKey = this.getParticipantKey(client);
       const remainingSameAccount = this.findOtherConnectionForKey(room, clientId, pKey);
       // Si la partida NO ha empezado y no quedan otras pestañas de la misma cuenta en la sala, devolver apuesta
@@ -1382,7 +1470,15 @@ export class RoomManager {
       carIndex,
       amount: cleanAmount,
     });
+    room.liveOdds = this.recomputeRoomLiveOdds(room);
     room.lastActivityAt = Date.now();
+
+    const accId = this.getAccountId(client);
+    const prog = this.economyStore.recordProgressionEvent(client.isGuest, accId, 'bet_placed');
+    if (cleanAmount >= 500) {
+      this.economyStore.recordProgressionEvent(client.isGuest, accId, 'high_roller_bet');
+    }
+    this.send(client.ws, { type: 'user:progression', progression: prog });
 
     this.notifyParticipantCredits(room, pKey, newBalance);
     this.broadcastRoomState(room);
@@ -1435,8 +1531,20 @@ export class RoomManager {
     room.tickCounter = 0;
     room.lastFinish = null;
     room.autoResetAt = 0;
+    room.firstBloodSettled = false;
+    room.arenaEngine.setMatchMode(room.matchMode);
+    room.arenaEngine.setSquadProfiles(room.squadProfiles);
     room.arenaEngine.reset(room.arenaMap, room.weather, room.arenaBrains, room.arenaSubMode);
+    room.liveOdds = this.recomputeRoomLiveOdds(room);
     room.lastActivityAt = Date.now();
+    if (room.matchMode !== 'elimination') {
+      for (const cid of room.clients) {
+        const c = this.clients.get(cid);
+        if (c && c.authenticated) {
+          this.economyStore.recordProgressionEvent(c.isGuest, this.getAccountId(c), 'mode_special_played');
+        }
+      }
+    }
     this.broadcastRoomAndArenaInit(room);
   }
 
@@ -1580,7 +1688,15 @@ export class RoomManager {
     room.phase = 'LOBBY';
     room.lastFinish = null;
     room.autoResetAt = 0;
+    room.firstBloodSettled = false;
+    room.sideBets.clear();
+    if (room.matchMode === 'tournament' && room.tournament && !room.tournament.active) {
+      room.tournament = buildTournamentBracket(room.teamCount);
+    }
+    room.arenaEngine.setMatchMode(room.matchMode);
+    room.arenaEngine.setSquadProfiles(room.squadProfiles);
     room.arenaEngine.reset(room.arenaMap, room.weather, room.arenaBrains, room.arenaSubMode);
+    room.liveOdds = this.recomputeRoomLiveOdds(room);
 
     this.persistRoomEvolution(room);
     room.lastActivityAt = Date.now();
@@ -1595,7 +1711,8 @@ export class RoomManager {
   ): void {
     const gameMode: GameMode = 'arena';
     room.phase = 'FINISHED';
-    const winnerName = SQUAD_ROSTER[winnerIndex]?.name ?? `Escuadrón #${winnerIndex + 1}`;
+    const winnerProfile = room.squadProfiles.find((p) => p.index === winnerIndex);
+    const winnerName = winnerProfile?.name || SQUAD_ROSTER[winnerIndex]?.name || `Escuadrón #${winnerIndex + 1}`;
     const mapOrTrackKey: MapOrTrackKey = room.arenaMapKey;
     const seedUsed = room.arenaSeed;
     const genUsed = room.arenaGeneration;
@@ -1625,12 +1742,38 @@ export class RoomManager {
     room.bets.clear();
     room.lastActivityAt = Date.now();
 
+    // Liquidar apuestas secundarias (MVP y clase de arma ganadora)
+    this.settleEndOfMatchSideBets(room);
+
+    // Actualizar torneo si está activo
+    if (room.matchMode === 'tournament' && room.tournament) {
+      room.tournament = advanceTournamentBracket(room.tournament, winnerIndex);
+      if (room.tournament.championTeam >= 0) {
+        for (const cid of room.clients) {
+          const c = this.clients.get(cid);
+          if (c && c.authenticated) {
+            const prog = this.economyStore.recordProgressionEvent(c.isGuest, this.getAccountId(c), 'tournament_final');
+            this.send(c.ws, { type: 'user:progression', progression: prog });
+          }
+        }
+      }
+    }
+
     for (const s of settled.payload.settlements) {
+      if (s.status === 'won') {
+        const accountId = s.isGuest ? s.participantKey?.replace(/^g:/, '') : s.uid;
+        if (accountId) {
+          const prog = this.economyStore.recordProgressionEvent(s.isGuest, accountId, 'bet_won');
+          const c = this.clients.get(s.clientId);
+          if (c) this.send(c.ws, { type: 'user:progression', progression: prog });
+        }
+      }
       if (s.participantKey) {
         this.notifyParticipantCredits(room, s.participantKey, s.newCredits);
       }
     }
 
+    room.liveOdds = this.recomputeRoomLiveOdds(room);
     this.broadcastToRoom(room, { type: 'race:finished', payload: settled.payload });
     this.broadcastRoomState(room);
   }
@@ -1715,7 +1858,7 @@ export class RoomManager {
       participants,
       bets,
       carPools,
-      squadsMeta: getSquadsMeta(room.teamCount),
+      squadsMeta: applySquadProfiles(getSquadsMeta(room.teamCount), room.squadProfiles),
       arenaMap: room.arenaMap,
       lastFinish: room.lastFinish,
       arenaFitnessHistory: room.arenaFitnessHistory,
@@ -1726,6 +1869,16 @@ export class RoomManager {
         startGeneration: room.training.startGeneration,
       } as TrainingBatchState,
       lastTrainingReport: room.lastTrainingReport,
+      matchMode: room.matchMode,
+      objectives: room.arenaEngine.getObjectiveSnapshot() ?? undefined,
+      tournament: room.tournament,
+      liveOdds: room.liveOdds ?? this.recomputeRoomLiveOdds(room),
+      sideBets: Array.from(room.sideBets.values()).map(({ guestSessionId: _g, ...rest }) => rest),
+      squadProfiles: room.squadProfiles,
+      duelConfig: room.duelConfig,
+      lastDuelResult: room.lastDuelResult,
+      generationVault: this.generationVault.listSummaries(),
+      aiOverlaySubscribers: room.aiOverlaySubscribers.size,
     };
   }
 
@@ -1784,5 +1937,407 @@ export class RoomManager {
         // Socket cerrado durante envío
       }
     }
+  }
+
+  private recomputeRoomLiveOdds(room: RoomState): LiveOddsSnapshot {
+    const pools = new Array<number>(room.teamCount).fill(0);
+    for (const b of room.bets.values()) {
+      if (b.carIndex >= 0 && b.carIndex < room.teamCount) pools[b.carIndex] += b.amount;
+    }
+    return computeLiveOdds({
+      soldiers: room.arenaEngine.soldiers.map((s) => ({
+        team: s.team,
+        alive: s.alive,
+        downed: s.downed,
+        hp: s.hp,
+        maxHp: s.maxHp,
+        armor: s.armor,
+        weaponId: s.weaponId,
+      })),
+      teamCount: room.teamCount,
+      pools,
+      objectives: room.arenaEngine.objectives,
+      previous: room.liveOdds,
+      phase: room.phase,
+    });
+  }
+
+  public setMatchMode(client: ClientSession, mode: MatchMode): void {
+    const room = this.rooms.get(client.roomCode);
+    if (!room) return;
+    const denied = this.assertRoomControl(room, client, 'config');
+    if (denied) {
+      this.send(client.ws, { type: 'error', message: denied });
+      return;
+    }
+    if (room.phase !== 'LOBBY') {
+      this.send(client.ws, { type: 'error', message: 'Solo puedes cambiar el modo en la sala de espera.' });
+      return;
+    }
+    room.matchMode = mode;
+    if (mode === 'demolition' && room.teamCount !== 2) {
+      room.teamCount = 2;
+      for (const [pKey, bet] of room.bets.entries()) {
+        if (bet.carIndex >= 2) {
+          const bettor = this.clients.get(bet.clientId) ?? this.findOtherConnectionForKey(room, '', pKey);
+          const accId = bet.isGuest ? bet.guestSessionId : bet.uid;
+          if (accId) {
+            const credits = this.economyStore.adjustCredits(bet.isGuest, accId, bet.amount);
+            this.notifyParticipantCredits(room, pKey, credits);
+          } else if (bettor) {
+            const credits = this.adjustClientCredits(bettor, bet.amount);
+            this.notifyParticipantCredits(room, pKey, credits);
+          }
+          room.bets.delete(pKey);
+        }
+      }
+      room.arenaBrains = fitBrainsToTeamCount(room.arenaBrains, 2, room.arenaSubMode === 'rookie');
+      room.arenaMap = generateArenaMap(room.arenaMapKey, room.arenaSeed, 2);
+      room.training.squadWins = new Array(2).fill(0);
+    }
+    room.tournament = mode === 'tournament' ? buildTournamentBracket(room.teamCount) : null;
+    room.arenaEngine.setMatchMode(mode);
+    room.arenaEngine.reset(room.arenaMap, room.weather, room.arenaBrains, room.arenaSubMode);
+    room.liveOdds = this.recomputeRoomLiveOdds(room);
+    room.lastActivityAt = Date.now();
+    this.broadcastRoomAndArenaInit(room);
+  }
+
+  public placeSideBet(
+    client: ClientSession,
+    market: Exclude<BetMarketType, 'winner'>,
+    selection: string,
+    amount: number
+  ): void {
+    const room = this.rooms.get(client.roomCode);
+    if (!room || !client.authenticated) {
+      this.send(client.ws, { type: 'error', message: 'Inicia sesión para realizar apuestas secundarias.' });
+      return;
+    }
+    const cleanAmount = Math.floor(amount);
+    if (!Number.isFinite(cleanAmount) || cleanAmount < 10 || cleanAmount > 50000) {
+      this.send(client.ws, { type: 'error', message: 'Monto inválido (mínimo 10 pts).' });
+      return;
+    }
+    const oddsSnap = room.liveOdds ?? this.recomputeRoomLiveOdds(room);
+    if (oddsSnap.locked || room.phase === 'FINISHED') {
+      this.send(client.ws, { type: 'error', message: oddsSnap.lockReason || 'Mercado bloqueado.' });
+      return;
+    }
+    if (market === 'first_blood' && !oddsSnap.firstBloodOpen) {
+      this.send(client.ws, { type: 'error', message: 'Primera Baja ya se decidió en esta ronda.' });
+      return;
+    }
+
+    let lockedOdds = 2.0;
+    let selectionLabel = selection;
+    if (market === 'first_blood') {
+      const teamIdx = Number(selection);
+      if (!Number.isInteger(teamIdx) || teamIdx < 0 || teamIdx >= room.teamCount) {
+        this.send(client.ws, { type: 'error', message: 'Escuadrón inválido para Primera Baja.' });
+        return;
+      }
+      lockedOdds = oddsSnap.teams.find((t) => t.team === teamIdx)?.odds ?? room.teamCount * 0.92;
+      const custom = room.squadProfiles.find((p) => p.index === teamIdx);
+      selectionLabel = custom?.name || SQUAD_ROSTER[teamIdx]?.name || `Escuadrón ${teamIdx + 1}`;
+    } else if (market === 'mvp') {
+      const solId = Number(selection);
+      const sol = room.arenaEngine.soldiers.find((s) => s.id === solId);
+      if (!sol) {
+        this.send(client.ws, { type: 'error', message: 'Operador inválido para MVP.' });
+        return;
+      }
+      lockedOdds = Math.max(2.2, Math.min(16, Math.round(room.arenaEngine.soldiers.length * 0.35 * 100) / 100));
+      const sq = room.squadProfiles.find((p) => p.index === sol.team)?.name || SQUAD_ROSTER[sol.team]?.name || `Eq.${sol.team + 1}`;
+      selectionLabel = `${sq.replace('Escuadrón ', '')} #${(sol.id % 5) + 1}`;
+    } else if (market === 'winning_weapon_class') {
+      if (!Object.prototype.hasOwnProperty.call(WEAPON_CLASS_SHORT_ES, selection)) {
+        this.send(client.ws, { type: 'error', message: 'Clase de arma inválida.' });
+        return;
+      }
+      lockedOdds = oddsSnap.weaponClassOdds[selection] ?? 3.5;
+      selectionLabel = WEAPON_CLASS_SHORT_ES[selection as WeaponClass];
+    }
+
+    const currentCredits = this.getClientCredits(client);
+    if (currentCredits < cleanAmount) {
+      this.send(client.ws, { type: 'error', message: 'Saldo insuficiente para la apuesta secundaria.' });
+      return;
+    }
+
+    const betId = `sb_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
+    const pKey = this.getParticipantKey(client);
+    const newCredits = this.adjustClientCredits(client, -cleanAmount);
+    room.sideBets.set(betId, {
+      betId,
+      clientId: client.clientId,
+      participantKey: pKey,
+      uid: client.uid,
+      guestSessionId: client.guestSessionId,
+      displayName: client.displayName,
+      isGuest: client.isGuest,
+      market,
+      selection,
+      selectionLabel,
+      amount: cleanAmount,
+      odds: lockedOdds,
+      status: 'open',
+      payout: 0,
+    });
+    const accId = this.getAccountId(client);
+    const prog = this.economyStore.recordProgressionEvent(client.isGuest, accId, 'bet_placed');
+    if (cleanAmount >= 500) {
+      this.economyStore.recordProgressionEvent(client.isGuest, accId, 'high_roller_bet');
+    }
+    this.send(client.ws, { type: 'user:progression', progression: prog });
+    this.notifyParticipantCredits(room, pKey, newCredits);
+    this.broadcastRoomState(room);
+  }
+
+  private settleFirstBloodSideBets(room: RoomState, team: number): void {
+    let changed = false;
+    for (const sb of room.sideBets.values()) {
+      if (sb.market !== 'first_blood' || sb.status !== 'open') continue;
+      changed = true;
+      const won = Number(sb.selection) === team;
+      sb.status = won ? 'won' : 'lost';
+      if (won) {
+        sb.payout = Math.floor(sb.amount * sb.odds);
+        const accId = sb.isGuest ? sb.guestSessionId : sb.uid;
+        if (accId) {
+          const credits = this.economyStore.adjustCredits(sb.isGuest, accId, sb.payout);
+          this.notifyParticipantCredits(room, sb.participantKey, credits);
+          const prog = this.economyStore.recordProgressionEvent(sb.isGuest, accId, 'side_bet_won');
+          const c = this.clients.get(sb.clientId);
+          if (c) this.send(c.ws, { type: 'user:progression', progression: prog });
+        }
+      }
+    }
+    if (changed) this.broadcastRoomState(room);
+  }
+
+  private settleEndOfMatchSideBets(room: RoomState): void {
+    const mvp = [...room.arenaEngine.soldiers].sort((a, b) => b.fitness - a.fitness)[0];
+    const mvpId = mvp ? mvp.id : -1;
+    const mvpWeaponClass = mvp ? WEAPON_CATALOG[mvp.weaponId]?.weaponClass : undefined;
+    for (const sb of room.sideBets.values()) {
+      if (sb.status !== 'open') continue;
+      let won = false;
+      if (sb.market === 'mvp') won = Number(sb.selection) === mvpId;
+      else if (sb.market === 'winning_weapon_class') won = sb.selection === mvpWeaponClass;
+      else if (sb.market === 'first_blood') {
+        won = room.arenaEngine.objectives?.firstBloodTeam === Number(sb.selection);
+      }
+      sb.status = won ? 'won' : 'lost';
+      if (won) {
+        sb.payout = Math.floor(sb.amount * sb.odds);
+        const accId = sb.isGuest ? sb.guestSessionId : sb.uid;
+        if (accId) {
+          const credits = this.economyStore.adjustCredits(sb.isGuest, accId, sb.payout);
+          this.notifyParticipantCredits(room, sb.participantKey, credits);
+          const prog = this.economyStore.recordProgressionEvent(sb.isGuest, accId, 'side_bet_won');
+          const c = this.clients.get(sb.clientId);
+          if (c) this.send(c.ws, { type: 'user:progression', progression: prog });
+        }
+      }
+    }
+  }
+
+  public setSquadProfile(client: ClientSession, raw: Partial<SquadCustomProfile>): void {
+    const room = this.rooms.get(client.roomCode);
+    if (!room) return;
+    const denied = this.assertRoomControl(room, client, 'config');
+    if (denied) {
+      this.send(client.ws, { type: 'error', message: denied });
+      return;
+    }
+    const idx = typeof raw.index === 'number' ? raw.index : 0;
+    const clean = sanitizeSquadCustomProfile(raw, idx);
+    const existingIdx = room.squadProfiles.findIndex((p) => p.index === clean.index);
+    if (existingIdx >= 0) room.squadProfiles[existingIdx] = clean;
+    else room.squadProfiles.push(clean);
+    room.arenaEngine.setSquadProfiles(room.squadProfiles);
+    if (room.phase === 'LOBBY') {
+      room.arenaEngine.reset(room.arenaMap, room.weather, room.arenaBrains, room.arenaSubMode);
+    }
+    const prog = this.economyStore.recordProgressionEvent(client.isGuest, this.getAccountId(client), 'custom_squad_saved');
+    this.send(client.ws, { type: 'user:progression', progression: prog });
+    this.broadcastRoomAndArenaInit(room);
+  }
+
+  public resetSquadProfiles(client: ClientSession): void {
+    const room = this.rooms.get(client.roomCode);
+    if (!room) return;
+    const denied = this.assertRoomControl(room, client, 'config');
+    if (denied) {
+      this.send(client.ws, { type: 'error', message: denied });
+      return;
+    }
+    room.squadProfiles = [];
+    room.arenaEngine.setSquadProfiles([]);
+    if (room.phase === 'LOBBY') {
+      room.arenaEngine.reset(room.arenaMap, room.weather, room.arenaBrains, room.arenaSubMode);
+    }
+    this.broadcastRoomAndArenaInit(room);
+  }
+
+  public saveGenerationSnapshot(client: ClientSession, label?: string): void {
+    const room = this.rooms.get(client.roomCode);
+    if (!room || !client.authenticated) return;
+    this.generationVault.recordSnapshot({
+      customLabel: label,
+      generation: room.arenaGeneration,
+      bestFitness: room.arenaBestFitnessRecord,
+      avgFitness: room.arenaRollingAvg,
+      mutationRatePct: room.arenaMutationRate,
+      brains: room.arenaBrains,
+      source: 'manual',
+    });
+    this.broadcastRoomState(room);
+  }
+
+  public startGenerationDuel(client: ClientSession, snapshotAId: string, snapshotBId: string): void {
+    const room = this.rooms.get(client.roomCode);
+    if (!room) return;
+    const denied = this.assertRoomControl(room, client, 'config');
+    if (denied) {
+      this.send(client.ws, { type: 'error', message: denied });
+      return;
+    }
+    if (room.phase === 'RACING') {
+      this.send(client.ws, { type: 'error', message: 'Espera a que termine la ronda actual.' });
+      return;
+    }
+    const duel = this.generationVault.getDuelBrains(snapshotAId, snapshotBId);
+    if (!duel) {
+      this.send(client.ws, { type: 'error', message: 'Instantáneas de generación no encontradas.' });
+      return;
+    }
+    const brains = duel.brains;
+    room.duelConfig = {
+      active: true,
+      snapshotAId,
+      snapshotALabel: duel.labelA,
+      snapshotBId,
+      snapshotBLabel: duel.labelB,
+    };
+    room.preDuelTeamCount = room.teamCount;
+    room.lastDuelResult = null;
+    room.teamCount = 2;
+    room.arenaMap = generateArenaMap(room.arenaMapKey, room.arenaSeed, 2);
+    room.phase = 'RACING';
+    room.tickCounter = 0;
+    room.arenaEngine.setMatchMode('elimination');
+    room.arenaEngine.reset(room.arenaMap, room.weather, brains, 'training');
+    const prog = this.economyStore.recordProgressionEvent(client.isGuest, this.getAccountId(client), 'duel_started');
+    this.send(client.ws, { type: 'user:progression', progression: prog });
+    this.broadcastRoomAndArenaInit(room);
+  }
+
+  public stopGenerationDuel(client: ClientSession): void {
+    const room = this.rooms.get(client.roomCode);
+    if (!room || !room.duelConfig?.active) return;
+    room.duelConfig = null;
+    if (room.preDuelTeamCount !== null && room.preDuelTeamCount !== room.teamCount) {
+      room.teamCount = room.preDuelTeamCount;
+      room.arenaMap = generateArenaMap(room.arenaMapKey, room.arenaSeed, room.teamCount);
+    }
+    room.preDuelTeamCount = null;
+    room.phase = 'LOBBY';
+    room.arenaEngine.setMatchMode(room.matchMode);
+    room.arenaEngine.reset(room.arenaMap, room.weather, room.arenaBrains, room.arenaSubMode);
+    this.broadcastRoomAndArenaInit(room);
+  }
+
+  private finishGenerationDuel(room: RoomState, winnerTeam: number, durationMs: number): void {
+    const cfg = room.duelConfig;
+    if (!cfg) return;
+    const statsFor = (team: number, label: string) => {
+      const teamSols = room.arenaEngine.soldiers.filter((s) => s.team === team);
+      const kills = teamSols.reduce((a, s) => a + s.kills, 0);
+      const damage = Math.round(teamSols.reduce((a, s) => a + s.damageDealt, 0));
+      const survivors = teamSols.filter((s) => s.alive && !s.downed).length;
+      const fitnessAvg = Math.round(teamSols.reduce((a, s) => a + s.fitness, 0) / Math.max(1, teamSols.length));
+      return { team, label, kills, damage, survivors, fitnessAvg };
+    };
+    const result: DuelResultPayload = {
+      snapshotAId: cfg.snapshotAId,
+      snapshotALabel: cfg.snapshotALabel,
+      snapshotBId: cfg.snapshotBId,
+      snapshotBLabel: cfg.snapshotBLabel,
+      winnerSide: winnerTeam === 0 ? 'A' : winnerTeam === 1 ? 'B' : 'draw',
+      durationMs,
+      statsA: statsFor(0, cfg.snapshotALabel),
+      statsB: statsFor(1, cfg.snapshotBLabel),
+      finishedAt: new Date().toISOString(),
+    };
+    room.lastDuelResult = result;
+    room.duelConfig = null;
+    if (room.preDuelTeamCount !== null && room.preDuelTeamCount !== room.teamCount) {
+      room.teamCount = room.preDuelTeamCount;
+      room.arenaMap = generateArenaMap(room.arenaMapKey, room.arenaSeed, room.teamCount);
+    }
+    room.preDuelTeamCount = null;
+    room.phase = 'LOBBY';
+    // Restaurar los cerebros principales sin sobrescribir la evolución
+    room.arenaEngine.setMatchMode(room.matchMode);
+    room.arenaEngine.reset(room.arenaMap, room.weather, room.arenaBrains, room.arenaSubMode);
+    for (const cid of room.clients) {
+      const c = this.clients.get(cid);
+      if (c && c.authenticated) {
+        const prog = this.economyStore.recordProgressionEvent(c.isGuest, this.getAccountId(c), 'duel_completed');
+        this.send(c.ws, { type: 'user:progression', progression: prog });
+      }
+    }
+    this.broadcastToRoom(room, { type: 'arena:duel_completed', result });
+    this.broadcastRoomAndArenaInit(room);
+  }
+
+  public setAiOverlaySubscription(client: ClientSession, enabled: boolean): void {
+    const room = this.rooms.get(client.roomCode);
+    if (!room) return;
+    if (enabled) {
+      room.aiOverlaySubscribers.add(client.clientId);
+      const overlay = room.arenaEngine.getAiTelemetryOverlay();
+      this.send(client.ws, { type: 'arena:ai_overlay', overlay });
+    } else {
+      room.aiOverlaySubscribers.delete(client.clientId);
+    }
+  }
+
+  public sendProgression(client: ClientSession): void {
+    if (!client.authenticated) return;
+    const progression = this.economyStore.getProgression(client.isGuest, this.getAccountId(client));
+    this.send(client.ws, { type: 'user:progression', progression });
+  }
+
+  public claimMission(client: ClientSession, missionId: MissionId): void {
+    if (!client.authenticated) return;
+    const res = this.economyStore.claimMission(client.isGuest, this.getAccountId(client), missionId);
+    if (!res.ok) {
+      this.send(client.ws, { type: 'error', message: res.error });
+      return;
+    }
+    this.send(client.ws, { type: 'user:credits', credits: res.credits });
+    this.send(client.ws, { type: 'user:progression', progression: res.progression });
+    const room = this.rooms.get(client.roomCode);
+    if (room) this.broadcastRoomState(room);
+  }
+
+  public claimAchievement(client: ClientSession, achievementId: AchievementId): void {
+    if (!client.authenticated) return;
+    const res = this.economyStore.claimAchievement(client.isGuest, this.getAccountId(client), achievementId);
+    if (!res.ok) {
+      this.send(client.ws, { type: 'error', message: res.error });
+      return;
+    }
+    this.send(client.ws, { type: 'user:credits', credits: res.credits });
+    this.send(client.ws, { type: 'user:progression', progression: res.progression });
+    const room = this.rooms.get(client.roomCode);
+    if (room) this.broadcastRoomState(room);
+  }
+
+  public getGenerationVault(): GenerationVaultStore {
+    return this.generationVault;
   }
 }
