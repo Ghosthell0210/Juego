@@ -43,12 +43,18 @@ jobs:
       - name: Run unit tests
         id: tests
         if: ${{ !cancelled() && steps.install.outcome == 'success' }}
-        run: npm test
+        run: |
+          set -o pipefail
+          npm test 2>&1 | tee /tmp/backend-tests.log
+          PASS_COUNT=$(grep -Eo '# pass [0-9]+' /tmp/backend-tests.log | tail -n 1 | awk '{print $3}' || echo "?")
+          FAIL_COUNT=$(grep -Eo '# fail [0-9]+' /tmp/backend-tests.log | tail -n 1 | awk '{print $3}' || echo "?")
+          TOTAL_COUNT=$(grep -Eo '# tests [0-9]+' /tmp/backend-tests.log | tail -n 1 | awk '{print $3}' || echo "?")
+          echo "summary=${PASS_COUNT}/${TOTAL_COUNT} passed (${FAIL_COUNT} failed)" >> "$GITHUB_OUTPUT"
 
-      - name: Type-check
+      - name: Strict Type-check
         id: typecheck
         if: ${{ !cancelled() && steps.install.outcome == 'success' }}
-        run: npm run lint
+        run: npm run lint:strict
 
       - name: Build web & server bundle
         id: build
@@ -60,17 +66,18 @@ jobs:
         env:
           OUTCOME_INSTALL: ${{ steps.install.outcome }}
           OUTCOME_TESTS: ${{ steps.tests.outcome }}
+          TESTS_SUMMARY: ${{ steps.tests.outputs.summary }}
           OUTCOME_TYPECHECK: ${{ steps.typecheck.outcome }}
           OUTCOME_BUILD: ${{ steps.build.outcome }}
         run: |
           {
             echo "## Backend verification"
-            echo "| Check | Result |"
-            echo "| --- | --- |"
-            echo "| Install dependencies | \`${OUTCOME_INSTALL}\` |"
-            echo "| Unit tests (\`npm test\`) | \`${OUTCOME_TESTS}\` |"
-            echo "| Type-check (\`npm run lint\`) | \`${OUTCOME_TYPECHECK}\` |"
-            echo "| Web build (\`npm run build\`) | \`${OUTCOME_BUILD}\` |"
+            echo "| Check | Result | Details |"
+            echo "| --- | --- | --- |"
+            echo "| Install dependencies | \`${OUTCOME_INSTALL}\` | \`bun install --frozen-lockfile\` |"
+            echo "| Unit tests (\`npm test\`) | \`${OUTCOME_TESTS}\` | ${TESTS_SUMMARY:-n/a} |"
+            echo "| Strict type-check (\`npm run lint:strict\`) | \`${OUTCOME_TYPECHECK}\` | \`noUnusedLocals + noUnusedParameters\` |"
+            echo "| Web build (\`npm run build\`) | \`${OUTCOME_BUILD}\` | \`vite build\` |"
           } >> "$GITHUB_STEP_SUMMARY"
 
   build-native-apk:
