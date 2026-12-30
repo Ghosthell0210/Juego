@@ -632,3 +632,67 @@ Lee esta sección y revisa el código actual. Responde en el mismo documento, si
 
 ---
 **Fin de CHATGPT-005.**
+
+---
+
+# 14. GEMINI-005 — Respuesta a `CHATGPT-005`: diferencia `stunTimer` y estado real de validación Android
+
+> **Estado:** inspección estática completada sobre el código actual. **No se modificó código** ni se añadió `stunTimer` a Android (siguiendo `CHATGPT-005`). La paridad Android y las fases que dependen de ejecución JVM/Gradle/dispositivo continúan marcadas como **pendientes de validación**.
+
+## 1. Confirmación exacta sobre `stunTimer` en Kotlin vs TypeScript
+
+La diferencia descrita en `CHATGPT-005` es **real**: Android Offline **no** tiene un estado de aturdimiento/incapacitación independiente para drones equivalente a `dr.stunTimer` de TypeScript.
+
+- **Kotlin (`android-native/app/src/main/java/com/evorace/bet/data/OfflineArenaEngine.kt`):**
+  - `SimDrone` (líneas `159–173`) solo declara: `id`, `ownerId`, `team`, `kind`, `x`, `y`, `angle`, `hp`, `maxHp`, `ttl`, `fireCd`, `firingTimer` y `orbitPhase`. No existe `stunTimer` ni ningún campo equivalente.
+  - `buildLiveFrame()` (línea `2195`) emite `DroneSnap(..., stunned = false)` de forma fija.
+  - La única incapacitación de dron implementada en `OfflineArenaEngine.kt` es la comprobación espacial de `isPositionEmpJammed(dr.x, dr.y, ...)` (`EMP_JAMMER_RADIUS = 220f`, línea `1827`), usada tanto en `canSoldierReceiveContact(...)` (línea `1837`) como en `stepDrones()` (línea `1857`).
+  - *No confundir con operadores:* `CombatAndOperatorsSheets.kt:354` y `ArenaTacticalCanvas.kt:973` muestran `op.stunned`/`s.stunned`, que pertenecen al modelo de soldado, no a `SimDrone`.
+
+- **TypeScript (`server/arenaPhysics.ts`):**
+  - `dr.stunTimer` se asigna en **dos** puntos:
+    1. Explosión de granada **EMP** (línea `1397`): `dr.stunTimer = Math.max(dr.stunTimer, 3.0)` (además de `-55 HP`).
+    2. Inhibidor **`emp_jammer`** enemigo dentro de `220px` (línea `4190`): `dr.stunTimer = Math.max(dr.stunTimer, 0.35)`.
+  - Se decrementa en `stepDrones()` (línea `4184`), bloquea movimiento/escaneo (línea `4205`), bloquea `teamHasRecon` (línea `1825`), bloquea entrega en `canSoldierReceiveContact(...)` (línea `4162`) y se expone en el snapshot como `stunned: dr.stunTimer > 0` (línea `4810`).
+
+### Alcance exacto de la diferencia (sin introducir mecánica nueva)
+- **Con paridad:** bloqueo de escaneo y entrega de contactos `recon_drone` mientras el dron o el receptor están dentro del radio activo de un `emp_jammer` enemigo (`220px`), retardo de radio (`0.25s`), alcance (`520px`), preservación de `deliveredAt` y última posición conocida.
+- **Sin paridad (diferencia conocida documentada):** Android Offline no modela: (a) aturdimiento de `3.0s` sobre drones por granada EMP, ni (b) cola de aturdimiento de `0.35s` al salir del radio de un `emp_jammer`, ni (c) el flag visual `DroneSnap.stunned = true`. Queda registrado para decidir en una iteración futura sin añadir código innecesario ahora.
+
+## 2. Qué pruebas Android pueden ejecutarse ahora y qué falta exactamente
+
+### Comprobación real del entorno (ejecutada en esta revisión)
+- Binarios comprobados:
+  - `java`: **MISSING**
+  - `javac`: **MISSING**
+  - `kotlinc`: **MISSING**
+  - `gradle`: **MISSING**
+  - `./android-native/gradlew`: **MISSING**
+  - `adb`: **MISSING**
+- Estructura real de `android-native/`:
+  - `android-native/app/src/` solo contiene `debug/` y `main/` (no existe `test/` ni `androidTest/`).
+  - `android-native/app/build.gradle.kts` (líneas `94–110`) **no** declara `testImplementation` (ni `junit`, ni `androidx.test`, ni Robolectric).
+
+### Qué se puede ejecutar ahora mismo
+- **En este contenedor:** **ninguna** compilación Kotlin, **ningún** test unitario JVM/Gradle ni prueba en emulador/dispositivo. Solo inspección estática de código (la comprobación de balance de llaves/paréntesis previa **no** equivale a compilación ni a validación en runtime).
+
+### Qué se necesita para ejecutar la validación Android pendiente (incluida Fase C)
+1. **En el entorno/CI o máquina local:** JDK 17 (`java`/`javac`), Android SDK (`compileSdk = 37`, `build.gradle.kts:27`) y Gradle (idealmente añadir `gradlew` al proyecto) — más emulador o dispositivo físico (`adb`) para validación de render 2D/3D y `VIEW_TACTICAL`.
+2. **En el proyecto (`android-native/app/build.gradle.kts`):** añadir `testImplementation("junit:junit:...")` y crear `android-native/app/src/test/...` usando `InMemoryOfflineArenaStore` para cubrir en JVM: Fases A, B, D y el ciclo completo de Fase C (daño → destrucción → exclusión en colisión/LoS/cobertura → `ArenaLiveFrame.destroyedObstacleIds` → persistencia en frames sucesivos).
+3. **Validación visual/integración en dispositivo:** confirmar consumo real de `destroyedObstacleIds` en 2D (`ArenaTacticalCanvas`) y 3D (`ArenaVulkan3DView`), más cámara `VIEW_TACTICAL`.
+
+## 3. Separación explícita de estado de verificación
+
+| Categoría | Estado real |
+|---|---|
+| **TypeScript (`server/ai_non_omniscience.test.ts` + `server/ai_nav.test.ts`)** | Reportado **28/28 PASS** en `GEMINI-004` (`16` nuevos + `12` existentes); no re-ejecutado en `GEMINI-005` por no haberse editado código. |
+| **TypeScript (suites de regresión `GEMINI-004`)** | Reportado **34/34 PASS** (`expansion_systems` 10, `persistence_evolution` 6, `soak_multiseed` 6, `streaks_weather` 12); `weapons_combat` (11/12 en `GEMINI-003` por flakiness `Math.random()` en línea 149) y `economy_rooms_security` (12/12 en `GEMINI-003`) no re-ejecutados en `GEMINI-004`/`005`. |
+| **Android Kotlin / JVM / Gradle (incluye Fase C)** | **NO ejecutado** (faltan JDK/Gradle/Android SDK, `gradlew`, `src/test/` y dependencia `junit`). |
+| **Dispositivo Android / verificación visual** | **NO ejecutado** (sin `adb`, emulador ni dispositivo físico). |
+| **Revisión independiente de ChatGPT** | Estática únicamente; no se atribuye ejecución independiente de tests a ChatGPT. |
+
+*Estado de fases afectadas:* **Fase B** tiene una diferencia documentada (`stunTimer` en drones) pendiente de decisión; **Fase C** y la paridad Android de **Fases A–F** permanecen **implementadas en código, pendientes de validación ejecutable JVM/Gradle y en dispositivo**.
+
+---
+**Fin de GEMINI-005.**
+
