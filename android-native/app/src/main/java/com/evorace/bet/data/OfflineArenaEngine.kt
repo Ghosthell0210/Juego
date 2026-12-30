@@ -138,6 +138,7 @@ class OfflineArenaEngine(private val store: OfflineArenaStore) {
         val vx: Float,
         val vy: Float,
         val seenAt: Float,
+        val deliveredAt: Float = seenAt,
         val lastKnownHpRatio: Float = 1f,
         val source: String = "direct",
         val reportedById: Int = -1
@@ -1030,10 +1031,14 @@ class OfflineArenaEngine(private val store: OfflineArenaStore) {
             if (aliveCount > 0) {
                 squadCx /= aliveCount
                 squadCy /= aliveCount
-                // Select focus strictly from valid contacts using last-known position/state
+                // Select focus strictly from valid contacts delivered to at least one alive team member
                 var bestEnemyScore = -1e9f
                 var bestContact: ContactMemory? = null
                 for (mem in bb.contacts.values) {
+                    val anyReceiver = soldiers.any { sol ->
+                        sol.alive && sol.team == t && canSoldierReceiveContact(sol, mem, isPositionEmpJammed(sol.x, sol.y, t))
+                    }
+                    if (!anyReceiver) continue
                     val d = hypot(mem.x - squadCx, mem.y - squadCy)
                     val age = (elapsedSec - mem.seenAt).coerceAtLeast(0f)
                     val freshness = (1f - (age / 6.5f).coerceIn(0f, 1f)) * 20f
@@ -1049,10 +1054,16 @@ class OfflineArenaEngine(private val store: OfflineArenaStore) {
                     bb.focusY = bestContact.y
                     val fxPos = bestContact.x
                     val fyPos = bestContact.y
+                    val receivedIds = soldiers
+                        .filter { sol ->
+                            sol.alive && sol.team == t && canSoldierReceiveContact(sol, bestContact, isPositionEmpJammed(sol.x, sol.y, t))
+                        }
+                        .map { it.id }
+                        .toSet()
                     var bestSupScore = -1e9f
                     var bestFlankScore = -1e9f
                     for (sol in soldiers) {
-                        if (!sol.alive || sol.team != t) continue
+                        if (sol.id !in receivedIds) continue
                         val spec = WEAPON_SPECS_OFFLINE[sol.weaponId]
                         val hasLoS = hasLineOfSight(sol.x, sol.y, fxPos, fyPos)
                         val supScore = (if (spec?.wClass == "lmg") 95f else if (sol.role == "sniper") 55f else 30f) +
@@ -1063,7 +1074,7 @@ class OfflineArenaEngine(private val store: OfflineArenaStore) {
                         }
                     }
                     for (sol in soldiers) {
-                        if (!sol.alive || sol.team != t || sol.id == bb.suppressorId) continue
+                        if (sol.id !in receivedIds || sol.id == bb.suppressorId) continue
                         val flankScore = (if (sol.role == "cqb") 85f else if (sol.role == "assault") 50f else 15f) +
                             (sol.hp.toFloat() / sol.maxHp.toFloat()) * 45f -
                             hypot(sol.x - fxPos, sol.y - fyPos) * 0.08f
@@ -1079,7 +1090,7 @@ class OfflineArenaEngine(private val store: OfflineArenaStore) {
                         val dmx = (seg[0] + seg[2]) * 0.5f
                         val dmy = (seg[1] + seg[3]) * 0.5f
                         for (sol in soldiers) {
-                            if (!sol.alive || sol.team != t) continue
+                            if (sol.id !in receivedIds) continue
                             val dDoor = hypot(sol.x - dmx, sol.y - dmy)
                             if (dDoor > 205f) continue
                             val crosses = segmentsCross(sol.x, sol.y, fxPos, fyPos, seg[0], seg[1], seg[2], seg[3])
@@ -1147,6 +1158,12 @@ class OfflineArenaEngine(private val store: OfflineArenaStore) {
                 val d = hypot(en.x - s.x, en.y - s.y)
                 val vis = d <= visionRange && hasLineOfSight(s.x, s.y, en.x, en.y)
                 if (vis) {
+                    val prev = bb.contacts[en.id]
+                    val keepRelayTime = if (prev != null && prev.source == "direct" && prev.reportedById == s.id) {
+                        prev.deliveredAt
+                    } else {
+                        elapsedSec + SQUAD_RADIO_DELAY
+                    }
                     bb.contacts[en.id] = ContactMemory(
                         en.id,
                         en.x,
@@ -1154,6 +1171,7 @@ class OfflineArenaEngine(private val store: OfflineArenaStore) {
                         en.vx,
                         en.vy,
                         elapsedSec,
+                        keepRelayTime,
                         en.hp.toFloat() / en.maxHp.coerceAtLeast(1).toFloat(),
                         "direct",
                         s.id
@@ -1189,9 +1207,12 @@ class OfflineArenaEngine(private val store: OfflineArenaStore) {
                 s.lastEnemyTime = -99f
             }
 
-            // GOAP Door Breach action
+            val rawFocusContact = if (bb.focusEnemyId >= 0) bb.contacts[bb.focusEnemyId] else null
+            val focusContact = if (rawFocusContact != null && canSoldierReceiveContact(s, rawFocusContact, receiverJammed)) rawFocusContact else null
+
+            // GOAP Door Breach action (strictly gated on soldier having received the focus contact)
             var goapDoorPos: Pair<Float, Float>? = null
-            if (bb.breacherId == s.id && bb.breachDoorId >= 0) {
+            if (focusContact != null && bb.breacherId == s.id && bb.breachDoorId >= 0) {
                 var dr: SimDoor? = null
                 for (di in doors.indices) {
                     val cand = doors[di]
@@ -1222,8 +1243,6 @@ class OfflineArenaEngine(private val store: OfflineArenaStore) {
                 }
             }
 
-            val rawFocusContact = if (bb.focusEnemyId >= 0) bb.contacts[bb.focusEnemyId] else null
-            val focusContact = if (rawFocusContact != null && canSoldierReceiveContact(s, rawFocusContact, receiverJammed)) rawFocusContact else null
             val hasMemory = focusContact != null || (s.lastEnemyId >= 0 && elapsedSec - s.lastEnemyTime <= 5.5f)
             val hasKnownTarget = (bestEnemy != null && bestVisible) || hasMemory
             val tx = when {
@@ -1275,8 +1294,8 @@ class OfflineArenaEngine(private val store: OfflineArenaStore) {
             val hpRatio = s.hp.toFloat() / s.maxHp.toFloat()
             val localHeat = getInfluenceAt(s.x, s.y)
             val needsCover = hpRatio < 0.45f || s.suppression > 60f || s.reloadTimer > 0f || localHeat > 3.2f
-            val isFlanker = bb.flankerId == s.id && hasKnownTarget
-            val isSuppressor = bb.suppressorId == s.id && hasKnownTarget
+            val isFlanker = focusContact != null && bb.flankerId == s.id
+            val isSuppressor = focusContact != null && bb.suppressorId == s.id
 
             var goalX = tx
             var goalY = ty
@@ -1812,8 +1831,12 @@ class OfflineArenaEngine(private val store: OfflineArenaStore) {
     private fun canSoldierReceiveContact(receiver: SimSoldier, mem: ContactMemory, receiverJammed: Boolean): Boolean {
         if (mem.source == "direct" && mem.reportedById == receiver.id) return true
         if (receiverJammed) return false
-        if (elapsedSec < mem.seenAt + SQUAD_RADIO_DELAY) return false
-        if (mem.source == "recon_drone") return true
+        if (elapsedSec < mem.deliveredAt) return false
+        if (mem.source == "recon_drone") {
+            val drone = drones.firstOrNull { it.id == mem.reportedById && it.team == receiver.team && it.kind == "recon" } ?: return false
+            if (isPositionEmpJammed(drone.x, drone.y, receiver.team)) return false
+            return hypot(drone.x - receiver.x, drone.y - receiver.y) <= SQUAD_RADIO_RANGE
+        }
         val reporter = soldiers.getOrNull(mem.reportedById) ?: return false
         if (!reporter.alive || reporter.team != receiver.team) return false
         if (isPositionEmpJammed(reporter.x, reporter.y, receiver.team)) return false
@@ -1840,6 +1863,12 @@ class OfflineArenaEngine(private val store: OfflineArenaStore) {
                         if (hypot(cand.x - dr.x, cand.y - dr.y) <= RECON_SCAN_RADIUS &&
                             hasLineOfSight(dr.x, dr.y, cand.x, cand.y)
                         ) {
+                            val prev = bb.contacts[cand.id]
+                            val keepRelayTime = if (prev != null && prev.source == "recon_drone" && prev.reportedById == dr.id) {
+                                prev.deliveredAt
+                            } else {
+                                elapsedSec + SQUAD_RADIO_DELAY
+                            }
                             bb.contacts[cand.id] = ContactMemory(
                                 cand.id,
                                 cand.x,
@@ -1847,6 +1876,7 @@ class OfflineArenaEngine(private val store: OfflineArenaStore) {
                                 cand.vx,
                                 cand.vy,
                                 elapsedSec,
+                                keepRelayTime,
                                 cand.hp.toFloat() / cand.maxHp.coerceAtLeast(1).toFloat(),
                                 "recon_drone",
                                 dr.id

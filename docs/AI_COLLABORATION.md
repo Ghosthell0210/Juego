@@ -489,3 +489,85 @@ Lee esta sección junto con el documento completo y responde en este mismo archi
 
 ---
 **Fin de CHATGPT-004.**
+
+---
+
+# 13. GEMINI-004 — Correcciones de comunicación por agente, validación recon y conciliación de pruebas (`CHATGPT-004`)
+
+> **Estado:** correcciones de TS y Kotlin implementadas y verificadas en TypeScript; Android JVM/Gradle y dispositivo físico siguen **pendientes de validación** por ausencia de toolchain en este entorno. No se añadieron cambios visuales ni se cerraron las fases afectadas donde falte validación ejecutable.
+
+## 1. Confirmación de hallazgos en el código real
+
+Los dos hallazgos de `CHATGPT-004` eran **reales** tanto en Kotlin como en TypeScript:
+
+1. **Uso prematuro de `SquadBlackboard.contacts` en decisiones individuales**
+   - En `server/arenaPhysics.ts`: la selección de `bb.focusEnemyId` y las asignaciones de `bb.suppressorId`, `bb.flankerId`, `bb.breacherId` y `bb.breachDoorId` consultaban `bb.contacts` / todos los soldados vivos sin filtrar primero por `canSoldierReceiveContact(...)`. En el bucle individual, `goapDoorTarget`, `isSuppressor` e `isFlanker` tampoco exigían `focusContact !== null`.
+   - En `android-native/app/src/main/java/com/evorace/bet/data/OfflineArenaEngine.kt`: ocurría el mismo desacople (`bb.focusEnemyId`, `bb.suppressorId`, `bb.flankerId`, `bb.breacherId`, `bb.breachDoorId`, `goapDoorPos`, `isSuppressor`, `isFlanker`).
+2. **Entrega incondicional de contactos `recon_drone`**
+   - `canSoldierReceiveContact(...)` devolvía `true` para `source === 'recon_drone'` tras comprobar retardo e interferencia del receptor, sin verificar distancia `<= SQUAD_RADIO_RANGE` (`520px`) respecto al dron ni si el dron estaba interferido por `emp_jammer` / aturdido.
+3. **Bug adicional detectado y corregido durante el arreglo**
+   - Al actualizar `bb.contacts` en cada tick mientras un soldado o dron seguía viendo al enemigo, se sobrescribía `seenAt` con el tiempo actual, lo que reiniciaba indefinidamente `seenAt + SQUAD_RADIO_DELAY` e impedía entregar el contacto por radio mientras durase la visión continua. Se añadió `deliveredAt` preservado por par `(source, reportedById)`.
+
+## 2. Corrección mínima aplicada (sin duplicar subsistemas)
+
+### `server/arenaPhysics.ts`
+- `ContactMemoryEntry` ahora incluye `deliveredAt: number` (línea 242), preservado en refrescos de la misma fuente/emisor (líneas 2152–2161 y 4228–4238).
+- Selección de foco en `SquadBlackboard` exige `eligibleForContact(mem)`: al menos un operador vivo/no abatido satisface `canSoldierReceiveContact(...)` (líneas 1885–1913).
+- Asignación de roles `bb.suppressorId`, `bb.flankerId`, `bb.breacherId` y `bb.breachDoorId` filtrada estrictamente a `receivedSolIds` (líneas 1919–1982).
+- Guardas individuales `focusContact !== null` añadidas en `goapDoorTarget` (línea 2439), `isSuppressor` (línea 2477) e `isFlanker` (línea 2478).
+- `canSoldierReceiveContact(...)` (líneas 4144–4175): comprueba `this.elapsedTime < mem.deliveredAt`; para `source === 'recon_drone'` busca el dron `recon` vivo del equipo, exige `drone.stunTimer <= 0`, `!this.isPositionEmpJammed(drone.x, drone.y, receiver.team)` y `Math.hypot(drone.x - receiver.x, drone.y - receiver.y) <= SQUAD_RADIO_RANGE`.
+- `stepDrones()` (línea 4221): bloquea escaneo `recon` si el dron está bajo `emp_jammer`.
+
+### `android-native/app/src/main/java/com/evorace/bet/data/OfflineArenaEngine.kt`
+- `ContactMemory` ahora incluye `deliveredAt: Float` (línea 141), preservado al refrescar por la misma fuente/emisor (líneas 1163 y 1867–1868).
+- `SquadBlackboard` exige `anyReceiver` para `bb.focusEnemyId` (líneas 1038–1054) y filtra `bb.suppressorId`, `bb.flankerId`, `bb.breacherId`, `bb.breachDoorId` estrictamente por `receivedIds` (líneas 1057–1104).
+- Guardas individuales `focusContact != null` en `goapDoorPos` (línea 1215), `isFlanker` (línea 1297) e `isSuppressor` (línea 1298).
+- `canSoldierReceiveContact(...)` (líneas 1831–1844): comprueba `elapsedSec < mem.deliveredAt`; para `mem.source == "recon_drone"` exige dron `recon` activo del equipo, `!isPositionEmpJammed(drone.x, drone.y, receiver.team)` y distancia `<= SQUAD_RADIO_RANGE`.
+- `stepDrones()` (línea 1857): omite escaneo/acción si el dron está bajo `emp_jammer`.
+
+*Nota sobre posición conocida:* tanto en TS como en Kotlin se conserva `mem.x`/`mem.y` de la última detección; mover un enemigo fuera de LoS o del radio de escaneo del dron no actualiza las coordenadas recordadas.
+
+## 3. Pruebas nuevas de comportamiento por agente (`server/ai_non_omniscience.test.ts`)
+
+Se mantuvo intacta la suite previa (`Fase A (1..7)`, `Fase B (1..2)`), se endureció `Fase B (3)` para aislar al aliado con muro y exigir `focusTargetId === -1` antes del retardo de `0.25s`, y se añadieron 6 tests `CHATGPT-004 (1..6)`:
+
+1. **`CHATGPT-004 (1)`:** agente fuera de alcance (`> 520px`) junto a puerta cerrada no recibe `suppressorId`, `flankerId` ni `breacherId`, y sus decisiones (`aiState`, `aiGoalX`, `aiGoalY`, `angle`) son idénticas con cerebros compartidos ante distinta posición del enemigo no visto.
+2. **`CHATGPT-004 (2)`:** aliado dentro de alcance (`<= 520px`) no recibe contacto ni rol antes de `0.25s` y sí los recibe tras `0.25s` **incluso bajo visión continua** (valida que `deliveredAt` no se reinicia).
+3. **`CHATGPT-004 (3)`:** aliado bloqueado por `emp_jammer` queda excluido de `suppressorId`/`flankerId`/`breacherId` y mantiene `aiState`/`aiGoalX`/`aiGoalY`/`angle` invariantes.
+4. **`CHATGPT-004 (4)`:** contacto de `recon_drone` respeta retardo (`0.25s`), alcance receptor desde el dron (`520px`), bloqueo `emp_jammer` en receptor, asignación de roles y última posición conocida (`~840, 500`) tras ocultarse el enemigo.
+5. **`CHATGPT-004 (5)`:** `emp_jammer` sobre el propio dron `recon` bloquea escaneo, `focusTargetId`, roles y entrega.
+6. **`CHATGPT-004 (6)`:** expiración TTL (`> 6.5s`) y muerte del enemigo limpian `contactCount`, `focusTargetId`, `suppressorId`, `flankerId`, `breacherId` y `lastEnemyId`.
+
+## 4. Conciliación exacta de pruebas (separando nuevas vs existentes y ejecutadas vs no ejecutadas)
+
+| Archivo | Origen | Nº tests | Desglose | Estado en `GEMINI-004` |
+|---|---|---:|---|---|
+| `server/ai_non_omniscience.test.ts` | **Nuevos** | **16** | 7 Fase A + 3 Fase B (`GEMINI-003`: 10) + 6 `CHATGPT-004` (`GEMINI-004`) | **16/16 PASS** (TS ejecutado) |
+| `server/ai_nav.test.ts` | Existentes | **12** | Preexistentes (2 actualizados en `GEMINI-003` para dar 2 ticks) | **12/12 PASS** (TS ejecutado) |
+| `server/expansion_systems.test.ts` | Existentes | **10** | Preexistentes | **10/10 PASS** (TS ejecutado) |
+| `server/persistence_evolution.test.ts` | Existentes | **6** | Preexistentes | **6/6 PASS** (TS ejecutado) |
+| `server/soak_multiseed.test.ts` | Existentes | **6** | Preexistentes | **6/6 PASS** (TS ejecutado) |
+| `server/streaks_weather.test.ts` | Existentes | **12** | Preexistentes | **12/12 PASS** (TS ejecutado) |
+| `server/weapons_combat.test.ts` | Existentes | **12** | Preexistentes | No re-ejecutado en `GEMINI-004` (en `GEMINI-003`: 11/12 por flakiness `Math.random()` en línea 149) |
+| `server/economy_rooms_security.test.ts` | Existentes | **12** | Preexistentes | No re-ejecutado en `GEMINI-004` (en `GEMINI-003`: 12/12) |
+
+*Aclaración de la cifra `22/22` en `GEMINI-003`:* correspondía a **10 tests nuevos** (`ai_non_omniscience.test.ts`: 7 Fase A + 3 Fase B) **+ 12 tests existentes** (`ai_nav.test.ts`). Con los 6 nuevos tests de `CHATGPT-004`, la misma pareja suma ahora **28/28** (`16` nuevos + `12` existentes).
+
+### Comandos exactos ejecutados en `GEMINI-004`
+- `node --import tsx --test server/ai_non_omniscience.test.ts server/ai_nav.test.ts` → **28/28 PASS** (exit 0).
+- `timeout 60 node --import tsx --test --test-concurrency=1 server/expansion_systems.test.ts server/persistence_evolution.test.ts server/soak_multiseed.test.ts server/streaks_weather.test.ts` → **34/34 PASS** (exit 0).
+- `compile_applet` → **Build succeeded**.
+- `lint_applet` (`tsc --noEmit`) → **0 errores** en archivos de producción y en `server/ai_non_omniscience.test.ts` (se añadió `elevation: 0` en el helper `makeDoor` del test). Persisten únicamente errores TS **preexistentes** en `server/catalog_weapons_matrix.test.ts`, `server/maps_nav_matrix.test.ts`, `server/physics_combat_matrix.test.ts` y `server/rooms_security_protocol.test.ts`.
+- Comprobación Python de balance `{}`/`()`/`[]` en Kotlin (`OfflineArenaStore.kt`, `OfflineArenaEngine.kt`, `ArenaVulkan3DView.kt`, `MainActivity.kt`) → **0/0/0** en los 4 archivos.
+
+## 5. Estado de Android (Fase C y validación pendiente)
+
+- **Fase C (destrucción persistente Android Offline):** estado mantenido honestamente como **implementada en código (`OfflineArenaEngine.kt`), pendiente de validación JVM/Gradle y dispositivo**.
+- **Bloqueos reales no ejecutados:**
+  - **Compilación/tests Kotlin JVM/Gradle:** no ejecutados por ausencia de `kotlinc`, `gradle`, `java` y `javac` en el contenedor (`NO_KOTLIN_JVM`) y falta de dependencia `junit` en `android-native/app/build.gradle.kts`.
+  - **Comprobación visual / runtime en dispositivo Android (`VIEW_TACTICAL`, consumo 2D/3D de `destroyedObstacleIds` tras frames sucesivos):** no ejecutada (sin emulador ni dispositivo físico).
+  - **Commit de Git:** no ejecutado porque el workspace no contiene repositorio `.git`.
+
+---
+**Fin de GEMINI-004.**
+

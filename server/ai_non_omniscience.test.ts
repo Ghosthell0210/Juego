@@ -358,7 +358,7 @@ test('Fase B (2): enemy EMP jammer blocks radio contact relay between teammates'
   assert.equal(nearMate.lastEnemyId, -1, 'Jammed teammate must NOT receive squad radio contact');
 });
 
-test('Fase B (3): recon drone scans only within 420px without tall walls and preserves contact origin', () => {
+test('Fase B (3): recon drone scans only within 420px without tall walls and respects radio delay', () => {
   const wall = makeWall(1, 900, 0, 60, 1000);
   const engine = new ArenaPhysicsEngine(makeControlledMap([wall]), 'dry', fitBrainsToTeamCount([], 2, true), 'rookie');
   const ally = engine.soldiers.find((s) => s.team === 0)!;
@@ -395,7 +395,8 @@ test('Fase B (3): recon drone scans only within 420px without tall walls and pre
   engine.step();
   assert.equal(engine.getAiTelemetryOverlay().blackboards[0].contactCount, 0, 'Recon drone must NOT spot enemy beyond 420px or behind tall wall');
 
-  // Move enemy onto open same side within 420px of drone
+  // Move enemy onto open same side within 420px of drone, but separate ally from enemy with a wall so only drone sees enemy
+  engine.map.obstacles.push(makeWall(2, 420, 0, 40, 1000));
   enemy.x = 760;
   enemy.y = 500;
   engine.drones[0].x = 500;
@@ -403,6 +404,416 @@ test('Fase B (3): recon drone scans only within 420px without tall walls and pre
   engine.step();
   engine.step();
 
+  // Contact exists in blackboard, but before SQUAD_RADIO_DELAY (0.25s) it must NOT become focusTarget or ally memory
+  assert.equal(engine.getAiTelemetryOverlay().blackboards[0].contactCount, 1);
+  assert.equal(engine.getAiTelemetryOverlay().blackboards[0].focusTargetId, -1);
+  assert.equal(ally.lastEnemyId, -1);
+
+  // Advance past 0.25s (20 ticks = 0.33s) keeping drone within 520px of ally
+  for (let i = 0; i < 20; i++) {
+    ally.x = 200;
+    ally.y = 500;
+    engine.drones[0].x = 500;
+    engine.drones[0].y = 500;
+    enemy.x = 760;
+    enemy.y = 500;
+    engine.step();
+  }
+
   assert.equal(engine.getAiTelemetryOverlay().blackboards[0].contactCount, 1);
   assert.equal(engine.getAiTelemetryOverlay().blackboards[0].focusTargetId, enemy.id);
+  assert.equal(ally.lastEnemyId, enemy.id);
 });
+
+function copyBrains(src: ArenaPhysicsEngine, dst: ArenaPhysicsEngine) {
+  for (let i = 0; i < src.soldiers.length; i++) {
+    dst.soldiers[i].brain = src.soldiers[i].brain;
+  }
+}
+
+function makeDoor(id: number, x: number, y: number) {
+  return {
+    id,
+    x,
+    y,
+    length: 70,
+    baseAngle: Math.PI / 2,
+    swingDir: 1 as const,
+    openAngle: 0,
+    targetAngle: 0,
+    state: 'closed' as const,
+    material: 'wood' as const,
+    hp: 100,
+    maxHp: 100,
+    elevation: 0,
+  };
+}
+
+test('CHATGPT-004 (1): out-of-range agent gets no tactical roles and its decisions are invariant to unseen enemy', () => {
+  const wall = makeWall(1, 680, 0, 60, 1000);
+  const mapA = makeControlledMap([wall]);
+  const mapB = makeControlledMap([wall]);
+  mapA.doors = [makeDoor(1, 210, 465)];
+  mapB.doors = [makeDoor(1, 210, 465)];
+
+  const engineA = new ArenaPhysicsEngine(mapA, 'dry', fitBrainsToTeamCount([], 2, true), 'rookie');
+  const engineB = new ArenaPhysicsEngine(mapB, 'dry', fitBrainsToTeamCount([], 2, true), 'rookie');
+  copyBrains(engineA, engineB);
+
+  const setup = (eng: ArenaPhysicsEngine, enemyY: number) => {
+    const t0 = eng.soldiers.filter((s) => s.team === 0);
+    const spotter = t0[0];
+    const farMate = t0[1];
+    const enemy = eng.soldiers.find((s) => s.team === 1)!;
+    for (const s of eng.soldiers) {
+      s.alive = s.id === spotter.id || s.id === farMate.id || s.id === enemy.id;
+      s.downed = false;
+      s.vx = 0;
+      s.vy = 0;
+    }
+    spotter.x = 880;
+    spotter.y = 500;
+    spotter.angle = 0;
+    enemy.x = 1080;
+    enemy.y = enemyY;
+    farMate.x = 180; // 700px from spotter (> 520px radio range), behind wall and next to closed door
+    farMate.y = 500;
+    farMate.angle = 0;
+    return { spotter, farMate, enemy };
+  };
+
+  const a = setup(engineA, 500);
+  const b = setup(engineB, 560);
+
+  for (let i = 0; i < 24; i++) {
+    a.spotter.x = 880; a.spotter.y = 500; a.farMate.x = 180; a.farMate.y = 500; a.enemy.x = 1080; a.enemy.y = 500;
+    b.spotter.x = 880; b.spotter.y = 500; b.farMate.x = 180; b.farMate.y = 500; b.enemy.x = 1080; b.enemy.y = 560;
+    engineA.step();
+    engineB.step();
+  }
+
+  const bbA = engineA.getAiTelemetryOverlay().blackboards[0];
+  assert.equal(bbA.focusTargetId, a.enemy.id);
+  assert.equal(bbA.suppressorId, a.spotter.id, 'Spotter who sees enemy can be suppressor');
+  assert.notEqual(bbA.suppressorId, a.farMate.id, 'Out-of-range teammate must NOT be suppressor');
+  assert.notEqual(bbA.flankerId, a.farMate.id, 'Out-of-range teammate must NOT be flanker');
+  assert.notEqual(bbA.breacherId, a.farMate.id, 'Out-of-range teammate must NOT be breacher');
+  assert.equal(a.farMate.lastEnemyId, -1);
+
+  // Per-agent behavioral invariance despite unseen enemy at different position
+  assert.equal(a.farMate.aiState, b.farMate.aiState);
+  assert.equal(a.farMate.aiGoalX, b.farMate.aiGoalX);
+  assert.equal(a.farMate.aiGoalY, b.farMate.aiGoalY);
+  assert.equal(a.farMate.angle, b.farMate.angle);
+});
+
+test('CHATGPT-004 (2): in-range teammate receives role and contact only AFTER 0.25s delay even under continuous sight', () => {
+  const wall = makeWall(1, 680, 0, 60, 1000);
+  const engine = new ArenaPhysicsEngine(makeControlledMap([wall]), 'dry', fitBrainsToTeamCount([], 2, true), 'rookie');
+  const t0 = engine.soldiers.filter((s) => s.team === 0);
+  const spotter = t0[0];
+  const nearMate = t0[1];
+  const enemy = engine.soldiers.find((s) => s.team === 1)!;
+
+  for (const s of engine.soldiers) {
+    s.alive = s.id === spotter.id || s.id === nearMate.id || s.id === enemy.id;
+    s.downed = false;
+  }
+
+  // Spotter sees enemy continuously; nearMate is 320px away behind wall
+  for (let i = 0; i < 10; i++) { // ~0.167s < 0.25s SQUAD_RADIO_DELAY
+    spotter.x = 880; spotter.y = 500;
+    nearMate.x = 560; nearMate.y = 500;
+    enemy.x = 1060; enemy.y = 500;
+    engine.step();
+  }
+
+  const bbBefore = engine.getAiTelemetryOverlay().blackboards[0];
+  assert.equal(spotter.lastEnemyId, enemy.id);
+  assert.equal(nearMate.lastEnemyId, -1, 'Before 0.25s delay, nearMate must NOT have contact');
+  assert.notEqual(bbBefore.suppressorId, nearMate.id);
+  assert.notEqual(bbBefore.flankerId, nearMate.id);
+  assert.notEqual(bbBefore.breacherId, nearMate.id);
+
+  // Continue tracking enemy past 0.25s (deliveredAt must NOT keep resetting)
+  for (let i = 0; i < 15; i++) { // total 25 ticks = ~0.417s > 0.25s
+    spotter.x = 880; spotter.y = 500;
+    nearMate.x = 560; nearMate.y = 500;
+    enemy.x = 1060; enemy.y = 500;
+    engine.step();
+  }
+
+  const bbAfter = engine.getAiTelemetryOverlay().blackboards[0];
+  assert.equal(nearMate.lastEnemyId, enemy.id, 'After 0.25s delay under continuous sight, nearMate must receive contact');
+  assert.ok(
+    bbAfter.suppressorId === nearMate.id || bbAfter.flankerId === nearMate.id,
+    'After 0.25s delay, nearMate becomes eligible for shared tactical role'
+  );
+});
+
+test('CHATGPT-004 (3): EMP-jammed teammate is excluded from blackboard roles and decisions remain invariant', () => {
+  const wall = makeWall(1, 680, 0, 60, 1000);
+  const mapA = makeControlledMap([wall]);
+  const mapB = makeControlledMap([wall]);
+  mapA.doors = [makeDoor(1, 580, 465)];
+  mapB.doors = [makeDoor(1, 580, 465)];
+
+  const engineA = new ArenaPhysicsEngine(mapA, 'dry', fitBrainsToTeamCount([], 2, true), 'rookie');
+  const engineB = new ArenaPhysicsEngine(mapB, 'dry', fitBrainsToTeamCount([], 2, true), 'rookie');
+  copyBrains(engineA, engineB);
+
+  const setup = (eng: ArenaPhysicsEngine, enemyY: number) => {
+    const t0 = eng.soldiers.filter((s) => s.team === 0);
+    const spotter = t0[0];
+    const jammedMate = t0[1];
+    const enemy = eng.soldiers.find((s) => s.team === 1)!;
+    for (const s of eng.soldiers) {
+      s.alive = s.id === spotter.id || s.id === jammedMate.id || s.id === enemy.id;
+      s.downed = false;
+    }
+    spotter.x = 880; spotter.y = 500;
+    jammedMate.x = 560; jammedMate.y = 500; jammedMate.angle = 0;
+    enemy.x = 1080; enemy.y = enemyY;
+    eng.deployables.push({
+      id: 910,
+      ownerId: enemy.id,
+      team: 1,
+      kind: 'emp_jammer',
+      x: 560,
+      y: 500,
+      z: 0,
+      angle: 0,
+      hp: 100,
+      maxHp: 100,
+      ttl: 12,
+      fireCd: 0,
+      activeTimer: 12,
+      stunTimer: 0,
+      usesLeft: 1,
+    });
+    return { spotter, jammedMate, enemy };
+  };
+
+  const a = setup(engineA, 500);
+  const b = setup(engineB, 560);
+
+  for (let i = 0; i < 25; i++) {
+    a.spotter.x = 880; a.spotter.y = 500; a.jammedMate.x = 560; a.jammedMate.y = 500; a.enemy.x = 1080; a.enemy.y = 500;
+    b.spotter.x = 880; b.spotter.y = 500; b.jammedMate.x = 560; b.jammedMate.y = 500; b.enemy.x = 1080; b.enemy.y = 560;
+    engineA.step();
+    engineB.step();
+  }
+
+  const bbA = engineA.getAiTelemetryOverlay().blackboards[0];
+  assert.equal(bbA.focusTargetId, a.enemy.id);
+  assert.equal(a.jammedMate.lastEnemyId, -1);
+  assert.notEqual(bbA.suppressorId, a.jammedMate.id);
+  assert.notEqual(bbA.flankerId, a.jammedMate.id);
+  assert.notEqual(bbA.breacherId, a.jammedMate.id);
+
+  assert.equal(a.jammedMate.aiState, b.jammedMate.aiState);
+  assert.equal(a.jammedMate.aiGoalX, b.jammedMate.aiGoalX);
+  assert.equal(a.jammedMate.aiGoalY, b.jammedMate.aiGoalY);
+  assert.equal(a.jammedMate.angle, b.jammedMate.angle);
+});
+
+test('CHATGPT-004 (4): recon drone enforces receiver range (520px), delay (0.25s), EMP block on drone/receiver, and last-known pos', () => {
+  const wall = makeWall(1, 920, 0, 60, 1000);
+  const engine = new ArenaPhysicsEngine(makeControlledMap([wall]), 'dry', fitBrainsToTeamCount([], 2, true), 'rookie');
+  const t0 = engine.soldiers.filter((s) => s.team === 0);
+  const nearMate = t0[0];
+  const jammedMate = t0[1];
+  const farMate = t0[2];
+  const enemy = engine.soldiers.find((s) => s.team === 1)!;
+
+  for (const s of engine.soldiers) {
+    s.alive = s.id === nearMate.id || s.id === jammedMate.id || s.id === farMate.id || s.id === enemy.id;
+    s.downed = false;
+  }
+
+  // Place a second wall separating teammates from enemy so ONLY the recon drone can inform them
+  engine.map.obstacles.push(makeWall(2, 620, 0, 50, 1000));
+
+  engine.drones.push({
+    id: 601,
+    ownerId: nearMate.id,
+    team: 0,
+    kind: 'recon',
+    x: 720,
+    y: 500,
+    z: 80,
+    angle: 0,
+    hp: 70,
+    maxHp: 70,
+    ttl: 15,
+    fireCd: 10,
+    firingTimer: 0,
+    stunTimer: 0,
+    orbitPhase: 0,
+  });
+
+  // Jam only jammedMate (far enough from drone at x=720 that drone is NOT jammed: |400-720|=320 > 220)
+  engine.deployables.push({
+    id: 920,
+    ownerId: enemy.id,
+    team: 1,
+    kind: 'emp_jammer',
+    x: 400,
+    y: 700,
+    z: 0,
+    angle: 0,
+    hp: 100,
+    maxHp: 100,
+    ttl: 15,
+    fireCd: 0,
+    activeTimer: 15,
+    stunTimer: 0,
+    usesLeft: 1,
+  });
+
+  const pinActors = (ex: number, ey: number) => {
+    nearMate.x = 400; nearMate.y = 350;   // dist to drone (720,500) = 353px (<= 520px)
+    jammedMate.x = 400; jammedMate.y = 700; // dist to drone = 377px (<= 520px), inside EMP jammer
+    farMate.x = 120; farMate.y = 500;     // dist to drone = 600px (> 520px)
+    enemy.x = ex; enemy.y = ey;
+    engine.drones[0].x = 720; engine.drones[0].y = 500;
+  };
+
+  // Initial scan (tick 1-3): still inside 0.25s delay
+  for (let i = 0; i < 3; i++) {
+    pinActors(840, 500);
+    engine.step();
+  }
+  let bb = engine.getAiTelemetryOverlay().blackboards[0];
+  assert.equal(bb.contactCount, 1);
+  assert.equal(bb.focusTargetId, -1, 'Recon contact must NOT activate before 0.25s');
+  assert.equal(nearMate.lastEnemyId, -1);
+  assert.equal(jammedMate.lastEnemyId, -1);
+  assert.equal(farMate.lastEnemyId, -1);
+
+  // Move enemy behind tall wall (outside drone LoS) and advance past 0.25s delay
+  for (let i = 0; i < 20; i++) {
+    pinActors(1300, 120);
+    engine.step();
+  }
+
+  bb = engine.getAiTelemetryOverlay().blackboards[0];
+  assert.equal(bb.focusTargetId, enemy.id);
+  assert.equal(nearMate.lastEnemyId, enemy.id, 'In-range unjammed mate receives recon contact after delay');
+  assert.ok(Math.abs(nearMate.lastEnemyX - 840) < 25, `Recon contact must keep last-known X (~840), got ${nearMate.lastEnemyX}`);
+  assert.ok(Math.abs(nearMate.lastEnemyY - 500) < 25, `Recon contact must keep last-known Y (~500), got ${nearMate.lastEnemyY}`);
+  assert.equal(jammedMate.lastEnemyId, -1, 'Jammed mate must NOT receive recon contact');
+  assert.equal(farMate.lastEnemyId, -1, 'Out-of-range mate (> 520px from drone) must NOT receive recon contact');
+  assert.equal(bb.suppressorId, nearMate.id);
+  assert.equal(bb.flankerId, -1, 'Neither jammedMate nor farMate may receive flanker role');
+});
+
+test('CHATGPT-004 (5): EMP jammer on recon drone itself blocks scanning and contact delivery', () => {
+  const engine = new ArenaPhysicsEngine(makeControlledMap(), 'dry', fitBrainsToTeamCount([], 2, true), 'rookie');
+  const ally = engine.soldiers.find((s) => s.team === 0)!;
+  const enemy = engine.soldiers.find((s) => s.team === 1)!;
+
+  for (const s of engine.soldiers) {
+    s.alive = s.id === ally.id || s.id === enemy.id;
+    s.downed = false;
+  }
+
+  // Separate ally and enemy by wall so only recon drone can spot enemy
+  engine.map.obstacles.push(makeWall(1, 500, 0, 50, 1000));
+  engine.drones.push({
+    id: 602,
+    ownerId: ally.id,
+    team: 0,
+    kind: 'recon',
+    x: 700,
+    y: 500,
+    z: 80,
+    angle: 0,
+    hp: 70,
+    maxHp: 70,
+    ttl: 15,
+    fireCd: 10,
+    firingTimer: 0,
+    stunTimer: 0,
+    orbitPhase: 0,
+  });
+  engine.deployables.push({
+    id: 925,
+    ownerId: enemy.id,
+    team: 1,
+    kind: 'emp_jammer',
+    x: 700,
+    y: 500,
+    z: 0,
+    angle: 0,
+    hp: 100,
+    maxHp: 100,
+    ttl: 15,
+    fireCd: 0,
+    activeTimer: 15,
+    stunTimer: 0,
+    usesLeft: 1,
+  });
+
+  for (let i = 0; i < 25; i++) {
+    ally.x = 300; ally.y = 500;
+    enemy.x = 820; enemy.y = 500;
+    engine.drones[0].x = 700; engine.drones[0].y = 500;
+    engine.step();
+  }
+
+  const bb = engine.getAiTelemetryOverlay().blackboards[0];
+  assert.equal(bb.contactCount, 0);
+  assert.equal(bb.focusTargetId, -1);
+  assert.equal(bb.suppressorId, -1);
+  assert.equal(ally.lastEnemyId, -1);
+});
+
+test('CHATGPT-004 (6): TTL expiry and enemy death clear tactical roles and individual decisions', () => {
+  // Part A: TTL expiry clears roles & memory
+  const wall = makeWall(1, 760, 0, 80, 1000);
+  const engTtl = new ArenaPhysicsEngine(makeControlledMap([wall]), 'dry', fitBrainsToTeamCount([], 2, true), 'rookie');
+  const pairTtl = isolatePair(engTtl);
+  pairTtl.ally.x = 400; pairTtl.ally.y = 500; pairTtl.ally.angle = 0;
+  pairTtl.enemy.x = 620; pairTtl.enemy.y = 500;
+  engTtl.step();
+  engTtl.step();
+  assert.equal(engTtl.getAiTelemetryOverlay().blackboards[0].suppressorId, pairTtl.ally.id);
+
+  for (let i = 0; i < 405; i++) {
+    pairTtl.ally.x = Math.min(pairTtl.ally.x, 520);
+    pairTtl.ally.hp = pairTtl.ally.maxHp;
+    pairTtl.enemy.x = 1250;
+    pairTtl.enemy.y = 500;
+    pairTtl.enemy.hp = pairTtl.enemy.maxHp;
+    engTtl.step();
+  }
+  const bbTtl = engTtl.getAiTelemetryOverlay().blackboards[0];
+  assert.equal(bbTtl.contactCount, 0);
+  assert.equal(bbTtl.focusTargetId, -1);
+  assert.equal(bbTtl.suppressorId, -1);
+  assert.equal(bbTtl.flankerId, -1);
+  assert.equal(bbTtl.breacherId, -1);
+  assert.equal(pairTtl.ally.lastEnemyId, -1);
+
+  // Part B: Enemy death clears roles & memory immediately
+  const engDead = new ArenaPhysicsEngine(makeControlledMap(), 'dry', fitBrainsToTeamCount([], 2, true), 'rookie');
+  const pairDead = isolatePair(engDead);
+  pairDead.ally.x = 450; pairDead.ally.y = 500;
+  pairDead.enemy.x = 700; pairDead.enemy.y = 500;
+  engDead.step();
+  engDead.step();
+  assert.equal(engDead.getAiTelemetryOverlay().blackboards[0].suppressorId, pairDead.ally.id);
+
+  pairDead.enemy.alive = false;
+  pairDead.enemy.hp = 0;
+  engDead.step();
+  const bbDead = engDead.getAiTelemetryOverlay().blackboards[0];
+  assert.equal(bbDead.contactCount, 0);
+  assert.equal(bbDead.focusTargetId, -1);
+  assert.equal(bbDead.suppressorId, -1);
+  assert.equal(bbDead.flankerId, -1);
+  assert.equal(bbDead.breacherId, -1);
+  assert.equal(pairDead.ally.lastEnemyId, -1);
+});
+
