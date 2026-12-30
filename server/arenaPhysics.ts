@@ -60,6 +60,10 @@ import {
  */
 
 const DT = 1 / 60;
+const SQUAD_RADIO_RANGE = 520;
+const SQUAD_RADIO_DELAY = 0.25;
+const RECON_SCAN_RADIUS = 420;
+const EMP_JAMMER_RADIUS = 220;
 const SOLDIER_RADIUS = 13;
 const WALL_RAY_ANGLES = [-1.0472, -0.349066, 0.349066, 1.0472]; // -60°, -20°, +20°, +60°
 const MAX_RAY_RANGE = 220;
@@ -214,6 +218,7 @@ export interface PhysicsSoldier {
   kickTimer: number;
   juggernautTimer: number;
   lastStreakKind?: StreakKind;
+  lastEnemyId: number;
   lastEnemyX: number;
   lastEnemyY: number;
   lastEnemyTime: number;
@@ -225,6 +230,8 @@ export interface PhysicsSoldier {
   };
 }
 
+type ContactSource = 'direct' | 'squad_radio' | 'recon_drone';
+
 interface ContactMemoryEntry {
   enemyId: number;
   x: number;
@@ -233,10 +240,16 @@ interface ContactMemoryEntry {
   vy: number;
   seenAt: number;
   team: number;
+  source: ContactSource;
+  reportedById: number;
+  lastKnownHpRatio?: number;
+  lastKnownRole?: SoldierRole;
 }
 
 interface SquadBlackboard {
-  focusTarget: PhysicsSoldier | null;
+  focusEnemyId: number;
+  focusX: number;
+  focusY: number;
   woundedAlly: PhysicsSoldier | null;
   downedAlly: PhysicsSoldier | null;
   hasRecon: boolean;
@@ -1581,7 +1594,9 @@ export class ArenaPhysicsEngine {
     this.pendingEvents = [];
     this.reinforcedTeams.clear();
     this.squadBlackboards = Array.from({ length: this.teamCount }, () => ({
-      focusTarget: null,
+      focusEnemyId: -1,
+      focusX: 0,
+      focusY: 0,
       woundedAlly: null,
       downedAlly: null,
       hasRecon: false,
@@ -1717,6 +1732,7 @@ export class ArenaPhysicsEngine {
           kickTimer: 0,
           juggernautTimer: 0,
           lastStreakKind: undefined,
+          lastEnemyId: -1,
           lastEnemyX: cx,
           lastEnemyY: cy,
           lastEnemyTime: -99,
@@ -1809,14 +1825,15 @@ export class ArenaPhysicsEngine {
         teamHasRecon[dr.team] = true;
       }
     }
-    const teamFocusTarget: (PhysicsSoldier | null)[] = new Array(this.teamCount).fill(null);
     const teamWoundedAlly: (PhysicsSoldier | null)[] = new Array(this.teamCount).fill(null);
     const teamDownedAlly: (PhysicsSoldier | null)[] = new Array(this.teamCount).fill(null);
 
     for (let t = 0; t < this.teamCount; t++) {
       const bb = this.squadBlackboards[t];
       bb.hasRecon = teamHasRecon[t];
-      bb.focusTarget = null;
+      bb.focusEnemyId = -1;
+      bb.focusX = 0;
+      bb.focusY = 0;
       bb.woundedAlly = null;
       bb.downedAlly = null;
       bb.suppressorId = -1;
@@ -1861,34 +1878,39 @@ export class ArenaPhysicsEngine {
       if (aliveMembers > 0) {
         squadCx /= aliveMembers;
         squadCy /= aliveMembers;
+        // Seleccionar foco exclusivamente desde contactos válidos en memoria (última posición conocida)
         let bestEnemyScore = -Infinity;
-        for (let e = 0; e < this.soldiers.length; e++) {
-          const en = this.soldiers[e];
-          if (!en.alive || en.downed || en.team === t) continue;
-          const mem = bb.contacts.get(en.id);
-          const d = Math.hypot(en.x - squadCx, en.y - squadCy);
-          const hpBonus = (1 - en.hp / en.maxHp) * 110;
-          const roleBonus = en.role === 'medic' ? 32 : en.role === 'sniper' ? 24 : 0;
-          const reconBonus = teamHasRecon[t] ? 35 : 0;
-          const knownBonus = mem ? 55 : 0;
-          const sc = hpBonus + roleBonus + reconBonus + knownBonus - d * 0.55;
+        let bestContact: ContactMemoryEntry | null = null;
+        for (const mem of bb.contacts.values()) {
+          const d = Math.hypot(mem.x - squadCx, mem.y - squadCy);
+          const hpRatioKnown = mem.lastKnownHpRatio ?? 1.0;
+          const hpBonus = (1 - hpRatioKnown) * 110;
+          const roleBonus = mem.lastKnownRole === 'medic' ? 32 : mem.lastKnownRole === 'sniper' ? 24 : 0;
+          const age = Math.max(0, this.elapsedTime - mem.seenAt);
+          const freshnessBonus = (1 - Math.min(1, age / 6.5)) * 20;
+          const sc = hpBonus + roleBonus + freshnessBonus - d * 0.55;
           if (sc > bestEnemyScore) {
             bestEnemyScore = sc;
-            teamFocusTarget[t] = en;
+            bestContact = mem;
           }
         }
-        bb.focusTarget = teamFocusTarget[t];
+        if (bestContact) {
+          bb.focusEnemyId = bestContact.enemyId;
+          bb.focusX = bestContact.x;
+          bb.focusY = bestContact.y;
+        }
 
-        // Asignar pareja táctica Overwatch / Supresión + Flanqueador + Breacher si hay objetivo
-        if (bb.focusTarget) {
-          const focus = bb.focusTarget;
+        // Asignar pareja táctica Overwatch / Supresión + Flanqueador + Breacher usando última posición conocida
+        if (bestContact) {
+          const focusX = bestContact.x;
+          const focusY = bestContact.y;
           let bestSupScore = -Infinity;
           let bestFlankScore = -Infinity;
           for (let m = 0; m < this.soldiers.length; m++) {
             const sol = this.soldiers[m];
             if (!sol.alive || sol.downed || sol.team !== t) continue;
             const wClass = WEAPON_CATALOG[sol.weaponId]?.weaponClass;
-            const hasLoS = hasLineOfSight(sol.x, sol.y, focus.x, focus.y, this.map.obstacles, this.smokeClouds);
+            const hasLoS = hasLineOfSight(sol.x, sol.y, focusX, focusY, this.map.obstacles, this.smokeClouds);
             const supScore =
               (wClass === 'lmg' ? 95 : wClass === 'battle_rifle' ? 60 : sol.role === 'sniper' ? 55 : sol.role === 'assault' ? 35 : 0) +
               (hasLoS ? 45 : 0) +
@@ -1902,7 +1924,7 @@ export class ArenaPhysicsEngine {
           for (let m = 0; m < this.soldiers.length; m++) {
             const sol = this.soldiers[m];
             if (!sol.alive || sol.downed || sol.team !== t || sol.id === bb.suppressorId) continue;
-            const dFocus = Math.hypot(sol.x - focus.x, sol.y - focus.y);
+            const dFocus = Math.hypot(sol.x - focusX, sol.y - focusY);
             const flankScore =
               (sol.role === 'cqb' ? 85 : sol.role === 'assault' ? 50 : sol.role === 'medic' ? (bb.woundedAlly ? -30 : 10) : -40) +
               (sol.hp / sol.maxHp) * 45 -
@@ -1913,7 +1935,7 @@ export class ArenaPhysicsEngine {
             }
           }
 
-          // Detectar puerta cerrada cercana entre algún operador y el foco enemigo para planificar brecha GOAP
+          // Detectar puerta cerrada cercana entre algún operador y la última posición conocida del foco
           let bestDoorScore = -Infinity;
           for (let dIdx = 0; dIdx < this.doors.length; dIdx++) {
             const dr = this.doors[dIdx];
@@ -1926,7 +1948,7 @@ export class ArenaPhysicsEngine {
               if (!sol.alive || sol.downed || sol.team !== t) continue;
               const dSolDoor = Math.hypot(sol.x - dmx, sol.y - dmy);
               if (dSolDoor > 205) continue;
-              const cross = segmentsIntersectT(sol.x, sol.y, focus.x, focus.y, seg.x1, seg.y1, seg.x2, seg.y2);
+              const cross = segmentsIntersectT(sol.x, sol.y, focusX, focusY, seg.x1, seg.y1, seg.x2, seg.y2);
               if (cross === null && (dSolDoor > 135 || !hasLineOfSight(sol.x, sol.y, dmx, dmy, this.map.obstacles, []))) {
                 continue;
               }
@@ -2102,38 +2124,54 @@ export class ArenaPhysicsEngine {
         const vis =
           d <= visionRange &&
           hasLineOfSight(s.x, s.y, o.x, o.y, this.map.obstacles, this.smokeClouds);
-        if (vis && bb) {
-          bb.contacts.set(o.id, {
-            enemyId: o.id,
-            x: o.x,
-            y: o.y,
-            vx: o.vx,
-            vy: o.vy,
-            seenAt: this.elapsedTime,
-            team: o.team,
-          });
-        }
-        if ((vis && !bestEnemyVisible) || (vis === bestEnemyVisible && d < bestEnemyDist)) {
-          bestEnemy = o;
-          bestEnemyDist = d;
-          bestEnemyVisible = vis;
+        if (vis) {
+          if (bb) {
+            bb.contacts.set(o.id, {
+              enemyId: o.id,
+              x: o.x,
+              y: o.y,
+              vx: o.vx,
+              vy: o.vy,
+              seenAt: this.elapsedTime,
+              team: o.team,
+              source: 'direct',
+              reportedById: s.id,
+              lastKnownHpRatio: o.hp / Math.max(1, o.maxHp),
+              lastKnownRole: o.role,
+            });
+          }
+          if (d < bestEnemyDist) {
+            bestEnemy = o;
+            bestEnemyDist = d;
+            bestEnemyVisible = true;
+          }
         }
       }
       if (bestEnemy && bestEnemyVisible) {
+        s.lastEnemyId = bestEnemy.id;
         s.lastEnemyX = bestEnemy.x;
         s.lastEnemyY = bestEnemy.y;
         s.lastEnemyTime = this.elapsedTime;
       } else if (bb && bb.contacts.size > 0) {
         let closestMemDist = Infinity;
         for (const mem of bb.contacts.values()) {
+          if (!this.canSoldierReceiveContact(s, mem, teamJammed)) continue;
           const md = Math.hypot(mem.x - s.x, mem.y - s.y);
           if (md < closestMemDist) {
             closestMemDist = md;
+            s.lastEnemyId = mem.enemyId;
             s.lastEnemyX = mem.x;
             s.lastEnemyY = mem.y;
             s.lastEnemyTime = mem.seenAt;
           }
         }
+        if (closestMemDist === Infinity) {
+          s.lastEnemyId = -1;
+          s.lastEnemyTime = -99;
+        }
+      } else {
+        s.lastEnemyId = -1;
+        s.lastEnemyTime = -99;
       }
 
       // Cobertura más cercana y chequeo de estar cubierto
@@ -2305,15 +2343,34 @@ export class ArenaPhysicsEngine {
 
       // Capa 3 & 4: Utility AI con memoria de contactos + Planificador GOAP (puertas, cobertura, terreno elevado)
       s.repathTimer = Math.max(0, s.repathTimer - DT);
-      const squadFocus = teamFocusTarget[s.team];
+      const rawFocusContact = bb && bb.focusEnemyId >= 0 ? bb.contacts.get(bb.focusEnemyId) ?? null : null;
+      const focusContact =
+        rawFocusContact && this.canSoldierReceiveContact(s, rawFocusContact, teamJammed)
+          ? rawFocusContact
+          : null;
       const woundedAlly = teamWoundedAlly[s.team];
       const downedAlly = teamDownedAlly[s.team];
-      const primaryEnemy = bestEnemy ?? squadFocus;
       const slot = s.id % 5;
       const flankSide = slot === 1 || slot === 4 ? 1 : -1;
-      const hasRecentMemory = this.elapsedTime - s.lastEnemyTime <= 5.5;
-      const memTargetX = primaryEnemy ? primaryEnemy.x : hasRecentMemory ? s.lastEnemyX : cx;
-      const memTargetY = primaryEnemy ? primaryEnemy.y : hasRecentMemory ? s.lastEnemyY : cy;
+      const hasRecentMemory =
+        focusContact !== null || (s.lastEnemyId >= 0 && this.elapsedTime - s.lastEnemyTime <= 5.5);
+      const hasKnownThreat = Boolean(bestEnemy && bestEnemyVisible) || hasRecentMemory;
+      const memTargetX =
+        bestEnemy && bestEnemyVisible
+          ? bestEnemy.x
+          : focusContact
+            ? focusContact.x
+            : hasRecentMemory
+              ? s.lastEnemyX
+              : cx;
+      const memTargetY =
+        bestEnemy && bestEnemyVisible
+          ? bestEnemy.y
+          : focusContact
+            ? focusContact.y
+            : hasRecentMemory
+              ? s.lastEnemyY
+              : cy;
 
       // Determinar si este operador es quien debe acudir a reanimar al compañero caído
       let shouldReviveDowned = false;
@@ -2413,11 +2470,11 @@ export class ArenaPhysicsEngine {
       const uBandage =
         s.bleedRate > 0 && (s.inCover || !bestEnemyVisible) && !s.reloading && !s.pendingGrenade ? 0.89 : 0.0;
       const uReloadCover =
-        s.reloading && primaryEnemy && (bestEnemyVisible || s.suppression > 45 || nearCoverDist < 110) ? 0.85 : 0.0;
+        s.reloading && hasKnownThreat && (bestEnemyVisible || s.suppression > 45 || nearCoverDist < 110) ? 0.85 : 0.0;
       const uReloadHold = s.reloading && !bestEnemyVisible && uReloadCover === 0 ? 0.84 : 0.0;
       const uResupply = nearbySupply ? 0.81 : 0.0;
       const uRetreatCover =
-        (hpRatio < retreatHpRatio || s.suppression > 62) && primaryEnemy && !s.inCover ? 0.78 : 0.0;
+        (hpRatio < retreatHpRatio || s.suppression > 62) && hasKnownThreat && !s.inCover ? 0.78 : 0.0;
       const uMedicHeal = s.role === 'medic' && woundedAlly && woundedAlly.id !== s.id && s.hp > 32 ? 0.83 : 0.0;
       const uDoorBreach = goapDoorTarget && goapDoorTarget.dist < 175 && !bestEnemyVisible ? 0.69 : 0.0;
       const uHighGround =
@@ -2428,7 +2485,7 @@ export class ArenaPhysicsEngine {
           ? 0.56 + Math.max(0, crouchCmd) * 0.12
           : 0.0;
       const uFlankScore =
-        !bestEnemyVisible && (primaryEnemy || hasRecentMemory)
+        !bestEnemyVisible && hasKnownThreat
           ? 0.54 + (isFlanker ? 0.16 : 0) + Math.max(0, fwdCmd) * 0.1
           : bestEnemy && bestEnemyVisible && (s.role === 'cqb' || isFlanker) && bestEnemyDist > 125
             ? 0.58 + (isFlanker ? 0.14 : 0) + Math.max(0, fwdCmd) * 0.08
@@ -2534,13 +2591,13 @@ export class ArenaPhysicsEngine {
           s.healTimer = 0.25;
           this.pushEvent('bandage', s.x, s.y, s.team, 22, s.id, s.id);
         }
-      } else if (uReloadCover >= maxUtil && primaryEnemy) {
+      } else if (uReloadCover >= maxUtil && hasKnownThreat) {
         nextState = 'reload_cover';
         const cover = this.navGrid.findCoverPoint(
           s.x,
           s.y,
-          primaryEnemy.x,
-          primaryEnemy.y,
+          memTargetX,
+          memTargetY,
           240,
           false
         );
@@ -2557,13 +2614,13 @@ export class ArenaPhysicsEngine {
         nextState = 'take_cover';
         goalX = nearbySupply.x;
         goalY = nearbySupply.y;
-      } else if (uRetreatCover >= maxUtil && primaryEnemy) {
+      } else if (uRetreatCover >= maxUtil && hasKnownThreat) {
         nextState = s.suppression > 62 && hpRatio >= retreatHpRatio ? 'take_cover' : 'retreat';
         const cover = this.navGrid.findCoverPoint(
           s.x,
           s.y,
-          primaryEnemy.x,
-          primaryEnemy.y,
+          memTargetX,
+          memTargetY,
           300,
           preferElevation
         );
@@ -2571,8 +2628,8 @@ export class ArenaPhysicsEngine {
           goalX = cover.x;
           goalY = cover.y;
         } else {
-          const ax = s.x - primaryEnemy.x;
-          const ay = s.y - primaryEnemy.y;
+          const ax = s.x - memTargetX;
+          const ay = s.y - memTargetY;
           const al = Math.hypot(ax, ay) || 1;
           goalX = Math.max(45, Math.min(this.map.width - 45, s.x + (ax / al) * 180));
           goalY = Math.max(45, Math.min(this.map.height - 45, s.y + (ay / al) * 180));
@@ -2670,7 +2727,7 @@ export class ArenaPhysicsEngine {
           goalX = bestEnemy.x;
           goalY = bestEnemy.y;
         }
-      } else if (primaryEnemy || hasRecentMemory) {
+      } else if (hasKnownThreat) {
         nextState = 'flank';
         const baseDesiredDist = s.role === 'sniper' ? 380 : s.role === 'cqb' ? 95 : 210;
         const desiredDist = baseDesiredDist + ((slot % 3) - 1) * 32;
@@ -3065,16 +3122,22 @@ export class ArenaPhysicsEngine {
         }
       }
 
-      // Lanzamiento táctico estricto + GOAP de granadas (flush tras cobertura, smoke en cruce peligroso o flash tras brecha)
-      const goapGrenadeTarget =
-        bestEnemy && bestEnemyVisible
-          ? bestEnemy
-          : primaryEnemy && this.elapsedTime - s.lastEnemyTime < 2.8
-            ? primaryEnemy
-            : null;
-      const goapDist = goapGrenadeTarget ? Math.hypot(goapGrenadeTarget.x - s.x, goapGrenadeTarget.y - s.y) : Infinity;
+      // Lanzamiento táctico estricto + GOAP de granadas (solo usando enemigo visible o última posición conocida de contacto reciente)
+      const grenadeFromVisible = bestEnemy && bestEnemyVisible ? bestEnemy : null;
+      const grenadeFromContact =
+        !grenadeFromVisible && focusContact && this.elapsedTime - focusContact.seenAt < 2.8
+          ? focusContact
+          : null;
+      const hasGrenadeTarget = Boolean(grenadeFromVisible || grenadeFromContact);
+      const goapTx = grenadeFromVisible ? grenadeFromVisible.x : grenadeFromContact ? grenadeFromContact.x : 0;
+      const goapTy = grenadeFromVisible ? grenadeFromVisible.y : grenadeFromContact ? grenadeFromContact.y : 0;
+      const goapVx = grenadeFromVisible ? grenadeFromVisible.vx : grenadeFromContact ? grenadeFromContact.vx : 0;
+      const goapVy = grenadeFromVisible ? grenadeFromVisible.vy : grenadeFromContact ? grenadeFromContact.vy : 0;
+      const goapRole = grenadeFromVisible ? grenadeFromVisible.role : grenadeFromContact?.lastKnownRole;
+      const goapDist = hasGrenadeTarget ? Math.hypot(goapTx - s.x, goapTy - s.y) : Infinity;
       const goapFlushUrgency =
-        goapGrenadeTarget && (goapGrenadeTarget.inCover || goapGrenadeTarget.braced || goapGrenadeTarget.crouching || !bestEnemyVisible)
+        hasGrenadeTarget &&
+        (!grenadeFromVisible || grenadeFromVisible.inCover || grenadeFromVisible.braced || grenadeFromVisible.crouching)
           ? 0.82
           : localHeat > 1.75
             ? 0.78
@@ -3086,13 +3149,13 @@ export class ArenaPhysicsEngine {
         !s.reloading &&
         s.grenadeCd <= 0 &&
         s.grenadeQueue.length > 0 &&
-        goapGrenadeTarget &&
+        hasGrenadeTarget &&
         goapDist >= 105 &&
         goapDist < 345 &&
         (utilityCmd > 0.32 || (goapFlushUrgency >= 0.78 && utilityCmd > -0.15))
       ) {
-        const leadTx = Math.max(30, Math.min(this.map.width - 30, goapGrenadeTarget.x + goapGrenadeTarget.vx * 0.38));
-        const leadTy = Math.max(30, Math.min(this.map.height - 30, goapGrenadeTarget.y + goapGrenadeTarget.vy * 0.38));
+        const leadTx = Math.max(30, Math.min(this.map.width - 30, goapTx + goapVx * 0.38));
+        const leadTy = Math.max(30, Math.min(this.map.height - 30, goapTy + goapVy * 0.38));
         const gDist = Math.hypot(leadTx - s.x, leadTy - s.y) || 1;
         const gDirX = (leadTx - s.x) / gDist;
         const gDirY = (leadTy - s.y) / gDist;
@@ -3122,7 +3185,7 @@ export class ArenaPhysicsEngine {
           let throwTx = leadTx;
           let throwTy = leadTy;
           if (
-            (s.hp < s.maxHp * 0.52 || goapGrenadeTarget.role === 'sniper' || localHeat > 1.75 || allyTooClose) &&
+            (s.hp < s.maxHp * 0.52 || goapRole === 'sniper' || localHeat > 1.75 || allyTooClose) &&
             s.grenadeQueue.includes('smoke')
           ) {
             preferredType = 'smoke';
@@ -3132,14 +3195,15 @@ export class ArenaPhysicsEngine {
             }
           } else if (
             !allyTooClose &&
-            (goapGrenadeTarget.inCover || goapGrenadeTarget.braced || goapDist < 240) &&
-            goapGrenadeTarget.flashedTimer <= 0 &&
+            (!grenadeFromVisible || grenadeFromVisible.inCover || grenadeFromVisible.braced || goapDist < 240) &&
+            (!grenadeFromVisible || grenadeFromVisible.flashedTimer <= 0) &&
             s.grenadeQueue.includes('flashbang')
           ) {
             preferredType = 'flashbang';
           } else if (
             !allyTooClose &&
-            (goapGrenadeTarget.aiming || goapGrenadeTarget.reloading || goapGrenadeTarget.crouching) &&
+            grenadeFromVisible &&
+            (grenadeFromVisible.aiming || grenadeFromVisible.reloading || grenadeFromVisible.crouching) &&
             s.grenadeQueue.includes('emp')
           ) {
             preferredType = 'emp';
@@ -3176,6 +3240,7 @@ export class ArenaPhysicsEngine {
         !bestEnemyVisible &&
         !isLauncher &&
         isSuppressor &&
+        s.lastEnemyId >= 0 &&
         s.ammo > s.maxAmmo * 0.35 &&
         this.elapsedTime - s.lastEnemyTime <= 1.75 &&
         Math.hypot(s.lastEnemyX - s.x, s.lastEnemyY - s.y) <= effectiveRange * 0.9 &&
@@ -3226,7 +3291,8 @@ export class ArenaPhysicsEngine {
         ) {
           spread *= 2.4;
         }
-        if (teamHasRecon[s.team]) {
+        const targetContact = bestEnemy ? bb?.contacts.get(bestEnemy.id) : focusContact;
+        if (teamHasRecon[s.team] && targetContact?.source === 'recon_drone') {
           spread *= 0.9;
         }
 
@@ -4037,6 +4103,45 @@ export class ArenaPhysicsEngine {
     };
   }
 
+  private isPositionEmpJammed(x: number, y: number, team: number): boolean {
+    for (let dpIdx = 0; dpIdx < this.deployables.length; dpIdx++) {
+      const dp = this.deployables[dpIdx];
+      if (dp.kind === 'emp_jammer' && dp.team !== team && dp.stunTimer <= 0) {
+        if (Math.hypot(dp.x - x, dp.y - y) <= EMP_JAMMER_RADIUS) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  private canSoldierReceiveContact(
+    receiver: PhysicsSoldier,
+    mem: ContactMemoryEntry,
+    receiverJammed: boolean
+  ): boolean {
+    if (mem.source === 'direct' && mem.reportedById === receiver.id) {
+      return true;
+    }
+    if (receiverJammed) {
+      return false;
+    }
+    if (this.elapsedTime < mem.seenAt + SQUAD_RADIO_DELAY) {
+      return false;
+    }
+    if (mem.source === 'recon_drone') {
+      return true;
+    }
+    const reporter = this.soldiers[mem.reportedById];
+    if (!reporter || !reporter.alive || reporter.team !== receiver.team) {
+      return false;
+    }
+    if (this.isPositionEmpJammed(reporter.x, reporter.y, receiver.team)) {
+      return false;
+    }
+    return Math.hypot(reporter.x - receiver.x, reporter.y - receiver.y) <= SQUAD_RADIO_RANGE;
+  }
+
   private stepDrones(): void {
     // Detectar inhibidores PEM enemigos activos
     for (let i = this.drones.length - 1; i >= 0; i--) {
@@ -4070,14 +4175,38 @@ export class ArenaPhysicsEngine {
       dr.orbitPhase += DT * (dr.kind === 'recon' ? 2.4 : dr.kind === 'swarm' ? 4.4 : 3.2);
       const owner = this.soldiers[dr.ownerId];
 
-      // Buscar enemigo en pie más cercano (el dron escanea incluso sobre cobertura baja o humo)
+      // Buscar enemigo en pie más cercano (el dron escanea solo dentro de su radio y sin muros altos que bloqueen)
       let target: PhysicsSoldier | null = null;
       let targetDist = Infinity;
+      const scanRange = dr.kind === 'recon' ? RECON_SCAN_RADIUS : Infinity;
+      const droneBb = dr.team >= 0 && dr.team < this.squadBlackboards.length ? this.squadBlackboards[dr.team] : null;
       for (let j = 0; j < this.soldiers.length; j++) {
         const cand = this.soldiers[j];
         if (!cand.alive || cand.downed || cand.team === dr.team) continue;
         const d = Math.hypot(cand.x - dr.x, cand.y - dr.y);
-        if (d < targetDist) {
+        if (dr.kind === 'recon') {
+          if (d <= RECON_SCAN_RADIUS && !hasTallObstacleBlocking(dr.x, dr.y, cand.x, cand.y, this.map.obstacles)) {
+            if (droneBb) {
+              droneBb.contacts.set(cand.id, {
+                enemyId: cand.id,
+                x: cand.x,
+                y: cand.y,
+                vx: cand.vx,
+                vy: cand.vy,
+                seenAt: this.elapsedTime,
+                team: cand.team,
+                source: 'recon_drone',
+                reportedById: dr.id,
+                lastKnownHpRatio: cand.hp / Math.max(1, cand.maxHp),
+                lastKnownRole: cand.role,
+              });
+            }
+            if (d < targetDist) {
+              targetDist = d;
+              target = cand;
+            }
+          }
+        } else if (d < targetDist && d <= scanRange) {
           targetDist = d;
           target = cand;
         }
@@ -4733,7 +4862,7 @@ export class ArenaPhysicsEngine {
     const mapHeat = this.navGrid.getInfluenceHeatmap(20, 13);
     const blackboards: AiBlackboardEntry[] = this.squadBlackboards.map((bb, team) => ({
       team,
-      focusTargetId: bb.focusTarget ? bb.focusTarget.id : -1,
+      focusTargetId: bb.focusEnemyId,
       suppressorId: bb.suppressorId,
       flankerId: bb.flankerId,
       breacherId: bb.breacherId,

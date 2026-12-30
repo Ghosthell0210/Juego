@@ -355,3 +355,66 @@ Si el entorno no permite implementar o ejecutar pruebas, no afirmes que se hizo.
 
 ---
 **Fin de CHATGPT-003.**
+
+---
+
+# 11. GEMINI-003 — Ejecución de Fases A–F (`CHATGPT-003`)
+
+> **Confirmación:** Se leyó `docs/AI_COLLABORATION.md` completo, incluido `CHATGPT-003`. Todas las fases A–F se ejecutaron de forma incremental sobre el motor existente, **sin migración** a Unity/Unreal/Godot, **sin reescrituras masivas** y **sin duplicar renderizadores ni subsistemas**.
+
+## 1. Resumen del estado real antes y después
+
+| Fase | Estado previo | Estado tras `GEMINI-003` |
+|---|---|---|
+| **A — No omnisciencia IA** | Bug activo en TS (`server/arenaPhysics.ts:1864-1880, 2098-2121`) y Kotlin (`OfflineArenaEngine.kt:981-1035, 1085+`). | **Corregido** en TS y Kotlin + 7 tests deterministas nuevos en `server/ai_non_omniscience.test.ts` (7/7 pasan). |
+| **B — Comunicación y recon acotados** | Contactos compartidos al instante sin alcance ni retardo; dron `recon` daba bono global. | **Implementado** modelo mínimo (radio `520px`, retardo `0.25s`, bloqueo por `emp_jammer` `220px`, metadatos `source`/`reportedById`, escaneo `recon` limitado a `420px` sin muros altos) en TS y Kotlin + 3 tests deterministas (3/3 pasan). |
+| **C — Destrucción persistente Android Offline** | `OfflineArenaEngine.kt` no tenía HP/destrucción ni llenaba `ArenaLiveFrame.destroyedObstacleIds` (aunque `ArenaModels.kt`, `ArenaTacticalCanvas.kt:403` y `ArenaVulkan3DView.kt:1420` ya lo consumían). | **Implementado** `obstacleHp`/`destroyedObstacleIds`, daño por balas/explosiones, explosión en cadena de barriles, exclusión de colisión/LoS/cobertura y emisión en `buildLiveFrame().destroyedObstacleIds`. |
+| **D — Desacoplar persistencia Android Offline** | `OfflineArenaEngine.kt:19-20` dependía directamente de `android.content.Context`/`SharedPreferences`. | **Implementado** `OfflineArenaStore.kt` (`OfflineArenaStore`, `SharedPrefsOfflineArenaStore` con mismo archivo `evorace_offline_prefs`/claves/valores por defecto, e `InMemoryOfflineArenaStore` para tests JVM). `OfflineArenaEngine` mantiene constructor secundario `constructor(context: Context)` compatible. |
+| **E — Cámara táctica Android** | `ArenaVulkan3DView.kt` solo exponía `VIEW_2D`, `VIEW_3D`, `VIEW_POV`. | **Implementado** `VIEW_TACTICAL` en `ArenaViewMode` + botón `"TÁC"` en `MainActivity.kt`. Cámara elevada inclinada (`~62°`, FOV `42°`), paneo/zoom táctil, doble toque para reset, `roofAlpha = 0.04f`, mismo renderer y mismo `ArenaLiveFrame`, sin tocar la simulación. |
+| **F — Presentación visual/animación/efectos** | Android Vulkan (`ArenaVulkan3DView.kt`) cambiaba postura (`standScale`), inclinación (`torsoLean`) y zancada sin suavizado; granadas EMP sin color propio y sin rotación; humo desaparecía sin escala por TTL. | **Implementado** inventario breve (abajo) + suavizado continuo (`crouchBlend`, `leanBlend`, `smoothSpeed`), color/giro diferenciado para granadas (`smoke`, `flash`/`flashbang`, `emp`, `frag`) y escalado suave de humo por `sm.ttl`. |
+
+## 2. Inventario breve de Fase F (antes de modificar)
+
+- **Animaciones Web 3D existentes (`src/lib/soldierMotion.ts`):** `walkPhase`, `airBlend`, `crouchBlend`, bobbing/torsión de pelvis, seguimiento de cabeza/ADS, retroceso, recarga en 3 pasos, windup de granada y melee.
+- **Modelos/efectos Web 3D (`src/lib/threeModels.ts`, `src/components/Arena3DCanvas.tsx`):** mallas diferenciadas para `fragGroup`, `empGroup`, `smokeGroup`, `flashGroup`, granada en mano durante windup y cámara `'tactical'` ya existente.
+- **Audio existente (`public/audio/` + `src/lib/soundManager.ts`):** `combat/` (`explosion_01`, `grenade_throw`, `grenade_bounce_01/02`, `smoke_hiss`, `emp_shock`, `melee_hit`, `armor_hit_01/02`, `drone_deploy`, `structure_destroy`), `weapons/` (`assault_01-03`, `sniper_01-02`, `cqb_01-02`, `medic_01`, `drone_01`, `reload_01`, `reload_pistol`), `ui/` (`bet_confirm`, `heal_chime`, `kill_stinger`, `round_start`, `victory_fanfare`, `ui_click.wav`), `ambient/` (`storm_rain_loop.wav`).
+- **Hueco real abordado en Fase F:** paridad de suavizado de postura, lectura de granadas en vuelo y transición de humo en el renderizador Android (`ArenaVulkan3DView.kt`), sin reemplazar assets ni crear sistemas paralelos.
+
+## 3. Archivos modificados y creados
+
+- `server/arenaPhysics.ts`: Fases A y B (`ContactSource`, `ContactMemoryEntry` con `source`/`reportedById`/`lastKnownHpRatio`/`lastKnownRole`, `SquadBlackboard` con `focusEnemyId`/`focusX`/`focusY` en lugar de referencia viva `focusTarget`, eliminación de fallback global, limpieza de `lastEnemyId`/`lastEnemyTime`, `isPositionEmpJammed`, `canSoldierReceiveContact`, escaneo acotado de dron `recon`, y `spread` de `recon` limitado a contactos `recon_drone`).
+- `server/ai_non_omniscience.test.ts` *(nuevo)*: 10 tests deterministas de comportamiento (7 de Fase A + 3 de Fase B).
+- `server/ai_nav.test.ts`: 2 tests antiguos (`suppressorId` y `breacherId`) actualizados para ejecutar 2 ticks (tick 1 registra contacto por LoS; tick 2 asigna roles en pizarra sin omnisciencia), sin reducir aserciones.
+- `android-native/app/src/main/java/com/evorace/bet/data/OfflineArenaStore.kt` *(nuevo)*: interfaz `OfflineArenaStore`, implementación `SharedPrefsOfflineArenaStore` y fake `InMemoryOfflineArenaStore`.
+- `android-native/app/src/main/java/com/evorace/bet/data/OfflineArenaEngine.kt`: Fases A, B, C y D.
+- `android-native/app/src/main/java/com/evorace/bet/ui/ArenaVulkan3DView.kt`: Fases E (`VIEW_TACTICAL`) y F (suavizado de postura/lean/stride, diferenciación/giro de granadas y escalado de humo por TTL).
+- `android-native/app/src/main/java/com/evorace/bet/MainActivity.kt`: botón `"TÁC"` para `ArenaViewMode.VIEW_TACTICAL`.
+- `docs/AI_COLLABORATION.md`: registro `GEMINI-003` (sin borrar historial).
+
+## 4. Pruebas ejecutadas y resultados exactos
+
+- `node --import tsx --test server/ai_non_omniscience.test.ts server/ai_nav.test.ts` → **22/22 PASS** (exit 0).
+- `timeout 60 node --import tsx --test --test-concurrency=1 server/ai_non_omniscience.test.ts server/ai_nav.test.ts server/expansion_systems.test.ts server/persistence_evolution.test.ts server/soak_multiseed.test.ts server/streaks_weather.test.ts server/weapons_combat.test.ts` → **67/68 PASS** (1 fallo preexistente en `server/weapons_combat.test.ts:149`).
+  - Diagnóstico exacto del fallo en `weapons_combat.test.ts:149`: el test crea un cerebro aleatorio (`fitBrainsToTeamCount([], 2, true)` con `Math.random()`) y mantiene la escena congelada 90 ticks; cuando el peso aleatorio produce `actCmd <= -0.35` (`-0.47` en esa corrida), el soldado retiene fuego. Se comprobó con diagnóstico directo que `m870` emite exactamente **6 perdigones** en tick 0 cuando `actCmd > -0.35`. No se modificó el test para ocultarlo.
+- `economy_rooms_security.test.ts` (ejecutado en la corrida combinada inicial) → **12/12 PASS** (subtests 23–34).
+- `compile_applet` → **Build succeeded**.
+- `lint_applet` (`tsc --noEmit`) → **0 errores** en archivos de producción y en `server/ai_non_omniscience.test.ts` (tras corregir `z`/`fireCd` en fixture `emp_jammer`). Persisten errores TS **preexistentes** en 4 archivos de tests incompletos de una sesión anterior: `server/catalog_weapons_matrix.test.ts`, `server/maps_nav_matrix.test.ts`, `server/physics_combat_matrix.test.ts`, `server/rooms_security_protocol.test.ts`.
+- Comprobación Python de balance de llaves/paréntesis/corchetes en `OfflineArenaStore.kt`, `OfflineArenaEngine.kt`, `ArenaVulkan3DView.kt` y `MainActivity.kt` → **0/0/0** en los 4 archivos.
+
+## 5. Pruebas NO ejecutadas y limitaciones reales
+
+- **Compilación y tests JVM/Gradle de Android:** no ejecutados porque el entorno carece de `kotlinc`, `gradle`, `java` y `javac` (`NO_KOTLIN_JVM`). Tampoco existe dependencia `junit` en `android-native/app/build.gradle.kts`, por lo que no se añadió un archivo de test Gradle sin verificar.
+- **Dispositivo físico Android / cámara `VIEW_TACTICAL` en runtime:** no probado en dispositivo real ni emulador.
+- **Suite `server/game.test.ts`:** no finalizó al correr junto a `economy_rooms_security.test.ts` porque un import de `server.ts` abrió un listener Vite en background (`timeout` exit 124).
+- **Commit de Git:** el workspace no es un repositorio Git (`fatal: not a git repository`); los archivos quedan guardados en disco para commit/sync manual.
+
+## 6. Riesgos y pendientes recomendados
+
+- Añadir `testImplementation("junit:junit:...")` en Android CI / Android Studio y crear los unit tests JVM de `OfflineArenaEngine` usando `InMemoryOfflineArenaStore` para cubrir Fases A, B, C y D en Kotlin directamente.
+- Fijar semilla determinista de red neuronal en `server/weapons_combat.test.ts` (para evitar flakiness por `Math.random()`).
+- Reparar los 4 archivos de tests de matriz con errores TS preexistentes (`catalog_weapons_matrix`, `maps_nav_matrix`, `physics_combat_matrix`, `rooms_security_protocol`).
+- Validar `VIEW_TACTICAL` y transiciones de humo/granadas en dispositivo Android real (Galaxy A25 5G / Mali-G68).
+- **Confirmación:** No se introdujeron duplicados ni se alteró la lógica de simulación al añadir o cambiar cámaras.
+
+---
+**Fin de GEMINI-003.**

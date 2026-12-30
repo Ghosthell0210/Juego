@@ -57,6 +57,7 @@ import kotlin.random.Random
 enum class ArenaViewMode {
     VIEW_2D,
     VIEW_3D,
+    VIEW_TACTICAL,
     VIEW_POV
 }
 
@@ -157,6 +158,9 @@ private class SoldierRig(
     val hpFill: PooledMeshEntity,
     var stridePhase: Float = 0f,
     var recoil: Float = 0f,
+    var crouchBlend: Float = 0f,
+    var leanBlend: Float = 0f,
+    var smoothSpeed: Float = 0f,
     var lastTeam: Int = -1,
     var lastHpBucket: Int = -1,
     var lastFocusMode: Int = -1,
@@ -360,6 +364,9 @@ private class ArenaVulkanController(
     @Volatile private var focusedSoldierId: Int = 0
     @Volatile private var weather: String = "dry"
     @Volatile private var viewMode: ArenaViewMode = ArenaViewMode.VIEW_3D
+    @Volatile private var tacticalPanX: Float = 0f
+    @Volatile private var tacticalPanZ: Float = 0f
+    @Volatile private var tacticalDistance: Float = 52f
     @Volatile private var quality: GraphicsQuality = GraphicsQuality.HIGH
 
     // Orbit camera state
@@ -404,7 +411,11 @@ private class ArenaVulkanController(
             object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
                 override fun onScale(detector: ScaleGestureDetector): Boolean {
                     val factor = detector.scaleFactor.coerceIn(0.85f, 1.18f)
-                    orbitDistance = (orbitDistance / factor).coerceIn(8f, 88f)
+                    if (viewMode == ArenaViewMode.VIEW_TACTICAL) {
+                        tacticalDistance = (tacticalDistance / factor).coerceIn(26f, 92f)
+                    } else {
+                        orbitDistance = (orbitDistance / factor).coerceIn(8f, 88f)
+                    }
                     return true
                 }
             }
@@ -416,20 +427,34 @@ private class ArenaVulkanController(
                 MotionEvent.ACTION_DOWN -> {
                     val now = System.currentTimeMillis()
                     if (now - lastTapTimeMs < 280L) {
-                        orbitYaw = -0.78f
-                        orbitPitch = 0.84f
-                        orbitDistance = 40f
+                        if (viewMode == ArenaViewMode.VIEW_TACTICAL) {
+                            tacticalPanX = 0f
+                            tacticalPanZ = 0f
+                            tacticalDistance = 52f
+                        } else {
+                            orbitYaw = -0.78f
+                            orbitPitch = 0.84f
+                            orbitDistance = 40f
+                        }
                     }
                     lastTapTimeMs = now
                     lastTouchX = ev.x
                     lastTouchY = ev.y
                 }
                 MotionEvent.ACTION_MOVE -> {
-                    if (!scaleDetector.isInProgress && ev.pointerCount == 1 && viewMode == ArenaViewMode.VIEW_3D) {
+                    if (!scaleDetector.isInProgress && ev.pointerCount == 1) {
                         val dx = ev.x - lastTouchX
                         val dy = ev.y - lastTouchY
-                        orbitYaw += dx * 0.0065f
-                        orbitPitch = (orbitPitch + dy * 0.0055f).coerceIn(0.26f, 1.48f)
+                        if (viewMode == ArenaViewMode.VIEW_3D) {
+                            orbitYaw += dx * 0.0065f
+                            orbitPitch = (orbitPitch + dy * 0.0055f).coerceIn(0.26f, 1.48f)
+                        } else if (viewMode == ArenaViewMode.VIEW_TACTICAL) {
+                            val panScale = tacticalDistance * 0.0014f
+                            val maxPanX = ((arenaMap?.width ?: 1600f) * WORLD_SCALE) * 0.45f
+                            val maxPanZ = ((arenaMap?.height ?: 1000f) * WORLD_SCALE) * 0.45f
+                            tacticalPanX = (tacticalPanX - dx * panScale).coerceIn(-maxPanX, maxPanX)
+                            tacticalPanZ = (tacticalPanZ - dy * panScale).coerceIn(-maxPanZ, maxPanZ)
+                        }
                     }
                     lastTouchX = ev.x
                     lastTouchY = ev.y
@@ -1431,7 +1456,11 @@ private class ArenaVulkanController(
         }
 
         // Roof overhang opacity higher in Helmet POV (upload only on mode change)
-        val roofAlpha = if (viewMode == ArenaViewMode.VIEW_POV) 0.58f else 0.10f
+        val roofAlpha = when (viewMode) {
+            ArenaViewMode.VIEW_POV -> 0.58f
+            ArenaViewMode.VIEW_TACTICAL -> 0.04f
+            else -> 0.10f
+        }
         if (roofAlpha != lastRoofAlpha) {
             lastRoofAlpha = roofAlpha
             for (re in roofEntities) {
@@ -1563,18 +1592,23 @@ private class ArenaVulkanController(
             val rightX = -dirZ
             val rightZ = dirX
 
-            val speedM = hypot(s.vx.toDouble(), s.vy.toDouble()).toFloat() * WORLD_SCALE
-            if (!s.downed && speedM > 0.25f) {
+            val rawSpeedM = hypot(s.vx.toDouble(), s.vy.toDouble()).toFloat() * WORLD_SCALE
+            rig.smoothSpeed += (rawSpeedM - rig.smoothSpeed) * min(1f, dt * 11f)
+            val speedM = rig.smoothSpeed
+            if (!s.downed && speedM > 0.2f) {
                 rig.stridePhase += dt * (speedM * 3.1f + 2.5f)
             }
             if (s.firing) rig.recoil = 1f else rig.recoil = max(0f, rig.recoil - dt * 8.5f)
 
             val downed = s.downed
-            val standScale = if (downed) 0.42f else if (s.crouching) 0.78f else 1.0f
+            val targetCrouch = if (s.crouching) 1f else 0f
+            rig.crouchBlend += (targetCrouch - rig.crouchBlend) * min(1f, dt * 10f)
+            val standScale = if (downed) 0.42f else (1.0f - rig.crouchBlend * 0.22f)
             val legH = 0.72f * standScale
             val torsoH = 0.68f * standScale
-            val stride = if (!downed && speedM > 0.25f) sin(rig.stridePhase) else 0f
-            val bob = if (!downed && speedM > 0.25f) kotlin.math.abs(cos(rig.stridePhase)) * 0.05f else 0f
+            val strideWeight = if (!downed) ((speedM - 0.12f) / 0.9f).coerceIn(0f, 1f) else 0f
+            val stride = sin(rig.stridePhase) * strideWeight
+            val bob = kotlin.math.abs(cos(rig.stridePhase)) * 0.05f * strideWeight
 
             // Desaturated realistic tactical BDU uniform (upload only when squad/team changes)
             if (rig.lastTeam != s.team) {
@@ -1620,7 +1654,9 @@ private class ArenaVulkanController(
                 )
 
                 val torsoY = baseY + legH + torsoH * 0.46f
-                val torsoLean = if (s.crouching) 0.18f else if (speedM > 0.5f) 0.08f else 0.0f
+                val targetLean = rig.crouchBlend * 0.18f + strideWeight * 0.09f + (if (s.aiming) 0.05f else 0f)
+                rig.leanBlend += (targetLean - rig.leanBlend) * min(1f, dt * 10f)
+                val torsoLean = rig.leanBlend
                 setTransformFull(eng, rig.torso.entity, sx, torsoY, sz, 0.56f, torsoH, 0.42f, yaw, 0f, torsoLean)
                 setTransformFull(eng, rig.vest.entity, sx, torsoY + 0.04f, sz, 0.62f, torsoH * 0.78f, 0.48f, yaw, 0f, torsoLean)
                 setTransformFull(
@@ -1776,12 +1812,15 @@ private class ArenaVulkanController(
             val py = max(0.28f, p.z * WORLD_SCALE + 1.08f)
             if (p.kind == "grenade") {
                 val (gr, gg, gb) = when (p.grenadeType) {
-                    "smoke" -> Triple(0.84f, 0.86f, 0.88f)
-                    "flash" -> Triple(1.0f, 0.96f, 0.54f)
-                    else -> Triple(0.98f, 0.26f, 0.28f)
+                    "smoke" -> Triple(0.84f, 0.88f, 0.92f)
+                    "flash", "flashbang" -> Triple(1.0f, 0.96f, 0.52f)
+                    "emp" -> Triple(0.22f, 0.88f, 1.0f)
+                    else -> Triple(0.98f, 0.24f, 0.26f)
                 }
+                val spinYaw = elapsedAnimSec * 8.5f + p.id
+                val spinPitch = elapsedAnimSec * 11.2f + p.id * 0.7f
                 setUnlitSolidTint(e.matInstance, gr, gg, gb, 0.98f)
-                setTransform(eng, e.entity, px, py, pz, 0.28f, 0.34f, 0.28f, 0f)
+                setTransformFull(eng, e.entity, px, py, pz, 0.30f, 0.36f, 0.30f, spinYaw, spinPitch, 0f)
             } else if (p.kind == "rocket") {
                 val ang = atan2(p.vy.toDouble(), p.vx.toDouble()).toFloat()
                 setUnlitSolidTint(e.matInstance, 1.0f, 0.58f, 0.12f, 0.99f)
@@ -1796,7 +1835,7 @@ private class ArenaVulkanController(
             }
         }
 
-        // Volumetric-style 3-puff smoke billows
+        // Volumetric-style 3-puff smoke billows with smooth spawn/dissipation scaling by remaining TTL
         for (i in 0 until MAX_SMOKE) {
             val sb = smokePool[i]
             val sm = frame.smokeClouds.getOrNull(i)
@@ -1804,13 +1843,14 @@ private class ArenaVulkanController(
                 sb.puffs.forEach { hide(eng, it.entity) }
                 continue
             }
-            val r = max(0.85f, sm.radius * WORLD_SCALE * 1.1f)
+            val ttlFactor = (sm.ttl / 1.4f).coerceIn(0.18f, 1.0f)
+            val r = max(0.35f, sm.radius * WORLD_SCALE * 1.1f * ttlFactor)
             val sx = (sm.x - mapW * 0.5f) * WORLD_SCALE
             val sz = (sm.y - mapH * 0.5f) * WORLD_SCALE
             val drift = sin(elapsedAnimSec * 0.65f + i) * 0.32f
-            setTransform(eng, sb.puffs[0].entity, sx + drift, 1.35f, sz, r * 1.95f, r * 1.15f, r * 1.95f, 0f)
-            setTransform(eng, sb.puffs[1].entity, sx - r * 0.48f, 1.85f, sz + r * 0.32f - drift, r * 1.45f, r * 1.25f, r * 1.45f, 0f)
-            setTransform(eng, sb.puffs[2].entity, sx + r * 0.44f, 1.60f, sz - r * 0.36f, r * 1.35f, r * 1.10f, r * 1.35f, 0f)
+            setTransform(eng, sb.puffs[0].entity, sx + drift, 1.15f + 0.25f * ttlFactor, sz, r * 1.95f, r * 1.15f, r * 1.95f, 0f)
+            setTransform(eng, sb.puffs[1].entity, sx - r * 0.48f, 1.55f + 0.35f * ttlFactor, sz + r * 0.32f - drift, r * 1.45f, r * 1.25f, r * 1.45f, 0f)
+            setTransform(eng, sb.puffs[2].entity, sx + r * 0.44f, 1.35f + 0.28f * ttlFactor, sz - r * 0.36f, r * 1.35f, r * 1.10f, r * 1.35f, 0f)
         }
 
         // Quadcopter drones with 4 spinning rotors + pulsing team LED
@@ -2209,6 +2249,22 @@ private class ArenaVulkanController(
             }
         }
 
+        if (viewMode == ArenaViewMode.VIEW_TACTICAL) {
+            val pitch = 1.08f // ~62° elevated angled Door Kickers overview
+            val horiz = cos(pitch) * tacticalDistance
+            val tx = tacticalPanX + jx * 0.35f
+            val tz = tacticalPanZ
+            val eyeX = tx
+            val eyeZ = tz + horiz
+            val eyeY = max(14f, sin(pitch) * tacticalDistance) + jy * 0.35f
+            cam.lookAt(
+                eyeX.toDouble(), eyeY.toDouble(), eyeZ.toDouble(),
+                tx.toDouble(), 0.4, tz.toDouble(),
+                0.0, 1.0, 0.0
+            )
+            return
+        }
+
         val tx = ((targetOp?.x ?: mapW * 0.5f) - mapW * 0.5f) * WORLD_SCALE * 0.35f
         val tz = ((targetOp?.y ?: mapH * 0.5f) - mapH * 0.5f) * WORLD_SCALE * 0.35f
         val horiz = cos(orbitPitch) * orbitDistance
@@ -2225,7 +2281,11 @@ private class ArenaVulkanController(
     private fun updateProjection() {
         val cam = camera ?: return
         val aspect = viewWidth.toDouble() / max(1, viewHeight).toDouble()
-        val fov = if (viewMode == ArenaViewMode.VIEW_POV) 74.0 else 48.0
+        val fov = when (viewMode) {
+            ArenaViewMode.VIEW_POV -> 74.0
+            ArenaViewMode.VIEW_TACTICAL -> 42.0
+            else -> 48.0
+        }
         // Tighter near/far range significantly improves depth-buffer precision against close-up Z-fighting
         val near = if (viewMode == ArenaViewMode.VIEW_POV) 0.25 else 0.75
         cam.setProjection(fov, aspect, near, 160.0, Camera.Fov.VERTICAL)

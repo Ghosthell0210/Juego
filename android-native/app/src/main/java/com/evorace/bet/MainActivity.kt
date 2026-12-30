@@ -708,6 +708,7 @@ private fun EvoRaceNativeScreen(
                     listOf(
                         ArenaViewMode.VIEW_2D to "2D",
                         ArenaViewMode.VIEW_3D to "3D",
+                        ArenaViewMode.VIEW_TACTICAL to "TÁC",
                         ArenaViewMode.VIEW_POV to "POV"
                     ).forEach { (mode, label) ->
                         val enabled = mode == ArenaViewMode.VIEW_2D || !vulkanUnavailable

@@ -161,6 +161,9 @@ test('Squad blackboard tracks enemy contacts, expires them after 6.5s, and assig
   enemy.y = 500;
   enemy.fireCd = 10;
 
+  // Tick 1: percepción individual registra el enemigo visible en bb.contacts (sin omnisciencia global)
+  engine.step();
+  // Tick 2: la pizarra asigna foco y suppressorId exclusivamente a partir de contactos válidos
   engine.step();
   const bbs = (engine as unknown as {
     squadBlackboards: Array<{
@@ -349,6 +352,9 @@ test('GOAP door breacher planning activates near closed door on route and ignore
   enemy.x = 680;
   enemy.y = 500;
 
+  // Tick 1: percepción individual registra el contacto visible en la pizarra (sin omnisciencia)
+  engine.step();
+  // Tick 2: la pizarra asigna al CQB como breacher hacia la puerta cerrada usando el contacto válido
   engine.step();
   const bbs = (engine as unknown as { squadBlackboards: Array<{ breacherId: number; breachDoorId: number }> }).squadBlackboards;
   assert.equal(bbs[0].breacherId, cqb.id, 'CQB near closed door on enemy sightline must be assigned as breacher');

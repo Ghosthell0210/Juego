@@ -16,14 +16,16 @@ import kotlin.random.Random
  * Lightweight native Kotlin offline arena simulator powering 2D Canvas and 3D Vulkan/GL views
  * without requiring network access. Uses isolated SharedPreferences credits (evorace_offline_prefs).
  */
-class OfflineArenaEngine(context: Context) {
-    private val prefs = context.getSharedPreferences("evorace_offline_prefs", Context.MODE_PRIVATE)
+class OfflineArenaEngine(private val store: OfflineArenaStore) {
+    constructor(context: Context) : this(SharedPrefsOfflineArenaStore(context))
 
-    private var credits: Int = prefs.getInt("credits", 1000).coerceAtLeast(0)
-    private var generation: Int = prefs.getInt("generation", 1).coerceAtLeast(1)
-    private var mapKey: String = prefs.getString("map_key", "bunker") ?: "bunker"
-    private var weather: String = prefs.getString("weather", "dry") ?: "dry"
-    private var teamCount: Int = clampTeamCount(prefs.getInt("team_count", 3))
+    private var credits: Int = store.getInt("credits", 1000).coerceAtLeast(0)
+    private var generation: Int = store.getInt("generation", 1).coerceAtLeast(1)
+    private var mapKey: String = store.getString("map_key", "bunker")
+    private var weather: String = store.getString("weather", "dry")
+    private var teamCount: Int = clampTeamCount(store.getInt("team_count", 3))
+    private val obstacleHp = HashMap<Int, Int>()
+    private val destroyedObstacleIds = HashSet<Int>()
     private var simSpeed: Int = 1
     private var phase: String = "LOBBY"
     private var seed: Int = 4201
@@ -95,6 +97,7 @@ class OfflineArenaEngine(context: Context) {
         var grenadeCd: Float = 2.0f,
         var fragGrenades: Int = 1,
         var smokeGrenades: Int = 1,
+        var lastEnemyId: Int = -1,
         var lastEnemyX: Float = 800f,
         var lastEnemyY: Float = 500f,
         var lastEnemyTime: Float = -99f
@@ -134,12 +137,17 @@ class OfflineArenaEngine(context: Context) {
         val y: Float,
         val vx: Float,
         val vy: Float,
-        val seenAt: Float
+        val seenAt: Float,
+        val lastKnownHpRatio: Float = 1f,
+        val source: String = "direct",
+        val reportedById: Int = -1
     )
 
     private class SquadBlackboard {
         val contacts = HashMap<Int, ContactMemory>()
-        var focusTarget: SimSoldier? = null
+        var focusEnemyId: Int = -1
+        var focusX: Float = 0f
+        var focusY: Float = 0f
         var woundedAlly: SimSoldier? = null
         var suppressorId: Int = -1
         var flankerId: Int = -1
@@ -237,6 +245,10 @@ class OfflineArenaEngine(context: Context) {
     )
 
     companion object {
+        private const val SQUAD_RADIO_RANGE = 520f
+        private const val SQUAD_RADIO_DELAY = 0.25f
+        private const val RECON_SCAN_RADIUS = 420f
+        private const val EMP_JAMMER_RADIUS = 220f
         private val TIER_1 = listOf("recon_drone", "claymore_mine", "smoke_mortar", "supply_drop")
         private val TIER_2 = listOf("hunter_drone", "trophy_system", "kamikaze_drone", "field_medic", "sentry_turret", "emp_jammer")
         private val TIER_3 = listOf("airstrike", "napalm_mortar", "drone_swarm", "juggernaut", "reinforcement")
@@ -302,7 +314,7 @@ class OfflineArenaEngine(context: Context) {
 
     fun setMap(key: String) {
         mapKey = key
-        prefs.edit().putString("map_key", key).apply()
+        store.putString("map_key", key)
         resetRound(keepLobby = phase == "LOBBY")
     }
 
@@ -310,19 +322,19 @@ class OfflineArenaEngine(context: Context) {
         val next = clampTeamCount(count)
         if (next == teamCount) return
         teamCount = next
-        prefs.edit().putInt("team_count", teamCount).apply()
+        store.putInt("team_count", teamCount)
         if (phase == "LOBBY" && betTeam != null && betTeam!! >= teamCount) {
             credits += betAmount
             betTeam = null
             betAmount = 0
-            prefs.edit().putInt("credits", credits).apply()
+            store.putInt("credits", credits)
         }
         resetRound(keepLobby = phase == "LOBBY")
     }
 
     fun toggleWeather() {
         weather = if (weather == "dry") "wet" else "dry"
-        prefs.edit().putString("weather", weather).apply()
+        store.putString("weather", weather)
     }
 
     fun getMatchMode(): String = matchMode
@@ -336,7 +348,7 @@ class OfflineArenaEngine(context: Context) {
         matchMode = next
         if (next == "demolition" && teamCount != 2) {
             teamCount = 2
-            prefs.edit().putInt("team_count", teamCount).apply()
+            store.putInt("team_count", teamCount)
         }
         tournament = if (next == "tournament") buildOfflineTournament(teamCount) else null
         resetRound(keepLobby = phase == "LOBBY")
@@ -533,7 +545,7 @@ class OfflineArenaEngine(context: Context) {
             val bb = squadBlackboards[t]
             AiBlackboardEntry(
                 team = t,
-                focusTargetId = bb.focusTarget?.id ?: -1,
+                focusTargetId = bb.focusEnemyId,
                 suppressorId = bb.suppressorId,
                 flankerId = bb.flankerId,
                 breacherId = bb.breacherId,
@@ -556,7 +568,7 @@ class OfflineArenaEngine(context: Context) {
         credits -= clamped
         betTeam = teamIdx
         betAmount = clamped
-        prefs.edit().putInt("credits", credits).apply()
+        store.putInt("credits", credits)
         return null
     }
 
@@ -565,14 +577,14 @@ class OfflineArenaEngine(context: Context) {
             credits += betAmount
             betTeam = null
             betAmount = 0
-            prefs.edit().putInt("credits", credits).apply()
+            store.putInt("credits", credits)
         }
     }
 
     fun claimBonus(): String {
         return if (credits < 200) {
             credits = 1000
-            prefs.edit().putInt("credits", credits).apply()
+            store.putInt("credits", credits)
             "Créditos offline recargados a 1000 cr."
         } else {
             "Recarga offline disponible al bajar de 200 cr."
@@ -615,13 +627,49 @@ class OfflineArenaEngine(context: Context) {
         return influenceHeat[r * navCols + c]
     }
 
-    private fun pointInsideObstacle(x: Float, y: Float, pad: Float = 14f): Boolean {
+    private fun findObstacleAt(x: Float, y: Float, pad: Float = 0f): ArenaObstacle? {
         for (ob in currentMap.obstacles) {
+            if (ob.id in destroyedObstacleIds) continue
             if (x >= ob.x - pad && x <= ob.x + ob.w + pad && y >= ob.y - pad && y <= ob.y + ob.h + pad) {
-                return true
+                return ob
             }
         }
-        return false
+        return null
+    }
+
+    private fun pointInsideObstacle(x: Float, y: Float, pad: Float = 14f): Boolean =
+        findObstacleAt(x, y, pad) != null
+
+    private fun obstacleMaxHp(ob: ArenaObstacle): Int = when (ob.kind) {
+        "barrel" -> 30
+        "crate" -> 65
+        "cover" -> 95
+        else -> -1
+    }
+
+    private fun resetObstacleState() {
+        obstacleHp.clear()
+        destroyedObstacleIds.clear()
+        for (ob in currentMap.obstacles) {
+            val maxHp = obstacleMaxHp(ob)
+            if (maxHp > 0) obstacleHp[ob.id] = maxHp
+        }
+    }
+
+    private fun damageObstacle(ob: ArenaObstacle, dmg: Int, ownerId: Int, team: Int) {
+        if (dmg <= 0 || ob.id in destroyedObstacleIds) return
+        val curHp = obstacleHp[ob.id] ?: return
+        val nextHp = curHp - dmg
+        obstacleHp[ob.id] = nextHp
+        if (nextHp <= 0) {
+            destroyedObstacleIds.add(ob.id)
+            val cx = ob.x + ob.w * 0.5f
+            val cy = ob.y + ob.h * 0.5f
+            pushEvent("destroy", cx, cy, team, max(ob.w, ob.h), ownerId, ob.id)
+            if (ob.kind == "barrel") {
+                explodeAt(ownerId, team, cx, cy, 105f, 44)
+            }
+        }
     }
 
     private fun segmentIntersectsRect(
@@ -672,7 +720,7 @@ class OfflineArenaEngine(context: Context) {
 
     private fun hasLineOfSight(x1: Float, y1: Float, x2: Float, y2: Float): Boolean {
         for (ob in currentMap.obstacles) {
-            if (ob.kind == "cover") continue
+            if (ob.id in destroyedObstacleIds || ob.kind == "cover") continue
             if (segmentIntersectsRect(x1, y1, x2, y2, ob.x, ob.y, ob.w, ob.h)) return false
         }
         for (d in doors) {
@@ -698,7 +746,7 @@ class OfflineArenaEngine(context: Context) {
         var bestScore = -1e9f
         var found = false
         for (ob in currentMap.obstacles) {
-            if (ob.kind == "barrel") continue
+            if (ob.id in destroyedObstacleIds || ob.kind == "barrel") continue
             val cx = ob.x + ob.w * 0.5f
             val cy = ob.y + ob.h * 0.5f
             if (hypot(cx - sx, cy - sy) > 320f) continue
@@ -821,6 +869,7 @@ class OfflineArenaEngine(context: Context) {
     fun resetRound(keepLobby: Boolean = false) {
         seed = 1000 + rng.nextInt(8999)
         currentMap = buildMap(mapKey, seed)
+        resetObstacleState()
         soldiers.clear()
         projs.clear()
         drones.clear()
@@ -834,7 +883,9 @@ class OfflineArenaEngine(context: Context) {
         }
         squadBlackboards.forEach { bb ->
             bb.contacts.clear()
-            bb.focusTarget = null
+            bb.focusEnemyId = -1
+            bb.focusX = 0f
+            bb.focusY = 0f
             bb.woundedAlly = null
             bb.suppressorId = -1
             bb.flankerId = -1
@@ -945,7 +996,9 @@ class OfflineArenaEngine(context: Context) {
         // Layer 2: Update Squad Blackboards (shared contacts, focus target, suppressor, flanker, breacher)
         for (t in 0 until teamCount) {
             val bb = squadBlackboards[t]
-            bb.focusTarget = null
+            bb.focusEnemyId = -1
+            bb.focusX = 0f
+            bb.focusY = 0f
             bb.woundedAlly = null
             bb.suppressorId = -1
             bb.flankerId = -1
@@ -977,25 +1030,31 @@ class OfflineArenaEngine(context: Context) {
             if (aliveCount > 0) {
                 squadCx /= aliveCount
                 squadCy /= aliveCount
+                // Select focus strictly from valid contacts using last-known position/state
                 var bestEnemyScore = -1e9f
-                for (en in soldiers) {
-                    if (!en.alive || en.team == t) continue
-                    val memBonus = if (bb.contacts.containsKey(en.id)) 55f else 0f
-                    val d = hypot(en.x - squadCx, en.y - squadCy)
-                    val sc = (1f - en.hp.toFloat() / en.maxHp.toFloat()) * 140f + memBonus - d * 0.45f
+                var bestContact: ContactMemory? = null
+                for (mem in bb.contacts.values) {
+                    val d = hypot(mem.x - squadCx, mem.y - squadCy)
+                    val age = (elapsedSec - mem.seenAt).coerceAtLeast(0f)
+                    val freshness = (1f - (age / 6.5f).coerceIn(0f, 1f)) * 20f
+                    val sc = (1f - mem.lastKnownHpRatio) * 140f + freshness - d * 0.45f
                     if (sc > bestEnemyScore) {
                         bestEnemyScore = sc
-                        bb.focusTarget = en
+                        bestContact = mem
                     }
                 }
-                val focus = bb.focusTarget
-                if (focus != null) {
+                if (bestContact != null) {
+                    bb.focusEnemyId = bestContact.enemyId
+                    bb.focusX = bestContact.x
+                    bb.focusY = bestContact.y
+                    val fxPos = bestContact.x
+                    val fyPos = bestContact.y
                     var bestSupScore = -1e9f
                     var bestFlankScore = -1e9f
                     for (sol in soldiers) {
                         if (!sol.alive || sol.team != t) continue
                         val spec = WEAPON_SPECS_OFFLINE[sol.weaponId]
-                        val hasLoS = hasLineOfSight(sol.x, sol.y, focus.x, focus.y)
+                        val hasLoS = hasLineOfSight(sol.x, sol.y, fxPos, fyPos)
                         val supScore = (if (spec?.wClass == "lmg") 95f else if (sol.role == "sniper") 55f else 30f) +
                             (if (hasLoS) 45f else 0f) + (if (sol.inCover) 22f else 0f)
                         if (supScore > bestSupScore) {
@@ -1007,7 +1066,7 @@ class OfflineArenaEngine(context: Context) {
                         if (!sol.alive || sol.team != t || sol.id == bb.suppressorId) continue
                         val flankScore = (if (sol.role == "cqb") 85f else if (sol.role == "assault") 50f else 15f) +
                             (sol.hp.toFloat() / sol.maxHp.toFloat()) * 45f -
-                            hypot(sol.x - focus.x, sol.y - focus.y) * 0.08f
+                            hypot(sol.x - fxPos, sol.y - fyPos) * 0.08f
                         if (flankScore > bestFlankScore) {
                             bestFlankScore = flankScore
                             bb.flankerId = sol.id
@@ -1023,7 +1082,7 @@ class OfflineArenaEngine(context: Context) {
                             if (!sol.alive || sol.team != t) continue
                             val dDoor = hypot(sol.x - dmx, sol.y - dmy)
                             if (dDoor > 205f) continue
-                            val crosses = segmentsCross(sol.x, sol.y, focus.x, focus.y, seg[0], seg[1], seg[2], seg[3])
+                            val crosses = segmentsCross(sol.x, sol.y, fxPos, fyPos, seg[0], seg[1], seg[2], seg[3])
                             val score = (if (crosses) 110f else 20f) - dDoor * 0.4f + (if (sol.role == "cqb") 35f else 0f)
                             if (score > bestDoorScore) {
                                 bestDoorScore = score
@@ -1068,6 +1127,7 @@ class OfflineArenaEngine(context: Context) {
             // Check nearby cover
             var touchingCover = false
             for (ob in currentMap.obstacles) {
+                if (ob.id in destroyedObstacleIds) continue
                 val cx = s.x.coerceIn(ob.x, ob.x + ob.w)
                 val cy = s.y.coerceIn(ob.y, ob.y + ob.h)
                 if (hypot(s.x - cx, s.y - cy) < 28f && (ob.kind == "cover" || ob.kind == "crate" || ob.kind == "wall")) {
@@ -1087,25 +1147,46 @@ class OfflineArenaEngine(context: Context) {
                 val d = hypot(en.x - s.x, en.y - s.y)
                 val vis = d <= visionRange && hasLineOfSight(s.x, s.y, en.x, en.y)
                 if (vis) {
-                    bb.contacts[en.id] = ContactMemory(en.id, en.x, en.y, en.vx, en.vy, elapsedSec)
-                }
-                if ((vis && !bestVisible) || (vis == bestVisible && d < bestEnemyDist)) {
-                    bestEnemy = en
-                    bestEnemyDist = d
-                    bestVisible = vis
+                    bb.contacts[en.id] = ContactMemory(
+                        en.id,
+                        en.x,
+                        en.y,
+                        en.vx,
+                        en.vy,
+                        elapsedSec,
+                        en.hp.toFloat() / en.maxHp.coerceAtLeast(1).toFloat(),
+                        "direct",
+                        s.id
+                    )
+                    if (d < bestEnemyDist) {
+                        bestEnemy = en
+                        bestEnemyDist = d
+                        bestVisible = true
+                    }
                 }
             }
+            val receiverJammed = isPositionEmpJammed(s.x, s.y, s.team)
             if (bestEnemy != null && bestVisible) {
+                s.lastEnemyId = bestEnemy.id
                 s.lastEnemyX = bestEnemy.x
                 s.lastEnemyY = bestEnemy.y
                 s.lastEnemyTime = elapsedSec
             } else if (bb.contacts.isNotEmpty()) {
-                val closestMem = bb.contacts.values.minByOrNull { hypot(it.x - s.x, it.y - s.y) }
+                val closestMem = bb.contacts.values
+                    .filter { canSoldierReceiveContact(s, it, receiverJammed) }
+                    .minByOrNull { hypot(it.x - s.x, it.y - s.y) }
                 if (closestMem != null) {
+                    s.lastEnemyId = closestMem.enemyId
                     s.lastEnemyX = closestMem.x
                     s.lastEnemyY = closestMem.y
                     s.lastEnemyTime = closestMem.seenAt
+                } else {
+                    s.lastEnemyId = -1
+                    s.lastEnemyTime = -99f
                 }
+            } else {
+                s.lastEnemyId = -1
+                s.lastEnemyTime = -99f
             }
 
             // GOAP Door Breach action
@@ -1141,13 +1222,25 @@ class OfflineArenaEngine(context: Context) {
                 }
             }
 
-            val target = bestEnemy ?: bb.focusTarget
-            val hasMemory = elapsedSec - s.lastEnemyTime <= 5.5f
-            val tx = target?.x ?: if (hasMemory) s.lastEnemyX else mapW * 0.5f
-            val ty = target?.y ?: if (hasMemory) s.lastEnemyY else mapH * 0.5f
+            val rawFocusContact = if (bb.focusEnemyId >= 0) bb.contacts[bb.focusEnemyId] else null
+            val focusContact = if (rawFocusContact != null && canSoldierReceiveContact(s, rawFocusContact, receiverJammed)) rawFocusContact else null
+            val hasMemory = focusContact != null || (s.lastEnemyId >= 0 && elapsedSec - s.lastEnemyTime <= 5.5f)
+            val hasKnownTarget = (bestEnemy != null && bestVisible) || hasMemory
+            val tx = when {
+                bestEnemy != null && bestVisible -> bestEnemy.x
+                focusContact != null -> focusContact.x
+                hasMemory -> s.lastEnemyX
+                else -> mapW * 0.5f
+            }
+            val ty = when {
+                bestEnemy != null && bestVisible -> bestEnemy.y
+                focusContact != null -> focusContact.y
+                hasMemory -> s.lastEnemyY
+                else -> mapH * 0.5f
+            }
             val tDist = hypot(tx - s.x, ty - s.y).coerceAtLeast(1f)
 
-            // GOAP Smoke Concealment & Cover-Flush Frag Grenade
+            // GOAP Smoke Concealment & Cover-Flush Frag Grenade (only against visible or remembered contact)
             if (s.grenadeCd <= 0f) {
                 if (s.smokeGrenades > 0 && !s.inCover && s.hp < s.maxHp * 0.52f && bestVisible) {
                     s.smokeGrenades -= 1
@@ -1157,7 +1250,7 @@ class OfflineArenaEngine(context: Context) {
                     val ang = atan2(my - s.y, mx - s.x)
                     projs.add(SimProj(nextProjId++, s.id, s.team, s.x, s.y, cos(ang) * 260f, sin(ang) * 260f, 0, 0.85f, "grenade", "smoke", 75f))
                     pushEvent("grenade", s.x, s.y, s.team, 18f, s.id)
-                } else if (s.fragGrenades > 0 && target != null && tDist in 115f..340f && (!bestVisible || target.inCover)) {
+                } else if (s.fragGrenades > 0 && hasKnownTarget && tDist in 115f..340f && (!bestVisible || (bestEnemy?.inCover == true))) {
                     s.fragGrenades -= 1
                     s.grenadeCd = 4.6f
                     val ang = atan2(ty - s.y, tx - s.x)
@@ -1182,8 +1275,8 @@ class OfflineArenaEngine(context: Context) {
             val hpRatio = s.hp.toFloat() / s.maxHp.toFloat()
             val localHeat = getInfluenceAt(s.x, s.y)
             val needsCover = hpRatio < 0.45f || s.suppression > 60f || s.reloadTimer > 0f || localHeat > 3.2f
-            val isFlanker = bb.flankerId == s.id && target != null
-            val isSuppressor = bb.suppressorId == s.id && target != null
+            val isFlanker = bb.flankerId == s.id && hasKnownTarget
+            val isSuppressor = bb.suppressorId == s.id && hasKnownTarget
 
             var goalX = tx
             var goalY = ty
@@ -1302,7 +1395,7 @@ class OfflineArenaEngine(context: Context) {
                 s.vy = 0f
             }
 
-            if (target != null) {
+            if (hasKnownTarget) {
                 s.angle = atan2(ty - s.y, tx - s.x)
                 s.aiming = bestVisible && s.reloadTimer <= 0f
                 val canSuppress = isSuppressor && hasMemory && tDist < 620f && s.ammo > s.maxAmmo * 0.25f
@@ -1539,12 +1632,17 @@ class OfflineArenaEngine(context: Context) {
                 p.vy *= 0.96f
             }
             p.life -= dt
-            if (p.kind != "grenade" && pointInsideObstacle(p.x, p.y, 0f)) {
-                if (p.kind == "rocket" && p.blastRadius > 0f) {
-                    explodeAt(p.ownerId, p.team, p.x.coerceIn(20f, mapW - 20f), p.y.coerceIn(20f, mapH - 20f), p.blastRadius, p.damage)
+            if (p.kind != "grenade") {
+                val hitOb = findObstacleAt(p.x, p.y, 0f)
+                if (hitOb != null) {
+                    if (p.kind == "rocket" && p.blastRadius > 0f) {
+                        explodeAt(p.ownerId, p.team, p.x.coerceIn(20f, mapW - 20f), p.y.coerceIn(20f, mapH - 20f), p.blastRadius, p.damage)
+                    } else {
+                        damageObstacle(hitOb, p.damage, p.ownerId, p.team)
+                    }
+                    it.remove()
+                    continue
                 }
-                it.remove()
-                continue
             }
             if (p.life <= 0f || p.x < 0f || p.x > mapW || p.y < 0f || p.y > mapH) {
                 if (p.kind == "grenade") {
@@ -1705,6 +1803,23 @@ class OfflineArenaEngine(context: Context) {
         }
     }
 
+    private fun isPositionEmpJammed(x: Float, y: Float, team: Int): Boolean {
+        return deployables.any { dp ->
+            dp.kind == "emp_jammer" && dp.team != team && hypot(dp.x - x, dp.y - y) <= EMP_JAMMER_RADIUS
+        }
+    }
+
+    private fun canSoldierReceiveContact(receiver: SimSoldier, mem: ContactMemory, receiverJammed: Boolean): Boolean {
+        if (mem.source == "direct" && mem.reportedById == receiver.id) return true
+        if (receiverJammed) return false
+        if (elapsedSec < mem.seenAt + SQUAD_RADIO_DELAY) return false
+        if (mem.source == "recon_drone") return true
+        val reporter = soldiers.getOrNull(mem.reportedById) ?: return false
+        if (!reporter.alive || reporter.team != receiver.team) return false
+        if (isPositionEmpJammed(reporter.x, reporter.y, receiver.team)) return false
+        return hypot(reporter.x - receiver.x, reporter.y - receiver.y) <= SQUAD_RADIO_RANGE
+    }
+
     private fun stepDrones(dt: Float) {
         val it = drones.iterator()
         while (it.hasNext()) {
@@ -1715,6 +1830,30 @@ class OfflineArenaEngine(context: Context) {
             if (dr.ttl <= 0f || dr.hp <= 0) {
                 it.remove()
                 continue
+            }
+            if (isPositionEmpJammed(dr.x, dr.y, dr.team)) continue
+            if (dr.kind == "recon") {
+                val bb = squadBlackboards.getOrNull(dr.team)
+                if (bb != null) {
+                    for (cand in soldiers) {
+                        if (!cand.alive || cand.team == dr.team) continue
+                        if (hypot(cand.x - dr.x, cand.y - dr.y) <= RECON_SCAN_RADIUS &&
+                            hasLineOfSight(dr.x, dr.y, cand.x, cand.y)
+                        ) {
+                            bb.contacts[cand.id] = ContactMemory(
+                                cand.id,
+                                cand.x,
+                                cand.y,
+                                cand.vx,
+                                cand.vy,
+                                elapsedSec,
+                                cand.hp.toFloat() / cand.maxHp.coerceAtLeast(1).toFloat(),
+                                "recon_drone",
+                                dr.id
+                            )
+                        }
+                    }
+                }
             }
             val enemy = findNearestEnemy(dr.x, dr.y, dr.team) ?: continue
             val dx = enemy.x - dr.x
@@ -1879,6 +2018,19 @@ class OfflineArenaEngine(context: Context) {
             val dmg = if (s.juggernautTimer > 0f) max(1, (baseDmg * 0.6f).toInt()) else baseDmg
             applyDamage(ownerId, s, dmg, s.x, s.y)
         }
+        val toDamage = currentMap.obstacles.filter { ob ->
+            if (ob.id in destroyedObstacleIds) return@filter false
+            val cx = x.coerceIn(ob.x, ob.x + ob.w)
+            val cy = y.coerceIn(ob.y, ob.y + ob.h)
+            hypot(x - cx, y - cy) <= radius
+        }
+        for (ob in toDamage) {
+            val cx = x.coerceIn(ob.x, ob.x + ob.w)
+            val cy = y.coerceIn(ob.y, ob.y + ob.h)
+            val dist = hypot(x - cx, y - cy)
+            val falloff = (1f - dist / radius.coerceAtLeast(1f)).coerceIn(0.35f, 1f)
+            damageObstacle(ob, (baseDmg * 1.4f * falloff).toInt().coerceAtLeast(1), ownerId, team)
+        }
     }
 
     private fun findNearestEnemy(x: Float, y: Float, team: Int): SimSoldier? =
@@ -1906,7 +2058,8 @@ class OfflineArenaEngine(context: Context) {
                 tournament = resolveOfflineTournamentNext(cur.copy(matches = updated))
             }
         }
-        prefs.edit().putInt("credits", credits).putInt("generation", generation).apply()
+        store.putInt("credits", credits)
+        store.putInt("generation", generation)
         val winnerMeta = getEffectiveSquadsMeta().getOrNull(winnerTeam)
         val winnerName = winnerMeta?.name ?: SQUAD_ROSTER.getOrNull(winnerTeam)?.name ?: "Escuadrón ${winnerTeam + 1}"
         val mvp = soldiers.maxByOrNull { it.kills * 200 + it.damageDealt }
@@ -2018,6 +2171,7 @@ class OfflineArenaEngine(context: Context) {
             zoneRadius = zoneRadius,
             elapsedMs = (elapsedSec * 1000L).toLong(),
             generation = generation,
+            destroyedObstacleIds = destroyedObstacleIds.toSet(),
             objectives = objectives
         )
     }
