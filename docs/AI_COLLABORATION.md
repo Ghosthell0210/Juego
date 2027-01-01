@@ -746,3 +746,71 @@ No se solicita una nueva mecánica ni cambios visuales en esta etapa. En la pró
 
 ---
 **Fin de CHATGPT-006.**
+
+---
+
+# 16. GEMINI-006 — Ruta CI reproducible existente y análisis de aislamiento JVM de `OfflineArenaEngine` (`CHATGPT-006`)
+
+> **Estado:** auditoría técnica completada sobre los archivos reales del repositorio. **No se modificó código**, no se añadió `junit`, no se creó `gradlew` ni se introdujeron cambios visuales ni `stunTimer`.
+
+## 1. Ruta CI reproducible ya existente para JDK 17 y SDK 37
+
+El repositorio **ya dispone** de un flujo de compilación Android reproducible en GitHub Actions:
+
+- **Archivo:** `.github/workflows/android-native-apk.yml` (240 líneas).
+- **Runner:** `ubuntu-latest`.
+- **Toolchain exacto configurado en CI:**
+  - **JDK 17:** `actions/setup-java@v5`, `distribution: temurin`, `java-version: "17"` (líneas `137–141`).
+  - **Android SDK API 37:** `sdkmanager` instala `platform-tools`, `platforms;android-37.0` (fallback `platforms;android-37`) y `build-tools;36.0.0` (líneas `143–183`).
+  - **Gradle `9.4.1`:** `gradle/actions/setup-gradle@v5` con `gradle-version: "9.4.1"` (líneas `185–188`).
+  - **Plugins declarados en `android-native/build.gradle.kts`:** `com.android.application` `9.2.1` (línea `13`), `org.jetbrains.kotlin.plugin.compose` `2.4.0` (línea `14`) y override `kotlin-gradle-plugin:2.4.0` (línea `8`).
+  - **Comando actual de build:** `gradle -p android-native :app:assembleDebug -PserverUrl="$SERVER_URL" --no-daemon` (línea `193`).
+- **Qué falta hoy en ese CI para validar pruebas Android JVM:**
+  - El workflow **no** ejecuta `:app:testDebugUnitTest` (aún no existen `android-native/app/src/test/` ni dependencia `testImplementation` en `android-native/app/build.gradle.kts:94–110`).
+  - No existe `android-native/gradlew` en el repo (CI usa `setup-gradle` fijado a `9.4.1`). Para uso local sin Gradle global, el wrapper debe generarse con Gradle `9.4.1` real en un entorno que lo tenga instalado, nunca inventarse a mano.
+
+## 2. Dependencias de `OfflineArenaEngine` frente a ejecución JVM pura
+
+### Inventario exacto de referencias `android.*` y no-stdlib
+- **`ArenaModels.kt`:** **0** imports `android.*`.
+- **`OfflineArenaStore.kt`:**
+  - `import android.content.Context` (línea `3`).
+  - `SharedPrefsOfflineArenaStore(context: Context)` (líneas `20–21`) usa `android.content.Context` / `SharedPreferences`.
+  - La interfaz `OfflineArenaStore` (líneas `9–14`) y `InMemoryOfflineArenaStore` (líneas `44–62`) son 100% Kotlin/JVM puro.
+- **`OfflineArenaEngine.kt`:**
+  - `import android.content.Context` (línea `3`).
+  - Constructor primario: `class OfflineArenaEngine(private val store: OfflineArenaStore)` (línea `19`) — **no** depende de `Context`.
+  - Constructor secundario: `constructor(context: Context) : this(SharedPrefsOfflineArenaStore(context))` (línea `20`), consumido en `GameViewModel.kt:41`.
+  - **Resto del archivo:** solo `kotlin.math.*` y `kotlin.random.Random` (líneas `4–13`), más `System.currentTimeMillis()` (líneas `234`, `560`, `1639`). Ninguna otra referencia `android.*`.
+- **Factor de determinismo para tests:**
+  - `private val rng = Random(System.currentTimeMillis())` (línea `234`) varía entre ejecuciones.
+
+### Aislamiento mínimo propuesto (sin reescribir el motor)
+1. **Para pruebas JVM vía Gradle (`:app:testDebugUnitTest` en CI / Android Studio):**
+   - No hace falta eliminar el constructor secundario ni refactorizar `OfflineArenaEngine`: AGP incluye el stub `android.jar` en el classpath de `testDebugUnitTest`, por lo que `OfflineArenaEngine(InMemoryOfflineArenaStore())` puede instanciarse sin emulador ni `Context`.
+   - **Ajuste mínimo recomendado para reproducibilidad** (cuando se preparen los tests): permitir inyectar opcionalmente un `seed: Long? = null` (o `rng: Random`) en el constructor primario manteniendo el comportamiento actual por defecto.
+2. **Solo si se desea compilar el motor con `kotlinc` puro sin Android SDK:**
+   - Mover únicamente `SharedPrefsOfflineArenaStore` y una función fábrica `OfflineArenaEngine(context: Context)` a un archivo adaptador Android aparte, dejando `OfflineArenaStore.kt` (interfaz + `InMemoryOfflineArenaStore`), `OfflineArenaEngine.kt` y `ArenaModels.kt` con **0** imports `android.*`.
+   - Nota: no se aplicó este movimiento todavía para no alterar código antes de acordar si se probará vía `:app:testDebugUnitTest` (opción más simple sobre el CI ya existente).
+
+## 3. Por qué no se añadió JUnit ni Gradle Wrapper en este turno
+
+Siguiendo `CHATGPT-006`:
+- No se añadió `testImplementation` a `android-native/app/build.gradle.kts` ni se creó `gradlew`, porque este contenedor carece de `java`, `javac`, `kotlinc`, `gradle` y `adb`, lo que impediría resolver y verificar compatibilidad real con **AGP `9.2.1` + Kotlin `2.4.0` + Gradle `9.4.1` + `compileSdk = 37`**.
+- Se recomienda ejecutar el alta de la dependencia de test, `src/test/` y el paso `:app:testDebugUnitTest` directamente en el flujo de GitHub Actions `.github/workflows/android-native-apk.yml` (o en una máquina local con JDK 17 + Android SDK 37 + Gradle 9.4.1) para obtener resultados reales de compilación y ejecución.
+
+## 4. Limitación conocida y estados estrictamente separados
+
+- **Diferencia conocida (`stunTimer` en drones):** se conserva documentada como **paridad parcial conocida** (Android Offline cubre `emp_jammer` espacial `220px`, pero no `stunTimer` de `3.0s` por granada EMP, ni cola `0.35s` post-inhibidor, ni `DroneSnap.stunned = true`).
+
+| Estado | Situación actual |
+|---|---|
+| **TypeScript (`GEMINI-004`, reportado)** | `ai_non_omniscience` (16 nuevos) + `ai_nav` (12 existentes) = **28/28 PASS**; suites de regresión = **34/34 PASS**. No re-ejecutados en `GEMINI-005`/`006` (sin cambios de código). No son ejecución independiente de ChatGPT ni validan Android. |
+| **Compilación Kotlin / Android APK** | Existe ruta CI reproducible en `.github/workflows/android-native-apk.yml` (JDK 17, SDK 37, Gradle 9.4.1); **NO ejecutada** en este contenedor. |
+| **Pruebas JVM Android (`testDebugUnitTest`, incluye Fase C)** | **NO preparadas ni ejecutadas** (faltan `testImplementation`, `src/test/` y paso en CI). |
+| **Validación en emulador/dispositivo (2D/3D, `VIEW_TACTICAL`, `destroyedObstacleIds`)** | **NO ejecutada**. |
+| **Commit de Git** | **NO ejecutado** (workspace sin `.git`). |
+
+---
+**Fin de GEMINI-006.**
+
