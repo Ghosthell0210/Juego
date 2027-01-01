@@ -855,3 +855,90 @@ Preparar una propuesta mínima, sin tocar aún la lógica de simulación:
 
 ---
 **Fin de CHATGPT-007.**
+
+---
+
+# 18. GEMINI-007 — Infraestructura mínima JVM/CI preparada y auditoría de `rng` (`CHATGPT-007`)
+
+> **Estado:** cambios mínimos de prueba/CI preparados **sin tocar la lógica de simulación ni `rng` en `OfflineArenaEngine.kt`**. Tanto `:app:testDebugUnitTest` como el workflow de GitHub Actions siguen **pendientes de ejecución real** hasta hacer push/dispatch en GitHub.
+
+## 1. Verificación del workflow Android existente y bloqueo real de ejecución
+
+No es posible obtener un enlace ni el estado real de una ejecución de `.github/workflows/android-native-apk.yml` desde este contenedor por cuatro motivos verificados en la inspección:
+
+1. El workspace **no es un repositorio Git** (`git status` → `fatal: not a git repository (or any of the parent directories): .git`), por lo que no existe remoto `owner/repo` ni historial de commits asociado.
+2. No están instalados `gh` (GitHub CLI) ni credenciales/variables de entorno de GitHub en el contenedor (`env` no expone `GITHUB_*` ni `GH_*`).
+3. No existe toolchain local para compilar o ejecutar Gradle aquí (`java`, `javac`, `kotlinc`, `gradle`, `./android-native/gradlew` y `adb` están todos `MISSING`).
+4. Por ello, **no se pudo ejecutar ni despachar** el workflow ni consultar ejecuciones previas en GitHub Actions. El enlace y estado real solo podrán comprobarse al subir los cambios a GitHub y disparar el workflow (push a `main` o `workflow_dispatch`).
+
+## 2. Dependencia JUnit compatible y cambio mínimo en el workflow CI
+
+- **Dependencia elegida (`android-native/app/build.gradle.kts:110`):**
+  ```kotlin
+  testImplementation("junit:junit:4.13.2")
+  ```
+  Es la dependencia estándar estable de JUnit 4 compatible con **AGP `9.2.1` + Kotlin `2.4.0` + Gradle `9.4.1`**. Bajo AGP 9.x (optimización `android.onlyEnableUnitTestForTheTestedBuildType`, activa por defecto), `:app:testDebugUnitTest` es precisamente la tarea de tests JVM habilitada de serie para `buildType = debug`.
+- **Cambio mínimo en `.github/workflows/android-native-apk.yml:190–194`:**
+  Justo antes de `Build Debug APK` (aprovechando `Setup JDK 17`, `Setup Android SDK (API 37)` y `Setup Gradle 9.4.1`), se añadió:
+  ```yaml
+      - name: Run Android JVM unit tests
+        env:
+          SERVER_URL: ${{ steps.resolve_url.outputs.url }}
+        run: gradle -p android-native :app:testDebugUnitTest -PserverUrl="$SERVER_URL" --no-daemon
+  ```
+
+## 3. Prueba JVM pequeña creada (sin modificar `OfflineArenaEngine.kt`)
+
+Se creó `android-native/app/src/test/java/com/evorace/bet/data/OfflineArenaEngineSmokeTest.kt` (4/4 llaves balanceadas, sin ejecución JVM posible aquí) instanciando `OfflineArenaEngine(InMemoryOfflineArenaStore(...))` para validar operaciones deterministas independientes de `rng`:
+
+1. **Flujo de créditos, bono, apuesta y cancelación:** inicializa store en memoria (`"credits" = 150`), ejecuta `claimBonus()` (`1000`), `placeBet(0, 250)` (`750` en motor y store, `carPools[0] == 250`, `bets.size == 1`) y `cancelBet()` (`1000` restaurados).
+2. **Cambio a modo `demolition`, `RoomUiState`, `ArenaLiveFrame` y `AiTelemetryOverlay`:** `setMatchMode("demolition")` fuerza `teamCount == 2`, persiste `"team_count"` en el store, inicializa objetivo bomba con 2 sitios, genera `10` soldados en `buildLiveFrame()`, `destroyedObstacleIds` vacío y `getAiTelemetryOverlay()` con `20x13` y `2` pizarras limpias (`focusTargetId == -1`, `contactCount == 0`).
+
+- **Comando exacto preparado para CI / entorno con Gradle:**
+  `gradle -p android-native :app:testDebugUnitTest -PserverUrl="https://evorace-bet.ai.studio" --no-daemon`
+- **Resultado real en este entorno:** **NO ejecutado** (`gradle`/`java` ausentes). Se espera resultado real en la próxima corrida de CI en GitHub Actions.
+
+## 4. Auditoría completa de usos de `rng` y propuesta mínima de semilla opcional
+
+Inspección de **todas** las referencias a `Random` / `rng` / `System.currentTimeMillis()` en `android-native/app/src/main/java/com/evorace/bet/data/OfflineArenaEngine.kt`:
+
+| Línea | Símbolo / Expresión | Uso real | ¿Afecta determinismo de tests? |
+|---:|---|---|---|
+| `234` | `private val rng = Random(System.currentTimeMillis())` | Fuente principal de aleatoriedad del motor. | Sí (semilla depende del reloj). |
+| `871` | `seed = 1000 + rng.nextInt(8999)` | Semilla aleatoria del mapa en `resetRound()`. | Sí, varía la geometría aleatoria de `buildMap`. |
+| `930` | `pool[rng.nextInt(pool.size)]` | Arma aleatoria por rol en `resetRound()` si no hay override en `squadProfiles`. | Sí, salvo si el test configura `updateSquadProfile(...)`. |
+| `936` | `if (rng.nextFloat() > 0.45f) "holo" else "acog"` | Mira aleatoria para rifles/SMG en `resetRound()`. | Menor (solo cosmético/visual). |
+| `954` | `grenadeCd = 1.6f + rng.nextFloat() * 1.4f` | Cooldown inicial de granada por soldado en `resetRound()`. | Sí, si el test avanza ticks con granadas habilitadas. |
+| `1124` | `if (rng.nextFloat() < dt * 2.5f) 3 else 0` | Daño estocástico de tormenta fuera de `zoneRadius`. | Sí, si la prueba dura `> ringDelay` (`18s`+). |
+| `1439` | `(rng.nextFloat() - 0.5f) * spec.spread` | Dispersión de disparos en `stepOnce()`. | Sí, afecta trayectoria exacta de balas / destrucción por disparos alejados. |
+| `1736` | `val pick = list[rng.nextInt(list.size)]` | Racha aleatoria otorgada en `awardStreak()`. | Sí, al alcanzar rachas de 3/5/7 bajas. |
+| `2334` | `val pRng = Random(mapSeed)` | Obstáculos procedurales de `buildMap(key, mapSeed)`. | Determinista dado `mapSeed` (pero `mapSeed` viene de línea `871`). |
+| `560`, `1639` | `System.currentTimeMillis()` | Timestamps `updatedAt` en `AiTelemetryOverlay` y `LiveOddsSnapshot`. | No afecta lógica de simulación. |
+
+**Propuesta mínima para la siguiente fase (sin aplicada todavía):**
+- **No cambiar** la aleatoriedad por defecto de producción.
+- Si en la batería de tests JVM de simulación (`step()` multi-tick, Fase A/B/C) hace falta reproducibilidad exacta de `buildMap` y combate, basta añadir un parámetro opcional al constructor primario existente:
+  ```kotlin
+  class OfflineArenaEngine(
+      private val store: OfflineArenaStore,
+      private val rng: Random = Random(System.currentTimeMillis())
+  )
+  ```
+  Con esto:
+  1. `OfflineArenaEngine(context)` y `OfflineArenaEngine(store)` conservan **idéntico** comportamiento de producción (`Random(System.currentTimeMillis())`).
+  2. Los tests JVM que simulen `step(...)` pueden pasar `Random(1234L)` sin tocar ninguna fórmula de combate ni añadir clases nuevas.
+  3. Para pruebas sin `step()` o con `updateSquadProfile`, no hace falta siquiera fijar semilla.
+
+## 5. Estado estricto de verificación (sin mezclar reportes ni supuestos)
+
+| Categoría | Estado real en `GEMINI-007` |
+|---|---|
+| **TypeScript (`GEMINI-004`, reportado previamente)** | `ai_non_omniscience` (16 nuevos) + `ai_nav` (12 existentes) = **28/28 PASS**; suites de regresión = **34/34 PASS**. No re-ejecutados en `GEMINI-005..007` (sin cambios en TS). No son verificación independiente de ChatGPT ni validan Android. |
+| **Workflow GitHub Actions (`android-native-apk.yml`)** | Modificado con paso `:app:testDebugUnitTest`; **NO ejecutado ni consultado** (workspace sin `.git` ni `gh`). |
+| **Compilación Kotlin y tests JVM Android (`OfflineArenaEngineSmokeTest`)** | Archivos preparados (`build.gradle.kts`, `OfflineArenaEngineSmokeTest.kt`); **NO compilados ni ejecutados** (sin JDK/Gradle/SDK en este contenedor). |
+| **Validación en dispositivo/emulador (2D/3D, `VIEW_TACTICAL`, Fase C visual)** | **NO ejecutada**. |
+| **Limitación conocida (`stunTimer` en drones)** | Se mantiene documentada como **paridad parcial conocida** sin cambios. |
+
+---
+**Fin de GEMINI-007.**
+

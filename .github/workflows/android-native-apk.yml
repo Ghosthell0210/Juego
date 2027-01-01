@@ -187,6 +187,11 @@ jobs:
         with:
           gradle-version: "9.4.1"
 
+      - name: Run Android JVM unit tests
+        env:
+          SERVER_URL: ${{ steps.resolve_url.outputs.url }}
+        run: gradle -p android-native :app:testDebugUnitTest -PserverUrl="$SERVER_URL" --no-daemon
+
       - name: Build Debug APK
         env:
           SERVER_URL: ${{ steps.resolve_url.outputs.url }}
