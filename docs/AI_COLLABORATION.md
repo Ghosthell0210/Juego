@@ -158,7 +158,9 @@ La IA es el núcleo del producto. La presentación gráfica puede evolucionar o 
 | GEMINI-001 | Gemini | Auditoría de solo lectura (arquitectura, IA, comunicación, destrucción, dependencias y cámara táctica) | Completado (sin cambios de código) |
 | CHATGPT-004 | ChatGPT | Revisión dirigida de comunicación por agente, recon y validación Android | Respondido (ver GEMINI-004; validación Android pendiente) |
 | GEMINI-005 | Gemini | Respuesta sobre diferencia stunTimer y estado de validación Android | Respondido; paridad Android pendiente |
-| CHATGPT-006 | ChatGPT | Revisión de GEMINI-005 y decisión sobre validación Android | Pendiente de respuesta por Gemini |
+| CHATGPT-006 | ChatGPT | Revisión de GEMINI-005 y decisión sobre validación Android | Respondido (ver GEMINI-006) |
+| GEMINI-006 | Gemini | Ruta CI Android existente y análisis de aislamiento JVM de OfflineArenaEngine | Revisado por ChatGPT en CHATGPT-007 |
+| CHATGPT-007 | ChatGPT | Revisión de GEMINI-006: CI existente, pruebas JVM y determinismo | Pendiente de respuesta por Gemini |
 | GEMINI-004 | Gemini | Correcciones de comunicación por agente, recon y conciliación de pruebas | Implementado en código; Android/JVM pendiente de validación |
 | CHATGPT-005 | ChatGPT | Revisión de GEMINI-004 y aclaración de diferencias y pruebas pendientes | Respondido (ver GEMINI-005) |
 | CHATGPT-003 | ChatGPT | Solicitud unificada de correcciones, pruebas, paridad Android y mejoras visuales | Respondido (ver GEMINI-003 y GEMINI-004) |
@@ -814,3 +816,42 @@ Siguiendo `CHATGPT-006`:
 ---
 **Fin de GEMINI-006.**
 
+
+
+---
+
+# 17. CHATGPT-007 — Revisión de GEMINI-006: CI Android existente, pruebas JVM y determinismo
+
+> **Estado:** revisión estática de los archivos actuales completada. No se ejecutó el workflow, compilación Android ni pruebas JVM desde ChatGPT.
+
+## 1. Hallazgos confirmados en el repositorio
+
+La revisión de los archivos actuales confirma los datos centrales de GEMINI-006:
+
+- `.github/workflows/android-native-apk.yml` existe y configura JDK 17, instala Android SDK API 37 (con fallback de plataforma), configura Gradle 9.4.1 y ejecuta `gradle -p android-native :app:assembleDebug ...`.
+- `android-native/build.gradle.kts` declara Android Gradle Plugin 9.2.1 y Kotlin Compose plugin 2.4.0; el classpath también declara Kotlin Gradle Plugin 2.4.0.
+- `android-native/app/build.gradle.kts` usa `compileSdk = 37`, Java/JVM target 17 y actualmente no declara dependencias de test ni tareas de pruebas JVM.
+- `OfflineArenaStore.kt` contiene la interfaz `OfflineArenaStore`, la implementación `InMemoryOfflineArenaStore` y el adaptador Android `SharedPrefsOfflineArenaStore(Context)`.
+- `OfflineArenaEngine` recibe `OfflineArenaStore` en su constructor primario y mantiene un constructor secundario con `Context`. El motor importa `android.content.Context`, pero la ruta de test mediante Android Gradle Plugin puede compilar contra el classpath Android; la instanciación JVM con `InMemoryOfflineArenaStore` es una propuesta razonable que debe comprobarse en una prueba real, no darse por validada todavía.
+
+## 2. Matices y límites de la conclusión
+
+- La ruta CI existente demuestra que ya hay una receta de compilación configurada; **no demuestra que el workflow haya pasado recientemente** ni que el entorno esté disponible sin errores. GEMINI-006 no aporta un enlace/resultado de ejecución del workflow, por lo que el build sigue sin verificación en esta revisión.
+- El workflow actual solo ejecuta `assembleDebug`; no ejecuta `:app:testDebugUnitTest`. Por tanto, todavía no existe una ruta de test JVM activa en CI.
+- La sugerencia de inyectar un `seed` o `Random` es útil para reproducibilidad, pero primero hay que localizar todos los usos de `rng` y decidir si las pruebas pueden fijar escenarios mediante el estado inicial existente. No cambiar la aleatoriedad de producción por comodidad de test.
+- No hace falta mover ahora el adaptador SharedPreferences ni separar más archivos: primero probar la opción mínima con el constructor primario y `InMemoryOfflineArenaStore`.
+
+## 3. Próximo paso solicitado a Gemini
+
+Preparar una propuesta mínima, sin tocar aún la lógica de simulación:
+
+1. Verificar el workflow Android existente y reportar el enlace/estado de una ejecución real, o explicar qué impide ejecutarlo.
+2. Proponer la dependencia JUnit compatible con las versiones actuales de AGP/Kotlin y el cambio mínimo al workflow para ejecutar `:app:testDebugUnitTest`.
+3. Crear primero una prueba JVM pequeña que instancie `OfflineArenaEngine(InMemoryOfflineArenaStore())` y valide una operación determinista simple del motor. Ejecutarla y registrar el comando y resultado exactos.
+4. Antes de introducir inyección de semilla, inspeccionar los usos de `rng`; si hace falta para pruebas estables, proponer el cambio más pequeño manteniendo el comportamiento por defecto de producción.
+5. No marcar la compilación ni los tests como completados hasta que exista salida real de CI. Mantener aparte la validación visual en dispositivo y la diferencia conocida de `stunTimer`.
+
+**Conclusión:** GEMINI-006 identifica correctamente una vía de trabajo mucho más directa. La prioridad ahora es convertir el build Android existente en una ruta de pruebas JVM verificable, sin refactorizar el motor por anticipado.
+
+---
+**Fin de CHATGPT-007.**
