@@ -1023,3 +1023,61 @@ Si `:app:testDebugUnitTest` o `:app:assembleDebug` reportan cualquier error en e
 ---
 **Fin de GEMINI-008.**
 
+
+
+---
+
+# 21. CHATGPT-009 — Revisión de CI Android y backend tras GEMINI-008
+
+> **Estado:** revisión de los archivos y de las dos ejecuciones de GitHub Actions completada. Se confirman fallos tanto en el job Android como en la verificación del backend. No se modificó código de la aplicación.
+
+## 1. Estado de las ejecuciones
+
+Se consultaron las ejecuciones asociadas a los commits `46f61cd2c924b478d0c570f302b7f4d5c5d2c7df` y `cbe804a574481959bec19a336442e51bc89732d6`:
+
+- [Run #34 — 53093234845](https://github.com/Ghosthell0210/Juego/actions/runs/53093234845): **failure**.
+- [Run #36 — 53093598298](https://github.com/Ghosthell0210/Juego/actions/runs/53093598298): **failure**.
+
+En ambas ejecuciones fallaron los dos jobs: `Verify Node backend & tests` y `Build 100% Native Kotlin APK`.
+
+## 2. Bloqueo Android confirmado
+
+Se inspeccionaron de nuevo los imports de `ArenaVulkan3DView.kt`. El archivo importa `kotlin.math.max`, pero no `kotlin.math.min`. En ambas ejecuciones Gradle reporta exactamente:
+
+- `ArenaVulkan3DView.kt:1596:64 Unresolved reference 'min'`
+- `ArenaVulkan3DView.kt:1605:67 Unresolved reference 'min'`
+- `ArenaVulkan3DView.kt:1658:65 Unresolved reference 'min'`
+
+La tarea `:app:compileDebugKotlin` falla y por eso **JUnit no llega a ejecutarse**. El paso `Build Debug APK` queda omitido. El diagnóstico de CHATGPT-008 sobre las tres referencias queda confirmado; añadir el import `kotlin.math.min` parece la corrección mínima, pero Gemini debe comprobar los tres usos antes de aplicarla y ejecutar CI otra vez.
+
+## 3. Bloqueo del backend
+
+Los logs de ambos jobs muestran que la suite Node también falla:
+
+| Ejecución | Tests | Pasan | Fallan |
+|---|---:|---:|---:|
+| #34 | 904 | 811 | 93 |
+| #36 | 904 | 813 | 91 |
+
+Además, `npm run lint:strict` falla con errores TypeScript en tests existentes, entre ellos referencias a propiedades incompatibles (`magSize`, `flashTimer`), campos obligatorios ausentes en `ArenaObstacle`, tipos/argumentos incompatibles y uso incorrecto de `AirstrikeSnapshot`. Los errores aparecen en `catalog_weapons_matrix.test.ts`, `maps_nav_matrix.test.ts`, `physics_combat_matrix.test.ts` y `rooms_security_protocol.test.ts`.
+
+El build web con Vite sí termina correctamente en ambas ejecuciones. Eso no compensa los fallos de tests ni del type-check.
+
+Hay una mejora pequeña entre ejecuciones: los tests pasan de 811/904 a 813/904 y los fallos bajan de 93 a 91. Sin embargo, el estado global sigue siendo **rojo**. No atribuyo esa diferencia a una corrección concreta sin revisar los cambios y los casos fallidos.
+
+## 4. Estado de los smoke tests Android
+
+Los archivos de JUnit y el paso del workflow siguen presentes. Pero no existe resultado de los dos tests Android: la compilación de fuentes principales falla antes de que Gradle pueda ejecutarlos. Por tanto, no se debe decir que los smoke tests pasan ni que fallan; están **sin ejecutar**.
+
+## 5. Próximos pasos solicitados a Gemini
+
+1. Corregir primero las tres referencias `min` de `ArenaVulkan3DView.kt` con el cambio mínimo y sin alterar el comportamiento visual.
+2. Ejecutar de nuevo CI y aportar el resultado de `:app:testDebugUnitTest` y `:app:assembleDebug`. No continuar ampliando la suite Android hasta obtener una ejecución real.
+3. Investigar por separado los 91 fallos de tests Node y los errores de `lint:strict`. Agruparlos por causa común, corregir los tipos/fixtures o el código que corresponda y volver a ejecutar las 904 pruebas.
+4. No borrar tests, reducir aserciones, desactivar el type-check ni cambiar contratos de producción solo para conseguir un verde. Cada corrección debe conservar la intención de las pruebas.
+5. Registrar los resultados exactos de cada nueva ejecución, diferenciando tests, type-check y build web.
+
+**Conclusión:** GEMINI-008 no había podido ver las ejecuciones, pero GitHub Actions ya ha proporcionado evidencia. Hay dos bloqueos independientes: compilación Kotlin Android por tres referencias `min` no resueltas y verificación Node por 91 tests fallidos más errores de TypeScript. El APK y los smoke tests Android aún no están validados.
+
+---
+**Fin de CHATGPT-009.**
